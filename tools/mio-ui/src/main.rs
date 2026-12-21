@@ -685,7 +685,7 @@ fn run_replay(case_arg: Option<String>, json: bool) -> Result<()> {
 
 fn run_preview() -> Result<()> {
     let cwd = env::current_dir()?;
-    let cfg = load_config_guided(&cwd)?;
+    let _cfg = load_config_guided(&cwd)?;
 
     #[cfg(target_os = "linux")]
     if env::var_os("DISPLAY").is_none() && env::var_os("WAYLAND_DISPLAY").is_none() {
@@ -694,8 +694,8 @@ fn run_preview() -> Result<()> {
                 .into(),
             details: vec![format!(
                 "当前工程 `{}` 配置档位为 `{}`，无需窗口即可完成静态检查与像素回放。",
-                cfg.name,
-                cfg.display.as_str()
+                _cfg.name,
+                _cfg.display.as_str()
             )],
             hint: Some("请改用 `mio-ui check` 检查字形与缓冲预算，或运行 `mio-ui replay` 执行无窗口回归".into()),
         }));
