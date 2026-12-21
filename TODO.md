@@ -7,7 +7,7 @@
 ## 1. 独立引擎与发布边界
 
 - [x] 独立维护嵌入式核心。桌面 CPUI 为历史来源，RavomIO 为外部应用参考，不要求双仓同构。
-- [ ] 回迁 `RavomIO` 已验证的光栅动效原语：同步 `mix_rgb565`、`RasterFade<B>` 与 `CircularReveal`（纯整数 RGB565 渐变与圆环揭示差分，零内部分配，调用方自带缓存预算）及配套 38 项单测/文档测试，并继续跟进可中断时间驱动转场。
+- [x] 回迁 `RavomIO` 已验证的光栅动效原语：同步 `mix_rgb565`、`RasterFade<B>` 与 `CircularReveal`（纯整数 RGB565 渐变与圆环揭示差分，零内部分配，调用方自带缓存预算）及可中断时间驱动转场 `CircularTransition` 与配套单测/文档测试/PAL 联测。
 - [ ] 发布包名与商标合规收口：按 `TRADEMARKS.md` 与 `NOTICE` 要求，在公开发布至 crates.io 前确定不占用 `CPUI` 商标的独立 crate 名称，清理 `publish = false` 临时门控。
 
 ## 2. 无 FPU RISC-V + RGB565 彩屏性能优化
@@ -16,9 +16,9 @@
 
 本仓此前真机数据主要来自 STM32C532（144 MHz Cortex-M33，含硬件 FPU）+ 128×64 1-bit I2C OLED；无 FPU 的 `riscv32imc`（ESP32-C3 / CH32）与 RGB565 抗锯齿彩屏能暴露被 1-bit 单色屏和硬件 FPU 掩盖的热路径瓶颈。每项优化均需对照改动前后的 `.elf` 体积、峰值栈/静态 RAM、帧耗时与像素回归测试：
 
-- [ ] 固件分包编译优化策略：当前根 `Cargo.toml` 的 `[profile.firmware]` 全局使用 `opt-level = "z"`。实测在全局保持 `-Oz`/`-Os` 控制固件体积的前提下，单独为图形核心 crate 覆盖 `opt-level = 3` 对 STM32C532 与 `riscv32-qemu` Flash 体积和渲染吞吐的影响。
-- [ ] `StripBuffer<Rgb565>::blend_alpha_mask` 原地混色特化：当前 `PackedFont`（4-bpp/8-bpp 中文字库）经 `&mut dyn Canvas` 进入 `Canvas::blend_alpha_mask` 默认实现，逐像素调用 `unpack_alpha_sample` 与虚分派 `blend_pixel`，且每像素经历 `Rgb565 -> Color -> Color::blend_over -> Rgb565` 转换。改为在 `StripBuffer<Rgb565>` 上按字节批量解包 nibble 并直接做 RGB565 整数位掩码混色。
-- [ ] 无 FPU 芯片动画与插值去 `f32` 化：`pixel::Color::lerp` 与 `motion`（`Animator`、`Transition`、`CubicBezier` 牛顿迭代）当前依赖 `f32`，在 `riscv32imc` 与 Cortex-M0+/M3 上走软浮点。评估 `Q8`/`Q16` 定点插值与缓动路径在 QEMU RISC-V32 与 ESP32-C3 上的指令数与精度差异。
+- [x] 固件分包编译优化策略：已完成 5×2 编译档位矩阵实测（见 [perf-issues-3-5.md](docs/perf-issues-3-5.md)）：根 `[profile.firmware]` 与 `stm32c532-oled` 采用全局 `opt-level = "s"` + `mio-embedded`/`cpui-icons` `opt-level = 3`（STM32 Flash `115,616 B -> 102,860 B`）；`riscv32-qemu` 采用全局 `opt-level = "z"` + 核心包 `opt-level = 3`（Flash `147,256 B`，较全局 `O3` 省 `25.6 KB`）。待实板/QEMU 环境补录真机帧率与 `rdinstret`。
+- [x] `StripBuffer<Rgb565>::blend_alpha_mask` 原地混色特化：当前 `PackedFont`（4-bpp/8-bpp 中文字库）经 `&mut dyn Canvas` 进入 `Canvas::blend_alpha_mask` 默认实现，逐像素调用 `unpack_alpha_sample` 与虚分派 `blend_pixel`，且每像素经历 `Rgb565 -> Color -> Color::blend_over -> Rgb565` 转换。改为在 `StripBuffer<Rgb565>` 上按字节批量解包 nibble 并直接做 RGB565 整数位掩码混色。
+- [x] 无 FPU 芯片动画与插值去 `f32` 化：补齐纯整数 32-bit Q16 三次贝塞尔求解（`FixedEasing::CubicBezier` + `REVEAL`/`SPRING`/`GLIDE`）、`FixedScalarTransition`、`FixedGlide`、`Color::lerp_q8` 及零软浮点位级转换（`f32_to_q16_clamped`/`q16_to_f32`），在无 FPU 的 `riscv32` 与 `arm` 目标上将 `Easing::at` / `Glide::position` / `Color::lerp` / `CircularTransition::step` 全部切至零软浮点路径（见 [perf-issues-3-5.md](docs/perf-issues-3-5.md)）。待 QEMU 环境补录更新后的 `rdinstret`。
 - [ ] 多条带遍历的布局预计算分离：`render_strips` 刷新 284×240（4 行/条带，共 60 条带）时，即时模式 `draw` 闭包每帧重跑 60 次控件布局、`WrappedLineIter` 分行与字距二分查找。探索“每帧 1 次布局生成扁平图元/控件边界 + 各条带仅裁剪光栅化”的两阶段模式。
 - [ ] `St7789::flush` SPI 批处理与硬件加速实板补测：对比 `hal::St7789::flush` 当前 `[u8; 256]` 栈块分段 `spi.write`（2,272 B 条带切 9 次）与更大缓冲或大端像素零拷贝单次写入的耗时；在具备真实 DMA2D / PPA / SPI DMA 的开发板上补齐 `HwAccel2d` 与 `St7789Dma` 的物理硬件实测（当前仅有 `ChromArt2dSim` 软件参考模型与 QEMU mock DMA）。
 

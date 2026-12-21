@@ -105,8 +105,14 @@ panic = "abort"
 
 [profile.firmware]
 inherits = "release"
-opt-level = "z"
+opt-level = "s"
 lto = true
 codegen-units = 1
 strip = false
 panic = "abort"
+
+[profile.firmware.package.mio-embedded]
+opt-level = 3
+
+[profile.firmware.package.cpui-icons]
+opt-level = 3
