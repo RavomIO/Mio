@@ -13,7 +13,10 @@ use crate::IRect;
 use crate::damage::DamageList;
 
 mod fixed;
-pub use fixed::{FixedEasing, FixedTransition};
+pub use fixed::{
+    FixedEasing, FixedGlide, FixedScalarTransition, FixedTransition, Q16_ONE, Q16_ONE_I32,
+    f32_to_q16_clamped, lerp_i32_q16, q16_mul, q16_to_f32, quintic_ease_out_q16,
+};
 mod raster;
 pub use raster::{CircularReveal, CircularTransition, RasterFade, mix_rgb565};
 
@@ -129,24 +132,53 @@ pub enum Easing {
 }
 
 impl Easing {
+    /// Evaluates the curve at Q16 normalized time `t_q16` (`0..=65536`) using pure integer math.
+    ///
+    /// Returns signed Q16 progress (`65536 == 1.0`), preserving overshoot for [`Self::CubicBezier`].
+    #[must_use]
+    pub fn at_q16(self, t_q16: u32) -> i32 {
+        FixedEasing::from_easing(self).at_signed(t_q16)
+    }
+
     /// Evaluates the curve at normalized time `t` (`0.0..=1.0`).
     #[must_use]
     pub fn at(self, t: f32) -> f32 {
-        let t = t.clamp(0.0, 1.0);
-        match self {
-            Self::Linear => t,
-            Self::EaseIn => t * t,
-            Self::EaseOut => 1.0 - (1.0 - t) * (1.0 - t),
-            Self::EaseInOut if t < 0.5 => 2.0 * t * t,
-            Self::EaseInOut => 1.0 - 2.0 * (1.0 - t) * (1.0 - t),
-            Self::CubicBezier(x1, y1, x2, y2) => {
-                let (x1, x2) = (x1.clamp(0.0, 1.0), x2.clamp(0.0, 1.0));
-                bezier(y1, y2, bezier_param(x1, x2, t))
+        // On soft-float MCU targets (RV32 without F extension, ARM Cortex-M without VFP),
+        // route through pure-integer Q16 evaluation with bit-level float conversions:
+        // zero soft-float library calls (`__addsf3`, `__mulsf3`, `__divsf3`).
+        #[cfg(any(
+            all(target_arch = "riscv32", not(target_feature = "f")),
+            all(target_arch = "arm", not(target_feature = "vfp2"))
+        ))]
+        {
+            let t_q16 = f32_to_q16_clamped(t, 0, Q16_ONE_I32) as u32;
+            q16_to_f32(self.at_q16(t_q16))
+        }
+        #[cfg(not(any(
+            all(target_arch = "riscv32", not(target_feature = "f")),
+            all(target_arch = "arm", not(target_feature = "vfp2"))
+        )))]
+        {
+            let t = t.clamp(0.0, 1.0);
+            match self {
+                Self::Linear => t,
+                Self::EaseIn => t * t,
+                Self::EaseOut => 1.0 - (1.0 - t) * (1.0 - t),
+                Self::EaseInOut if t < 0.5 => 2.0 * t * t,
+                Self::EaseInOut => 1.0 - 2.0 * (1.0 - t) * (1.0 - t),
+                Self::CubicBezier(x1, y1, x2, y2) => {
+                    let (x1, x2) = (x1.clamp(0.0, 1.0), x2.clamp(0.0, 1.0));
+                    bezier(y1, y2, bezier_param(x1, x2, t))
+                }
             }
         }
     }
 }
 
+#[cfg(not(any(
+    all(target_arch = "riscv32", not(target_feature = "f")),
+    all(target_arch = "arm", not(target_feature = "vfp2"))
+)))]
 #[inline]
 fn bezier(c1: f32, c2: f32, s: f32) -> f32 {
     let r = 1.0 - s;
@@ -154,6 +186,10 @@ fn bezier(c1: f32, c2: f32, s: f32) -> f32 {
 }
 
 /// Solves `bezier(x1, x2, s) == x` via 8 Newton-Raphson iterations with 32-step bisection fallback.
+#[cfg(not(any(
+    all(target_arch = "riscv32", not(target_feature = "f")),
+    all(target_arch = "arm", not(target_feature = "vfp2"))
+)))]
 fn bezier_param(x1: f32, x2: f32, x: f32) -> f32 {
     let mut s = x;
     for _ in 0..8 {
@@ -320,10 +356,26 @@ impl Glide {
         if self.duration <= 1e-6 || self.elapsed >= self.duration {
             return self.to;
         }
-        let t = (self.elapsed / self.duration).clamp(0.0, 1.0);
-        let r = 1.0 - t;
-        let quintic = 1.0 - r * r * r * r * r;
-        self.from + (self.to - self.from) * quintic
+        let t = self.elapsed / self.duration;
+        #[cfg(any(
+            all(target_arch = "riscv32", not(target_feature = "f")),
+            all(target_arch = "arm", not(target_feature = "vfp2"))
+        ))]
+        {
+            let t_q16 = f32_to_q16_clamped(t, 0, Q16_ONE_I32) as u32;
+            let quintic = q16_to_f32(quintic_ease_out_q16(t_q16) as i32);
+            self.from + (self.to - self.from) * quintic
+        }
+        #[cfg(not(any(
+            all(target_arch = "riscv32", not(target_feature = "f")),
+            all(target_arch = "arm", not(target_feature = "vfp2"))
+        )))]
+        {
+            let t = t.clamp(0.0, 1.0);
+            let r = 1.0 - t;
+            let quintic = 1.0 - r * r * r * r * r;
+            self.from + (self.to - self.from) * quintic
+        }
     }
 
     /// Returns `true` while the scroll offset is still gliding toward `to`.

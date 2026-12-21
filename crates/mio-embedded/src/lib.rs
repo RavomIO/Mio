@@ -42,8 +42,9 @@ pub use font::{
 pub use geometry::{Corners, Rect};
 pub use icon::{draw_icon, draw_icon_rotated};
 pub use motion::{
-    AnimContext, AnimKey, Animator, CircularReveal, CircularTransition, Easing, Glide, Motion,
-    RasterFade, Transition, mix_rgb565,
+    AnimContext, AnimKey, Animator, CircularReveal, CircularTransition, Easing, FixedEasing,
+    FixedGlide, FixedScalarTransition, FixedTransition, Glide, Motion, Q16_ONE, RasterFade,
+    Transition, lerp_i32_q16, mix_rgb565, q16_mul,
 };
 pub use pal::{
     AgentContext, AgentState, Clock, EmbeddedPal, FrameInput, GestureDirection, GestureKind,

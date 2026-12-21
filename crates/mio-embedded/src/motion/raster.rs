@@ -406,9 +406,9 @@ impl CircularTransition {
             if elapsed >= self.duration as u64 {
                 1000
             } else {
-                let t = (elapsed as f32 / self.duration as f32).clamp(0.0, 1.0);
-                let eased = self.easing.at(t).clamp(0.0, 1.0);
-                ((eased * 1000.0 + 0.5) as u16).clamp(self.drawn_permille, 1000)
+                let t_q16 = ((elapsed << 16) / self.duration as u64) as u32;
+                let eased = self.easing.at_q16(t_q16).clamp(0, 65_536) as u32;
+                (((eased * 1000 + 32_768) >> 16) as u16).clamp(self.drawn_permille, 1000)
             }
         };
 
