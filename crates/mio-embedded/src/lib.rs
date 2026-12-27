@@ -41,7 +41,10 @@ pub use font::{
 };
 pub use geometry::{Corners, Rect};
 pub use icon::{draw_icon, draw_icon_rotated};
-pub use motion::{AnimContext, AnimKey, Animator, Easing, Glide, Motion, Transition};
+pub use motion::{
+    AnimContext, AnimKey, Animator, CircularReveal, DiffCrossfade, Easing, FixedEasing,
+    FixedTransition, Glide, Motion, RasterFade, Transition,
+};
 pub use pal::{
     AgentContext, AgentState, Clock, EmbeddedPal, FrameInput, GestureDirection, GestureKind,
     InputSource, InputTracker, MergedInput, NullInput, Pal, PalError, PalEvent, VoiceIntent,

@@ -2,17 +2,20 @@
 const ONE: u32 = 1 << 16;
 
 /// Bounded Q16 curves. Use `Easing` for arbitrary cubic curves and overshoot.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FixedEasing {
     Linear,
     EaseIn,
     EaseOut,
     EaseInOut,
+    /// Cubic ease-out (`1 - (1 - t)^3`).
+    CubicOut,
 }
 
 impl FixedEasing {
     /// Map normalized time to progress; both saturate at 65536.
-    pub fn at(self, t: u32) -> u32 {
+    #[inline]
+    pub const fn at(self, t: u32) -> u32 {
         if t >= ONE {
             return ONE;
         }
@@ -26,6 +29,10 @@ impl FixedEasing {
             Self::EaseOut => ONE - ((r * r + 32768) >> 16),
             Self::EaseInOut if t < ONE / 2 => (t * t + 16384) >> 15,
             Self::EaseInOut => ONE - ((r * r + 16384) >> 15),
+            Self::CubicOut => {
+                let r2 = (r * r + 32768) >> 16;
+                ONE - ((r2 * r + 32768) >> 16)
+            }
         }
     }
 }
@@ -114,6 +121,23 @@ mod tests {
                 assert!((fixed.at(t) as f32 - expected).abs() <= 1.0);
             }
         }
+    }
+
+    #[test]
+    fn cubic_out_matches_float_within_one_unit() {
+        for t in 0..=ONE {
+            let x = t as f64 / ONE as f64;
+            let r = 1.0 - x;
+            let expected = (1.0 - r * r * r) * ONE as f64;
+            let actual = FixedEasing::CubicOut.at(t) as f64;
+            assert!(
+                (actual - expected).abs() <= 1.0,
+                "t={t}: actual={actual}, expected={expected}"
+            );
+        }
+        assert_eq!(FixedEasing::CubicOut.at(0), 0);
+        assert_eq!(FixedEasing::CubicOut.at(ONE), ONE);
+        assert_eq!(FixedEasing::CubicOut.at(u32::MAX), ONE);
     }
 
     #[test]

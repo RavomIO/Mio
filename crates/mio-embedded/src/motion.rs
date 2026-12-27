@@ -13,9 +13,9 @@ use crate::IRect;
 use crate::damage::DamageList;
 
 mod fixed;
-pub use fixed::{FixedEasing, FixedTransition};
 mod raster;
-pub use raster::{CircularReveal, RasterFade, mix_rgb565};
+pub use fixed::{FixedEasing, FixedTransition};
+pub use raster::{CircularReveal, DiffCrossfade, RasterFade, mix_rgb565};
 
 /// How a value moves toward its target: duration across `0.0..=1.0` (or full move in length mode)
 /// and the [`Easing`] curve it follows (mirrors `cpui::Motion`).
