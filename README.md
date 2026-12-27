@@ -1,6 +1,6 @@
 # Mio
 
-源自 [CPUI](https://cpui.io/zh-cn/)（`v0.3.0`, Apache-2.0）的独立嵌入式图形引擎。核心位于 `crates/mio-embedded`，为裸机 MCU 和 Linux MPU 提供 `#![no_std]`、零堆分配的渲染路径。工作区保留桌面 CPUI 源码供参考，不要求 API 跟随上游，也不依赖 RavomIO。
+面向裸机 MCU 与 Linux MPU 的独立嵌入式图形引擎。核心位于 `crates/mio-embedded`，提供 `#![no_std]`、零堆分配的渲染与动效路径。
 
 - 无 FPU 设备可使用 `motion::FixedTransition` 和 `FixedEasing`，将每帧采样的 Q16 进度传给 `Color::lerp_q16`。
 - 中文页面可用 `frame::Frame::<N, B>::record` 布局一次，再逐条带 `replay`。N 是命令数，B 是掩码字节预算；容量不足会返回错误。内存紧张时可继续使用即时绘制。见 [RV32 实测](docs/G5-rv32.md)。
@@ -12,21 +12,19 @@
 - **Linux MPU**（`feature = "linux-fb"`：零第三方依赖的 `/dev/fb0` 脏区直写 + `evdev` 触摸/按键解码 `EvdevMapper`，免 X11/Wayland，支持树莓派等 `aarch64-unknown-linux-musl`）
 - **桌面 OS 实时仿真宿主**（`feature = "os"`：`winit` + `softbuffer` 原生窗口 `OsPal`，支持三端分辨率一键热切换、`D` 键脏矩形线框透视、`crates/mio-embedded/examples/live_ui.cfg` 零重编译热更新，以及 `--sync-serial /dev/ttyACM0` 与真实开发板联机实时同步）
 
-> **开源协议与商标声明**：本项目基于 Apache-2.0 协议开源（见 `LICENSE`、`NOTICE`、`TRADEMARKS.md`）。Apache-2.0 不授予 `CPUI` 名称或 Logo 的商标许可，公开发布至 crates.io 前请使用独立包名。
+> **开源协议**：本项目基于 Apache-2.0 协议开源（见 `LICENSE`、`NOTICE`）。
 
 ## Workspace 目录结构
 
 | 路径 | 说明 |
 | :--- | :--- |
-| `crates/mio-embedded` | `#![no_std]` 零堆核心引擎：几何、脏矩形、条带/分页/裁剪表面、零堆动画器 `Animator`、`cpui-icons` 矢量光栅化、27 种嵌入式动画 UI 组件、PAL 与驱动 |
-| `crates/cpui-icons` | `#![no_std]` 零依赖 298 个 CPUI 矢量图标库（已做每图标独立静态切片改造，MCU 端 `--gc-sections` + LTO 自动剔除未引用图标，立省 ~55 KB Flash） |
-| `crates/cpui` / `crates/cpui-render` | 上游 CPUI `v0.3.0` 桌面框架与渲染层源码（同 Workspace 内可直接参考与维护） |
-| `crates/cpui-desktop` / `cpui-notify` / `cpui-test` | 上游系统托盘、通知与无头测试套件 |
+| `crates/mio-embedded` | `#![no_std]` 零堆核心引擎：几何、脏矩形、条带/分页/裁剪表面、零堆动画器 `Animator`、矢量图标光栅化、27 种嵌入式动画 UI 组件、PAL 与驱动 |
+| `crates/cpui-icons` | `#![no_std]` 零依赖 298 个矢量图标库（每图标独立静态切片，MCU 端 `--gc-sections` + LTO 自动剔除未引用图标，立省 ~55 KB Flash） |
 | `tools/mio-ui` | 独立主机 CLI（`mio-ui`）：交互式界面向导、字形子集与静态缓冲预算检查（`check`）、无窗口像素与业务回归回放（`replay`）及本地桌面预览（`preview`） |
 | `tools/cpui-fontconv` | 离线 TTF/OTF/TTC 转 `#![no_std]` `PackedFont` 字库工具 |
 | `firmware/stm32c532-oled` | 波特律动 STM32C532CCT6（144 MHz Cortex-M33）+ 1.3" SH1106 I2C OLED 4 标签页全套动画组件真机固件 |
-| `firmware/riscv32-qemu` | `riscv32imc-unknown-none-elf` 裸机 ST7789 + SH1106 + `Animator` + `cpui-icons` QEMU 自动化回归固件 |
-| `docs/` | 完整中英文 CPUI 设计、布局、主题与组件文档（`docs/zh-CN/`） |
+| `firmware/riscv32-qemu` | `riscv32imc-unknown-none-elf` 裸机 ST7789 + SH1106 + `Animator` + 矢量图标 QEMU 自动化回归固件 |
+| `docs/` | 设计、基准实测与架构文档 |
 
 ## 快速体验：独立 CLI（`mio-ui`）
 
@@ -49,7 +47,7 @@ cd panel
 
 | Feature | 作用与适用端 | 第三方依赖 |
 | :--- | :--- | :--- |
-| *(无 / 默认)* | `#![no_std]` 零堆核心（几何、脏矩形、条带/分页/裁剪表面、5×7 字库与 `PackedFont` 1/2/4/8-bpp 中文字库、`HwAccel2d` / DMA 乒乓流水线、`FixedText`、PAL、`Motion`/`Animator`、`cpui-icons` 光栅化、27 种 CPUI 组件） | `cpui-icons`, `libm` |
+| *(无 / 默认)* | `#![no_std]` 零堆核心（几何、脏矩形、条带/分页/裁剪表面、5×7 字库与 `PackedFont` 1/2/4/8-bpp 中文字库、`HwAccel2d` / DMA 乒乓流水线、`FixedText`、PAL、`Motion`/`Animator`、矢量图标光栅化、27 种嵌入式组件） | `cpui-icons`, `libm` |
 | `embedded` | `embedded-hal` 1.0 硬件驱动（`St7789` SPI、`Ssd1306I2c`/`Ssd1306Spi` 含 SH1106/CH1116、`BitBangI2c`、`GpioKeypad`） | `embedded-hal` |
 | `defmt` | 为核心几何、像素、帧统计与错误枚举派生 `defmt::Format` 裸机日志 | `defmt` |
 | `std` | 为自定义错误枚举补充 `std::error::Error` 并启用 `cpui-icons/std` SVG 导出 | 无 |
@@ -69,10 +67,10 @@ mio-embedded = { path = "crates/mio-embedded", default-features = false, feature
 mio-embedded = { path = "crates/mio-embedded", default-features = false, features = ["os"] }
 ```
 
-## `#![no_std]` 零堆动画引擎与 27 种嵌入式 CPUI 组件
+## `#![no_std]` 零堆动画引擎与 27 种嵌入式组件
 
 ### 1. 零堆动画引擎（`src/motion.rs`）
-- **曲线与过渡**：完整移植上游 `Motion`、`Easing`（`Linear`、`EaseIn`、`EaseOut`、`EaseInOut`、`CubicBezier(x1, y1, x2, y2)` 牛顿迭代 + 二分求解，含 `Motion::DEFAULT` / `Motion::REVEAL` / `Motion::SPRING` 回弹预设）、无跳变中途改向 `Transition` 与五次方缓出滚动 `Glide`。
+- **曲线与过渡**：内置 `Motion`、`Easing`（`Linear`、`EaseIn`、`EaseOut`、`EaseInOut`、`CubicBezier(x1, y1, x2, y2)` 牛顿迭代 + 二分求解，含 `Motion::DEFAULT` / `Motion::REVEAL` / `Motion::SPRING` 回弹预设）、无跳变中途改向 `Transition` 与五次方缓出滚动 `Glide`。
 - **多分页/多条带安全 + 自动脏矩形收口**：固定容量 `Animator<SLOTS, DIRTY>` 在同一帧的 8 个 OLED 页或 60 个 ST7789 条带遍历中严格只推进一次 `dt`；过渡期间自动记录运动控件的最小脏矩形，过渡结束后 `is_animating() == false`，MCU 自动回到 **`0 B/frame` 零总线空闲**。
 - **自定义动画 API**：`ui.animate(key, target)`、`ui.animate_with(key, target, motion)`、`ui.animate_bool(key, on, motion)`、`ui.animate_length(key, target, motion)`、`Color::lerp`。
 
