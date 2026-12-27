@@ -10,8 +10,14 @@ mio-embedded = { path = "../../crates/mio-embedded", default-features = false, f
 embedded-hal = "1.0"
 
 [profile.release]
-opt-level = 3
+opt-level = "s"
 lto = true
 codegen-units = 1
 panic = "abort"
 strip = false
+
+[profile.release.package.mio-embedded]
+opt-level = 3
+
+[profile.release.package.cpui-icons]
+opt-level = 3

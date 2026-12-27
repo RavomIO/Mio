@@ -202,6 +202,7 @@ mod pty_tests {
         master: fs::File,
         master_fd: i32,
         child: std::process::Child,
+        buf: Vec<u8>,
     }
 
     fn spawn_in_pty(
@@ -213,19 +214,24 @@ mod pty_tests {
     ) -> PtySession {
         let mut master_fd: i32 = -1;
         let mut slave_fd: i32 = -1;
-        let ws = libc::winsize {
+        #[allow(unused_mut)]
+        let mut ws = libc::winsize {
             ws_row: rows,
             ws_col: cols,
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
+        #[cfg(target_vendor = "apple")]
+        let ws_ptr: *mut libc::winsize = &mut ws;
+        #[cfg(not(target_vendor = "apple"))]
+        let ws_ptr: *const libc::winsize = &ws;
         let rc = unsafe {
             libc::openpty(
                 &mut master_fd,
                 &mut slave_fd,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
-                &ws,
+                ws_ptr,
             )
         };
         assert_eq!(rc, 0, "openpty failed");
@@ -261,10 +267,38 @@ mod pty_tests {
             master,
             master_fd,
             child,
+            buf: Vec::new(),
         }
     }
 
     impl PtySession {
+        fn wait_for(&mut self, needle: &str) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let mut chunk = [0u8; 4096];
+            while std::time::Instant::now() < deadline {
+                if String::from_utf8_lossy(&self.buf).contains(needle) {
+                    return;
+                }
+                let mut pfd = libc::pollfd {
+                    fd: self.master_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let ready = unsafe { libc::poll(&mut pfd, 1, 50) };
+                if ready > 0 && (pfd.revents & libc::POLLIN) != 0 {
+                    match self.master.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => self.buf.extend_from_slice(&chunk[..n]),
+                        Err(e) if e.raw_os_error() == Some(libc::EIO) => break,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) => panic!("pty poll read error: {e}"),
+                    }
+                } else if ready > 0 && (pfd.revents & (libc::POLLHUP | libc::POLLERR)) != 0 {
+                    break;
+                }
+            }
+        }
+
         fn resize(&self, cols: u16, rows: u16) {
             let ws = libc::winsize {
                 ws_row: rows,
@@ -277,26 +311,53 @@ mod pty_tests {
             }
         }
 
+        fn drain_for(&mut self, duration_ms: u64) {
+            let deadline = std::time::Instant::now() + Duration::from_millis(duration_ms);
+            let mut chunk = [0u8; 4096];
+            loop {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                let timeout_ms = remaining.as_millis().min(20) as i32;
+                let mut pfd = libc::pollfd {
+                    fd: self.master_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let ready = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+                if ready > 0 && (pfd.revents & libc::POLLIN) != 0 {
+                    match self.master.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => self.buf.extend_from_slice(&chunk[..n]),
+                        Err(e) if e.raw_os_error() == Some(libc::EIO) => break,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) => panic!("pty drain read error: {e}"),
+                    }
+                } else if remaining.is_zero()
+                    || (ready > 0 && (pfd.revents & (libc::POLLHUP | libc::POLLERR)) != 0)
+                {
+                    break;
+                }
+            }
+        }
+
         fn send(&mut self, bytes: &[u8], pause_ms: u64) {
             self.master.write_all(bytes).unwrap();
             self.master.flush().unwrap();
-            thread::sleep(Duration::from_millis(pause_ms));
+            self.drain_for(pause_ms);
         }
 
         fn finish(mut self) -> (std::process::ExitStatus, String) {
-            let mut buf = Vec::new();
             let mut chunk = [0u8; 4096];
             loop {
                 match self.master.read(&mut chunk) {
                     Ok(0) => break,
-                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    Ok(n) => self.buf.extend_from_slice(&chunk[..n]),
                     Err(e) if e.raw_os_error() == Some(libc::EIO) => break,
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(e) => panic!("pty read error: {e}"),
                 }
             }
             let status = self.child.wait().unwrap();
-            (status, String::from_utf8_lossy(&buf).into_owned())
+            (status, String::from_utf8_lossy(&self.buf).into_owned())
         }
     }
 
@@ -307,7 +368,7 @@ mod pty_tests {
         fs::create_dir(wiz_dir.path().join("exists")).unwrap();
 
         let mut sess = spawn_in_pty(wiz_dir.path(), &["new"], 80, 24, &[]);
-        thread::sleep(Duration::from_millis(120));
+        sess.wait_for("项目目录");
 
         // 1) Existing dir rejected in place
         sess.send(b"exists\r", 90);
@@ -348,7 +409,7 @@ mod pty_tests {
         // 1) Ctrl+C cancels cleanly without creating files.
         let cdir = tempfile::tempdir().unwrap();
         let mut sc = spawn_in_pty(cdir.path(), &["new"], 80, 24, &[]);
-        thread::sleep(Duration::from_millis(120));
+        sc.wait_for("项目目录");
         sc.send(b"cancelled_ui\r", 90);
         sc.send(b"\x03", 90);
         let (stc, outc) = sc.finish();
@@ -365,7 +426,7 @@ mod pty_tests {
             20,
             &[("NO_COLOR", "1")],
         );
-        thread::sleep(Duration::from_millis(120));
+        sn.wait_for("项目目录");
         sn.resize(120, 30);
         sn.resize(40, 20);
         thread::sleep(Duration::from_millis(60));
@@ -380,7 +441,7 @@ mod pty_tests {
         // 3) TERM=dumb uses pure ASCII with zero ANSI escape codes.
         let ddir = tempfile::tempdir().unwrap();
         let mut sd = spawn_in_pty(ddir.path(), &["new"], 80, 24, &[("TERM", "dumb")]);
-        thread::sleep(Duration::from_millis(120));
+        sd.wait_for("项目目录");
         sd.send(b"dumb_panel\n", 80);
         sd.send(b"1\n", 80); // dashboard
         sd.send(b"2\n", 80); // rgb565

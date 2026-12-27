@@ -11,4 +11,12 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-exec python3 scripts/asset_pipeline.py "$@"
+PYTHON_BIN="python3"
+for candidate in python3 python3.13 python3.12 python3.11; do
+    if command -v "$candidate" >/dev/null 2>&1 && "$candidate" -c 'import tomllib' >/dev/null 2>&1; then
+        PYTHON_BIN="$candidate"
+        break
+    fi
+done
+
+exec "$PYTHON_BIN" scripts/asset_pipeline.py "$@"
