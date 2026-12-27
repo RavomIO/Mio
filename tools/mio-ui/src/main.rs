@@ -25,6 +25,9 @@ const AFTER_HELP: &str = "\
     mio-ui check [--json]        检查内置字形覆盖、许可资源与静态缓冲预算
     mio-ui replay [case] [--json] 运行固定输入与时钟回放，比对业务状态与像素摘要
 
+  资源烘焙
+    mio-ui bake-icons --out <dir> <Icon:Size>...  使用 SSAA 预烘焙 8-bpp 图标掩码
+
   桌面交互
     mio-ui preview               打开桌面模拟器窗口（需要图形会话，无需连接开发板）
 
@@ -73,6 +76,21 @@ enum Action {
         /// 以带版本号的 JSON 文档输出结果
         #[arg(long)]
         json: bool,
+    },
+    /// 使用超采样抗锯齿（SSAA）预烘焙矢量图标为 8-bpp `<Name><Size>.mask` 文件
+    BakeIcons {
+        /// 输出目录（不存在时自动创建）
+        #[arg(long)]
+        out: PathBuf,
+        /// 超采样倍率（1..=8，默认 8）
+        #[arg(long, default_value_t = 8)]
+        ss: u8,
+        /// Alpha Gamma 曲线（如 0.85 用于浅底笔画增强，1.0 表示线性）
+        #[arg(long, default_value_t = 0.85)]
+        gamma: f32,
+        /// 图标规格列表，格式 `<IconName>:<Size>`（例如 `Bluetooth:18 ChevronUp:16`）
+        #[arg(required = true)]
+        specs: Vec<String>,
     },
 }
 
@@ -710,6 +728,77 @@ fn run_preview() -> Result<()> {
     Ok(())
 }
 
+fn parse_icon_spec(spec: &str) -> Result<(mio_embedded::IconName, i32)> {
+    let (name, size_str) = spec
+        .split_once(':')
+        .ok_or_else(|| anyhow!("图标规格 `{spec}` 格式无效，应为 `<IconName>:<Size>`（如 `Bluetooth:18`）"))?;
+    let size: i32 = size_str
+        .parse()
+        .with_context(|| format!("图标规格 `{spec}` 中的尺寸 `{size_str}` 不是有效整数"))?;
+    ensure!(size > 0, "图标规格 `{spec}` 的尺寸必须大于 0（当前为 {size}）");
+    let icon = mio_embedded::IconName::ALL
+        .iter()
+        .copied()
+        .find(|candidate| candidate.name() == name)
+        .ok_or_else(|| {
+            if let Some(suggestion) = mio_embedded::IconName::ALL
+                .iter()
+                .find(|candidate| candidate.name().eq_ignore_ascii_case(name))
+            {
+                anyhow!(
+                    "未知图标 `{name}`（大小写敏感；你是否想输入 `{}`？）",
+                    suggestion.name()
+                )
+            } else {
+                anyhow!("未知图标 `{name}`（请使用 `cpui_icons::IconName` 变体名，如 `Bluetooth`、`ChevronUp`）")
+            }
+        })?;
+    Ok((icon, size))
+}
+
+fn run_bake_icons(out: PathBuf, ss: u8, gamma: f32, specs: Vec<String>) -> Result<()> {
+    ensure!(
+        (1..=8).contains(&ss),
+        "超采样倍率 `--ss` 必须在 1..=8 之间（当前为 {ss}）"
+    );
+    ensure!(
+        gamma.is_finite() && gamma > 0.0 && gamma <= 10.0,
+        "Gamma 参数 `--gamma` 必须在 (0.0, 10.0] 范围内（当前为 {gamma}）"
+    );
+    let gamma_x100 = (gamma * 100.0).round().clamp(1.0, u16::MAX as f32) as u16;
+
+    let mut parsed = Vec::with_capacity(specs.len());
+    for spec in &specs {
+        parsed.push(parse_icon_spec(spec)?);
+    }
+
+    fs::create_dir_all(&out)
+        .with_context(|| format!("无法创建输出目录 {}", out.display()))?;
+
+    for (icon, size) in &parsed {
+        let len = (*size as usize)
+            .checked_mul(*size as usize)
+            .ok_or_else(|| anyhow!("图标 `{}:{size}` 尺寸过大导致缓冲区溢出", icon.name()))?;
+        let mut mask = vec![0u8; len];
+        let written = mio_embedded::rasterize_icon_ssaa(*icon, *size, ss, gamma_x100, &mut mask)
+            .ok_or_else(|| anyhow!("烘焙图标 `{}:{size}` 失败", icon.name()))?;
+        let file_name = format!("{}{}.mask", icon.name(), size);
+        let file_path = out.join(&file_name);
+        fs::write(&file_path, &mask[..written])
+            .with_context(|| format!("写入掩码文件失败：{}", file_path.display()))?;
+    }
+
+    println!(
+        "baked {} icon mask(s) into {} (ss={}x{}, gamma={:.2})",
+        parsed.len(),
+        out.display(),
+        ss,
+        ss,
+        f32::from(gamma_x100) / 100.0
+    );
+    Ok(())
+}
+
 fn run_cli() -> Result<()> {
     match Cli::parse().command {
         Action::New {
@@ -733,6 +822,12 @@ fn run_cli() -> Result<()> {
         Action::Preview => run_preview(),
         Action::Check { json } => run_check(json),
         Action::Replay { case, json } => run_replay(case, json),
+        Action::BakeIcons {
+            out,
+            ss,
+            gamma,
+            specs,
+        } => run_bake_icons(out, ss, gamma, specs),
     }
 }
 

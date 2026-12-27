@@ -391,3 +391,73 @@ mod pty_tests {
         assert!(ddir.path().join("dumb_panel/mio-ui.toml").is_file());
     }
 }
+
+#[test]
+fn bake_icons_emits_catcat_format_ssaa_masks_and_validates_args() {
+    let d = tempfile::tempdir().unwrap();
+    let out_dir = d.path().join("masks");
+
+    let ok = mio_ui(d.path())
+        .args([
+            "bake-icons",
+            "--out",
+            out_dir.to_str().unwrap(),
+            "--ss",
+            "8",
+            "--gamma",
+            "0.85",
+            "Bluetooth:18",
+            "ChevronUp:16",
+            "Undo:16",
+            "Image:22",
+            "Palette:20",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ok.status.success(),
+        "bake-icons failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&ok.stdout),
+        String::from_utf8_lossy(&ok.stderr)
+    );
+
+    for (icon, size) in [
+        (mio_embedded::IconName::Bluetooth, 18i32),
+        (mio_embedded::IconName::ChevronUp, 16),
+        (mio_embedded::IconName::Undo, 16),
+        (mio_embedded::IconName::Image, 22),
+        (mio_embedded::IconName::Palette, 20),
+    ] {
+        let path = out_dir.join(format!("{}{}.mask", icon.name(), size));
+        let bytes = fs::read(&path).unwrap_or_else(|e| panic!("missing {}: {e}", path.display()));
+        let expected_len = (size * size) as usize;
+        assert_eq!(bytes.len(), expected_len);
+
+        let mut expected = vec![0u8; expected_len];
+        assert_eq!(
+            mio_embedded::rasterize_icon_ssaa(icon, size, 8, 85, &mut expected),
+            Some(expected_len)
+        );
+        assert_eq!(bytes, expected, "mask mismatch for {}{}", icon.name(), size);
+        assert!(
+            bytes.iter().any(|&a| a > 0 && a < 255),
+            "expected smooth AA levels in {}",
+            path.display()
+        );
+    }
+
+    // Reject unknown icon, zero size, malformed spec, and invalid ss.
+    for bad_args in [
+        vec!["bake-icons", "--out", out_dir.to_str().unwrap(), "NoSuchIcon:16"],
+        vec!["bake-icons", "--out", out_dir.to_str().unwrap(), "Bluetooth:0"],
+        vec!["bake-icons", "--out", out_dir.to_str().unwrap(), "Bluetooth18"],
+        vec!["bake-icons", "--out", out_dir.to_str().unwrap(), "--ss", "0", "Bluetooth:18"],
+        vec!["bake-icons", "--out", out_dir.to_str().unwrap(), "--ss", "9", "Bluetooth:18"],
+    ] {
+        let res = mio_ui(d.path()).args(&bad_args).output().unwrap();
+        assert!(
+            !res.status.success(),
+            "expected failure for args {bad_args:?}"
+        );
+    }
+}
