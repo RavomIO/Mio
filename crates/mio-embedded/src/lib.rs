@@ -15,6 +15,7 @@ pub mod linux_fb;
 pub mod motion;
 #[cfg(feature = "os")]
 pub mod os;
+pub mod pager;
 pub mod pal;
 pub mod pixel;
 pub mod render;
@@ -50,6 +51,7 @@ pub use motion::{
     FixedTransition, Glide, Motion, Q16_ONE, RasterFade, Transition, WipeDirection, WipeStep,
     apply_soft_leading_edge, lerp_i32_q16, mix_rgb565, q16_mul,
 };
+pub use pager::{PagerEvent, PagerSnapshot, PagerState};
 pub use pal::{
     AgentContext, AgentState, Clock, EmbeddedPal, FrameInput, GestureDirection, GestureKind,
     InputSource, InputTracker, MergedInput, NullInput, Pal, PalError, PalEvent, VoiceIntent,
