@@ -526,3 +526,6 @@ pub use interaction::{
     CompositeButtonFeedback, InteractionEvent, InteractionId, InteractionSource, InteractionState,
     MAX_ACTIVE_INTERACTIONS, StripEventGuard,
 };
+
+pub mod carousel;
+pub use carousel::{CarouselController, CarouselPauseReason};
