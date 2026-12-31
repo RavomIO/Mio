@@ -7,6 +7,7 @@ pub mod declarative;
 pub mod font;
 pub mod frame;
 mod geometry;
+pub mod grid;
 #[cfg(feature = "embedded")]
 pub mod hal;
 pub mod icon;
@@ -40,6 +41,9 @@ pub use font::{
     draw_text_line, draw_text_wrapped, is_cjk_breakable, measure_text_wrapped,
 };
 pub use geometry::{Corners, Rect};
+pub use grid::{
+    GridConfig, GridItem, GridLayoutResult, grid_column_width, grid_column_x, layout_grid,
+};
 pub use icon::{
     draw_icon, draw_icon_aa, draw_icon_rotated, draw_icon_rotated_aa, draw_shapes_rotated_aa,
     rasterize_icon_ssaa,
