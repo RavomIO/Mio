@@ -4,6 +4,7 @@ pub mod accel;
 pub mod cjk_fonts;
 pub mod damage;
 pub mod declarative;
+pub mod draw_target;
 pub mod font;
 pub mod frame;
 mod geometry;
@@ -30,6 +31,7 @@ pub use accel::{
 pub use cjk_fonts::{FONT_CJK_12_1BPP, FONT_CJK_15_4BPP, FONT_CJK_20_4BPP};
 pub use cpui_icons::{Category as IconCategory, IconName, Placement as IconPlacement, Shape as IconShape};
 pub use damage::{DamageList, MonoPage, PageIter, StripIter};
+pub use draw_target::{CanvasDrawTarget, CanvasTarget, DrawArea, DrawPoint, DrawSize, Drawable};
 pub use declarative::{
     LayoutAxis, LayoutConstraint, MAX_UI_NODES, NodeKind, ParseErrorKind, RenderSummary,
     ResponsiveTokens, ScreenTier, SizeConstraint, SpecError, ThemeToken, UI_SPEC_VERSION,
