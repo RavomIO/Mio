@@ -25,7 +25,7 @@ pub mod ui;
 
 pub use accel::{
     AccelStats, AcceleratedStripBuffer, AsyncDisplaySink, ChromArt2dSim, DmaFrameStats, HwAccel2d,
-    render_strips_accelerated_dma, render_strips_dma_ping_pong,
+    HwAccelCaps, render_strips_accelerated_dma, render_strips_dma_ping_pong,
 };
 pub use cjk_fonts::{FONT_CJK_12_1BPP, FONT_CJK_15_4BPP, FONT_CJK_20_4BPP};
 pub use cpui_icons::{Category as IconCategory, IconName, Placement as IconPlacement, Shape as IconShape};

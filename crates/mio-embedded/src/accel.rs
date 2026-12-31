@@ -37,11 +37,168 @@ impl AccelStats {
     }
 }
 
+#[inline]
+const fn is_aligned(value: usize, align: u16) -> bool {
+    let a = if align <= 1 { 1 } else { align as usize };
+    value.is_multiple_of(a)
+}
+
+/// Hardware backend capability descriptor used to filter unsupported draw parameters
+/// before invoking [`HwAccel2d`], routing them straight to the software fallback path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct HwAccelCaps {
+    /// Whether rectangular fills (`R2M`) are supported.
+    pub supports_fill: bool,
+    /// Whether rectangular pixel copies (`M2M`) are supported.
+    pub supports_blit: bool,
+    /// Whether `4-bpp` (`CM_A4`) alpha mask blending is supported.
+    pub supports_a4_mask: bool,
+    /// Whether `8-bpp` (`CM_A8`) alpha mask blending is supported.
+    pub supports_a8_mask: bool,
+    /// Whether `4-bpp` (`CM_A4`) masks must have an even pixel width.
+    pub require_even_a4_width: bool,
+    /// Required horizontal start alignment in pixels (`0` or `1` means unaligned).
+    pub x_align: u16,
+    /// Required row stride alignment in pixels (`0` or `1` means unaligned).
+    pub stride_align: u16,
+    /// Maximum supported operation width in pixels.
+    pub max_width: u16,
+    /// Maximum supported operation height in pixels.
+    pub max_height: u16,
+    /// Whether alpha masks that extend outside `clip_local` are supported.
+    pub supports_clipped_mask: bool,
+    /// Minimum rectangle area (in pixels) eligible for hardware fill/blit.
+    pub min_hw_area: i32,
+}
+
+impl HwAccelCaps {
+    /// Unrestricted capability descriptor (accepts all valid operations and formats).
+    pub const fn unrestricted() -> Self {
+        Self {
+            supports_fill: true,
+            supports_blit: true,
+            supports_a4_mask: true,
+            supports_a8_mask: true,
+            require_even_a4_width: false,
+            x_align: 1,
+            stride_align: 1,
+            max_width: u16::MAX,
+            max_height: u16::MAX,
+            supports_clipped_mask: true,
+            min_hw_area: 0,
+        }
+    }
+
+    /// Returns `true` if a fill of `local_rect` into a buffer with `dst_stride` is supported.
+    #[inline]
+    pub const fn can_fill(&self, dst_stride: usize, local_rect: IRect) -> bool {
+        if !self.supports_fill || local_rect.is_empty() || local_rect.x0 < 0 || local_rect.y0 < 0 {
+            return false;
+        }
+        let w = local_rect.width();
+        let h = local_rect.height();
+        w <= self.max_width as i32
+            && h <= self.max_height as i32
+            && w.saturating_mul(h) >= self.min_hw_area
+            && is_aligned(dst_stride, self.stride_align)
+            && is_aligned(local_rect.x0 as usize, self.x_align)
+    }
+
+    /// Returns `true` if copying `src_rect` from `src_stride` to `dst_pos` in `dst_stride` is supported.
+    #[inline]
+    pub const fn can_blit(
+        &self,
+        dst_stride: usize,
+        dst_pos: (i32, i32),
+        src_stride: usize,
+        src_rect: IRect,
+    ) -> bool {
+        if !self.supports_blit
+            || src_rect.is_empty()
+            || dst_pos.0 < 0
+            || dst_pos.1 < 0
+            || src_rect.x0 < 0
+            || src_rect.y0 < 0
+        {
+            return false;
+        }
+        let w = src_rect.width();
+        let h = src_rect.height();
+        w <= self.max_width as i32
+            && h <= self.max_height as i32
+            && w.saturating_mul(h) >= self.min_hw_area
+            && is_aligned(dst_stride, self.stride_align)
+            && is_aligned(src_stride, self.stride_align)
+            && is_aligned(dst_pos.0 as usize, self.x_align)
+            && is_aligned(src_rect.x0 as usize, self.x_align)
+    }
+
+    /// Returns `true` if blending a `bpp`-bit alpha mask of `(width, height)` at `local_pos`
+    /// clipped to `clip_local` into a buffer with `dst_stride` is supported.
+    #[inline]
+    pub const fn can_blend_alpha_mask(
+        &self,
+        dst_stride: usize,
+        clip_local: IRect,
+        local_pos: (i32, i32),
+        width: usize,
+        height: usize,
+        bpp: u8,
+    ) -> bool {
+        let fmt_ok = (bpp == 4 && self.supports_a4_mask) || (bpp == 8 && self.supports_a8_mask);
+        if !fmt_ok || width == 0 || height == 0 {
+            return false;
+        }
+        if width > self.max_width as usize || height > self.max_height as usize {
+            return false;
+        }
+        if bpp == 4 && self.require_even_a4_width && (width & 1) != 0 {
+            return false;
+        }
+        if !is_aligned(dst_stride, self.stride_align) {
+            return false;
+        }
+        if local_pos.0 < 0 {
+            if self.x_align > 1 || !self.supports_clipped_mask {
+                return false;
+            }
+        } else if !is_aligned(local_pos.0 as usize, self.x_align) {
+            return false;
+        }
+        if !self.supports_clipped_mask {
+            let x1 = (local_pos.0 as i64).saturating_add(width as i64);
+            let y1 = (local_pos.1 as i64).saturating_add(height as i64);
+            if local_pos.0 < clip_local.x0
+                || local_pos.1 < clip_local.y0
+                || x1 > clip_local.x1 as i64
+                || y1 > clip_local.y1 as i64
+            {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+impl Default for HwAccelCaps {
+    #[inline]
+    fn default() -> Self {
+        Self::unrestricted()
+    }
+}
+
 /// Hardware 2D graphics accelerator interface (STM32 Chrom-ART `DMA2D`, NXP `PXP`, ESP32-P4 `PPA`).
 ///
 /// Each method returns `true` if the hardware engine completed the operation, or `false` to
 /// transparently fall back to the CPU implementation on [`StripBuffer`].
 pub trait HwAccel2d<P: Pixel> {
+    /// Declares backend capability limits so unsupported draw parameters are routed directly
+    /// to the software fallback path without calling the hardware methods.
+    fn caps(&self) -> HwAccelCaps {
+        HwAccelCaps::unrestricted()
+    }
+
     /// Fills `local_rect` (in buffer-local coordinates `[0..stride) × [0..rows)`) with `color`.
     fn hw_fill_rect(
         &mut self,
@@ -135,14 +292,19 @@ impl<'a, P: Pixel, A: HwAccel2d<P>> AcceleratedStripBuffer<'a, P, A> {
         );
         let local_dst = (clipped.x0 - strip_r.x0, clipped.y0 - strip_r.y0);
         let dst_stride = strip_r.width() as usize;
-        if self.accel.hw_copy_blit(
-            self.strip.pixels_mut(),
-            dst_stride,
-            local_dst,
-            src,
-            src_w as usize,
-            src_sub,
-        ) {
+        if self
+            .accel
+            .caps()
+            .can_blit(dst_stride, local_dst, src_w as usize, src_sub)
+            && self.accel.hw_copy_blit(
+                self.strip.pixels_mut(),
+                dst_stride,
+                local_dst,
+                src,
+                src_w as usize,
+                src_sub,
+            )
+        {
             self.stats.hw_blits += 1;
         } else {
             self.stats.cpu_fallbacks += 1;
@@ -167,9 +329,10 @@ impl<P: Pixel, A: HwAccel2d<P>> Canvas for AcceleratedStripBuffer<'_, P, A> {
         let r = self.strip.rect();
         let local = IRect::new(0, 0, r.width(), r.height());
         let stride = r.width() as usize;
-        if self
-            .accel
-            .hw_fill_rect(self.strip.pixels_mut(), stride, local, color)
+        if self.accel.caps().can_fill(stride, local)
+            && self
+                .accel
+                .hw_fill_rect(self.strip.pixels_mut(), stride, local, color)
         {
             self.stats.hw_fills += 1;
         } else {
@@ -201,9 +364,10 @@ impl<P: Pixel, A: HwAccel2d<P>> Canvas for AcceleratedStripBuffer<'_, P, A> {
             clipped.height(),
         );
         let stride = sr.width() as usize;
-        if self
-            .accel
-            .hw_fill_rect(self.strip.pixels_mut(), stride, local, color)
+        if self.accel.caps().can_fill(stride, local)
+            && self
+                .accel
+                .hw_fill_rect(self.strip.pixels_mut(), stride, local, color)
         {
             self.stats.hw_fills += 1;
         } else {
@@ -255,19 +419,19 @@ impl<P: Pixel, A: HwAccel2d<P>> Canvas for AcceleratedStripBuffer<'_, P, A> {
         let local_pos = (pos.0 - sr.x0, pos.1 - sr.y0);
         let stride = sr.width() as usize;
 
-        if (bpp == 4 || bpp == 8)
-            && self.accel.hw_blend_alpha_mask(
-                self.strip.pixels_mut(),
-                stride,
-                clip_local,
-                local_pos,
-                width,
-                height,
-                bpp,
-                packed,
-                fg,
-            )
-        {
+        if self.accel.caps().can_blend_alpha_mask(
+            stride, clip_local, local_pos, width, height, bpp,
+        ) && self.accel.hw_blend_alpha_mask(
+            self.strip.pixels_mut(),
+            stride,
+            clip_local,
+            local_pos,
+            width,
+            height,
+            bpp,
+            packed,
+            fg,
+        ) {
             self.stats.hw_alpha_blends += 1;
         } else {
             self.stats.cpu_fallbacks += 1;
@@ -296,6 +460,13 @@ impl ChromArt2dSim {
 }
 
 impl<P: Pixel> HwAccel2d<P> for ChromArt2dSim {
+    fn caps(&self) -> HwAccelCaps {
+        HwAccelCaps {
+            min_hw_area: self.min_hw_area,
+            ..HwAccelCaps::unrestricted()
+        }
+    }
+
     fn hw_fill_rect(
         &mut self,
         dst: &mut [P],
@@ -605,5 +776,322 @@ mod tests {
             clipped.blend_alpha_mask((5, 6), 5, 4, 1, &mask_1bpp, fg);
         }
         assert_eq!(hw_1bpp, ref_1bpp);
+    }
+
+    struct SpyAccel {
+        caps: HwAccelCaps,
+        inner: ChromArt2dSim,
+        fill_calls: u32,
+        blit_calls: u32,
+        mask_calls: u32,
+    }
+
+    impl SpyAccel {
+        fn new(caps: HwAccelCaps) -> Self {
+            Self {
+                caps,
+                inner: ChromArt2dSim::new(0),
+                fill_calls: 0,
+                blit_calls: 0,
+                mask_calls: 0,
+            }
+        }
+    }
+
+    impl<P: Pixel> HwAccel2d<P> for SpyAccel {
+        fn caps(&self) -> HwAccelCaps {
+            self.caps
+        }
+
+        fn hw_fill_rect(
+            &mut self,
+            dst: &mut [P],
+            stride: usize,
+            local_rect: IRect,
+            color: Color,
+        ) -> bool {
+            self.fill_calls += 1;
+            self.inner.hw_fill_rect(dst, stride, local_rect, color)
+        }
+
+        fn hw_copy_blit(
+            &mut self,
+            dst: &mut [P],
+            dst_stride: usize,
+            dst_pos: (i32, i32),
+            src: &[P],
+            src_stride: usize,
+            src_rect: IRect,
+        ) -> bool {
+            self.blit_calls += 1;
+            self.inner
+                .hw_copy_blit(dst, dst_stride, dst_pos, src, src_stride, src_rect)
+        }
+
+        fn hw_blend_alpha_mask(
+            &mut self,
+            dst: &mut [P],
+            dst_stride: usize,
+            clip_local: IRect,
+            local_pos: (i32, i32),
+            width: usize,
+            height: usize,
+            bpp: u8,
+            packed: &[u8],
+            fg: Color,
+        ) -> bool {
+            self.mask_calls += 1;
+            self.inner.hw_blend_alpha_mask(
+                dst, dst_stride, clip_local, local_pos, width, height, bpp, packed, fg,
+            )
+        }
+    }
+
+    #[test]
+    fn caps_filter_unsupported_fill_blit_and_mask_without_calling_hw() {
+        let bg = Rgb565(0x1082);
+        let fg = Color::rgb(0x80, 0x40, 0xf0);
+        let mask_4bpp = [0x0f, 0x8c, 0xf4, 0x3a, 0xe7, 0x51, 0x9b, 0x26, 0xdf, 0x40];
+        let src_tile = [Rgb565(0xf800); 16];
+
+        // (name, caps, strip_rect, fill_rect, expect_hw_fill)
+        let fill_cases = [
+            (
+                "legal aligned fill",
+                HwAccelCaps {
+                    x_align: 4,
+                    stride_align: 4,
+                    max_width: 8,
+                    max_height: 8,
+                    ..HwAccelCaps::unrestricted()
+                },
+                IRect::new(0, 0, 12, 8),
+                IRect::new(4, 1, 4, 4),
+                true,
+            ),
+            (
+                "unaligned x origin",
+                HwAccelCaps {
+                    x_align: 4,
+                    ..HwAccelCaps::unrestricted()
+                },
+                IRect::new(0, 0, 12, 8),
+                IRect::new(3, 1, 4, 4),
+                false,
+            ),
+            (
+                "unaligned stride",
+                HwAccelCaps {
+                    stride_align: 4,
+                    ..HwAccelCaps::unrestricted()
+                },
+                IRect::new(0, 0, 10, 8),
+                IRect::new(0, 0, 4, 4),
+                false,
+            ),
+            (
+                "oversized width",
+                HwAccelCaps {
+                    max_width: 4,
+                    ..HwAccelCaps::unrestricted()
+                },
+                IRect::new(0, 0, 12, 8),
+                IRect::new(0, 0, 6, 4),
+                false,
+            ),
+            (
+                "fill disabled",
+                HwAccelCaps {
+                    supports_fill: false,
+                    ..HwAccelCaps::unrestricted()
+                },
+                IRect::new(0, 0, 12, 8),
+                IRect::new(0, 0, 4, 4),
+                false,
+            ),
+        ];
+
+        for (name, caps, strip_r, rect, expect_hw) in fill_cases {
+            let len = (strip_r.width() * strip_r.height()) as usize;
+            let mut hw_buf = [bg; 128];
+            let mut ref_buf = [bg; 128];
+            let mut spy = SpyAccel::new(caps);
+            {
+                let mut canvas =
+                    AcceleratedStripBuffer::new(strip_r, &mut hw_buf[..len], &mut spy).unwrap();
+                canvas.fill_rect(rect, fg);
+                assert_eq!(canvas.stats().hw_fills, u32::from(expect_hw), "{name}");
+                assert_eq!(
+                    canvas.stats().cpu_fallbacks,
+                    u32::from(!expect_hw),
+                    "{name}"
+                );
+            }
+            assert_eq!(spy.fill_calls, u32::from(expect_hw), "{name}");
+            {
+                let mut sw = StripBuffer::new(strip_r, &mut ref_buf[..len]).unwrap();
+                sw.fill_rect(rect, fg);
+            }
+            assert_eq!(&hw_buf[..len], &ref_buf[..len], "{name}");
+        }
+
+        // (name, caps, strip_r, dst_pos, expect_hw_blit)
+        let blit_cases = [
+            (
+                "legal aligned blit",
+                HwAccelCaps {
+                    x_align: 2,
+                    stride_align: 4,
+                    max_width: 4,
+                    max_height: 4,
+                    ..HwAccelCaps::unrestricted()
+                },
+                IRect::new(0, 0, 12, 8),
+                (2, 2),
+                true,
+            ),
+            (
+                "unaligned blit x origin",
+                HwAccelCaps {
+                    x_align: 4,
+                    ..HwAccelCaps::unrestricted()
+                },
+                IRect::new(0, 0, 12, 8),
+                (3, 2),
+                false,
+            ),
+            (
+                "oversized blit",
+                HwAccelCaps {
+                    max_height: 2,
+                    ..HwAccelCaps::unrestricted()
+                },
+                IRect::new(0, 0, 12, 8),
+                (0, 0),
+                false,
+            ),
+        ];
+
+        for (name, caps, strip_r, dst_pos, expect_hw) in blit_cases {
+            let len = (strip_r.width() * strip_r.height()) as usize;
+            let mut hw_buf = [bg; 128];
+            let mut ref_buf = [bg; 128];
+            let mut spy = SpyAccel::new(caps);
+            {
+                let mut canvas =
+                    AcceleratedStripBuffer::new(strip_r, &mut hw_buf[..len], &mut spy).unwrap();
+                canvas.blit_pixels(dst_pos, &src_tile, 4, 4);
+                assert_eq!(canvas.stats().hw_blits, u32::from(expect_hw), "{name}");
+                assert_eq!(
+                    canvas.stats().cpu_fallbacks,
+                    u32::from(!expect_hw),
+                    "{name}"
+                );
+            }
+            assert_eq!(spy.blit_calls, u32::from(expect_hw), "{name}");
+            {
+                let mut sw = StripBuffer::new(strip_r, &mut ref_buf[..len]).unwrap();
+                for row in 0..4usize {
+                    for col in 0..4usize {
+                        sw.set_pixel(
+                            dst_pos.0 + col as i32,
+                            dst_pos.1 + row as i32,
+                            src_tile[row * 4 + col].to_color(),
+                        );
+                    }
+                }
+            }
+            assert_eq!(&hw_buf[..len], &ref_buf[..len], "{name}");
+        }
+
+        // (name, caps, width, height, bpp, pos, expect_hw_mask)
+        let mask_cases = [
+            (
+                "odd-width A4 rejected when require_even_a4_width",
+                HwAccelCaps {
+                    require_even_a4_width: true,
+                    ..HwAccelCaps::unrestricted()
+                },
+                5,
+                4,
+                4,
+                (0, 0),
+                false,
+            ),
+            (
+                "even-width A4 accepted",
+                HwAccelCaps {
+                    require_even_a4_width: true,
+                    ..HwAccelCaps::unrestricted()
+                },
+                4,
+                4,
+                4,
+                (0, 0),
+                true,
+            ),
+            (
+                "unaligned A4 origin rejected",
+                HwAccelCaps {
+                    x_align: 4,
+                    ..HwAccelCaps::unrestricted()
+                },
+                4,
+                4,
+                4,
+                (1, 0),
+                false,
+            ),
+            (
+                "clipped mask rejected when supports_clipped_mask=false",
+                HwAccelCaps {
+                    supports_clipped_mask: false,
+                    ..HwAccelCaps::unrestricted()
+                },
+                4,
+                4,
+                4,
+                (-1, 0),
+                false,
+            ),
+            (
+                "1bpp rejected",
+                HwAccelCaps::unrestricted(),
+                4,
+                4,
+                1,
+                (0, 0),
+                false,
+            ),
+        ];
+
+        let strip_r = IRect::new(0, 0, 12, 8);
+        for (name, caps, w, h, bpp, pos, expect_hw) in mask_cases {
+            let len = (strip_r.width() * strip_r.height()) as usize;
+            let mut hw_buf = [bg; 128];
+            let mut ref_buf = [bg; 128];
+            let mut spy = SpyAccel::new(caps);
+            {
+                let mut canvas =
+                    AcceleratedStripBuffer::new(strip_r, &mut hw_buf[..len], &mut spy).unwrap();
+                canvas.blend_alpha_mask(pos, w, h, bpp, &mask_4bpp, fg);
+                assert_eq!(
+                    canvas.stats().hw_alpha_blends,
+                    u32::from(expect_hw),
+                    "{name}"
+                );
+                assert_eq!(
+                    canvas.stats().cpu_fallbacks,
+                    u32::from(!expect_hw),
+                    "{name}"
+                );
+            }
+            assert_eq!(spy.mask_calls, u32::from(expect_hw), "{name}");
+            {
+                let mut sw = StripBuffer::new(strip_r, &mut ref_buf[..len]).unwrap();
+                sw.blend_alpha_mask(pos, w, h, bpp, &mask_4bpp, fg);
+            }
+            assert_eq!(&hw_buf[..len], &ref_buf[..len], "{name}");
+        }
     }
 }
