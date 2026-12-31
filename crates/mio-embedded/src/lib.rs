@@ -512,3 +512,6 @@ pub use modifier::{
     Modifier, ModifierConstraints, ModifierError, ModifierLayout, expand_modifiers,
     resolve_modifiers,
 };
+
+pub mod tile_brush;
+pub use tile_brush::{TileBrush, TileMode};
