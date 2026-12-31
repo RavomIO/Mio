@@ -1,5 +1,6 @@
 #![cfg_attr(not(feature = "std"), no_std)]
 
+pub mod a11y;
 pub mod accel;
 pub mod animated;
 pub mod cjk_fonts;
@@ -36,6 +37,9 @@ pub mod tricolor;
 pub mod ui;
 pub mod vlist_draft;
 
+pub use a11y::{
+    A11yTree, MAX_SEMANTIC_NODES, MAX_TRAVERSAL_GROUPS, SemanticNode, TraversalGroup,
+};
 pub use accel::{
     AccelStats, AcceleratedStripBuffer, AsyncDisplaySink, BackendCost, ChromArt2dSim,
     DmaFrameStats, DrawCostModel, DrawOp, DrawTarget, HwAccel2d, render_strips_accelerated_dma,
