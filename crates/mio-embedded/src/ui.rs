@@ -5654,6 +5654,128 @@ mod tabs_layout_tests {
     }
 }
 
+/// Result of a side-effect-free dry layout measurement (inspired by Flutter's `getDryLayout`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum DrySize {
+    /// Exact `(width, height)` in physical pixels under the supplied constraints.
+    Exact(i32, i32),
+    /// Size cannot be estimated without dynamic layout or runtime state.
+    #[default]
+    Unknown,
+}
+
+impl DrySize {
+    /// Returns `Some((width, height))` when exact dimensions are known.
+    #[inline]
+    pub const fn size(self) -> Option<(i32, i32)> {
+        match self {
+            Self::Exact(w, h) => Some((w, h)),
+            Self::Unknown => None,
+        }
+    }
+
+    /// Returns `true` when exact dimensions are known.
+    #[inline]
+    pub const fn is_known(self) -> bool {
+        matches!(self, Self::Exact(_, _))
+    }
+}
+
+/// Side-effect-free widget specification for dry layout queries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MeasureSpec<'a> {
+    Heading(&'a str),
+    Label(&'a str),
+    LabelWith(&'a str, Style),
+    Paragraph { text: &'a str, max_width: Option<i32> },
+    Badge(&'a str),
+    Avatar,
+    Button { text: &'a str, style: Style },
+    Switch(&'a str),
+    Checkbox(&'a str),
+    Divider,
+    Unknown,
+}
+
+/// Computes the dry layout size of `spec` using `font` within `max_width` pixels.
+///
+/// This function is completely pure: it never draws, consumes input, advances animations,
+/// or modifies focus state.
+pub fn measure_with_font(
+    font: &'static dyn TextFont,
+    spec: MeasureSpec<'_>,
+    max_width: i32,
+) -> DrySize {
+    match spec {
+        MeasureSpec::Heading(text) => {
+            let (tw, th) = font.measure_line(text);
+            DrySize::Exact(tw, th + 3)
+        }
+        MeasureSpec::Label(text) => {
+            let (tw, th) = font.measure_line(text);
+            DrySize::Exact(tw, th)
+        }
+        MeasureSpec::LabelWith(text, style) => {
+            let (tw, th) = font.measure_line(text);
+            let w = style.width.unwrap_or(tw + style.pad_x * 2);
+            let h = style.height.unwrap_or(th + style.pad_y * 2);
+            DrySize::Exact(w, h)
+        }
+        MeasureSpec::Paragraph {
+            text,
+            max_width: p_max,
+        } => {
+            let avail_w = p_max.unwrap_or(max_width).max(12);
+            let (_, total_h) = measure_text_wrapped(font, text, avail_w);
+            DrySize::Exact(avail_w, total_h)
+        }
+        MeasureSpec::Badge(text) => {
+            let (tw, th) = font.measure_line(text);
+            DrySize::Exact(tw + 8, th + 4)
+        }
+        MeasureSpec::Avatar => {
+            let fh = font.line_height();
+            let h = (fh + 6).max(13);
+            let w = (h + 3).max(16);
+            DrySize::Exact(w, h)
+        }
+        MeasureSpec::Button { text, style } => {
+            let (tw, th) = font.measure_line(text);
+            let pad_x = if style.pad_x == 0 { 4 } else { style.pad_x };
+            let pad_y = if style.pad_y == 0 { 2 } else { style.pad_y };
+            let w = style.width.unwrap_or(tw + pad_x * 2);
+            let h = style.height.unwrap_or(th + pad_y * 2);
+            DrySize::Exact(w, h)
+        }
+        MeasureSpec::Switch(label) => {
+            let (tw, th) = font.measure_line(label);
+            let sw_w = 18;
+            let sw_h = 9;
+            let gap = if label.is_empty() { 0 } else { 4 };
+            DrySize::Exact(sw_w + gap + tw + 4, sw_h.max(th) + 2)
+        }
+        MeasureSpec::Checkbox(label) => {
+            let (tw, th) = font.measure_line(label);
+            let box_size = 9;
+            let gap = if label.is_empty() { 0 } else { 4 };
+            DrySize::Exact(box_size + gap + tw + 4, box_size.max(th) + 2)
+        }
+        MeasureSpec::Divider => DrySize::Exact(max_width.max(0), 1),
+        MeasureSpec::Unknown => DrySize::Unknown,
+    }
+}
+
+impl<'a, C: Canvas + ?Sized> Ui<'a, C> {
+    /// Performs a side-effect-free dry layout query for `spec` within `max_width`.
+    ///
+    /// Does not draw to the canvas, consume input, advance animations, or alter focus state.
+    pub fn measure(&self, spec: MeasureSpec<'_>, max_width: Option<i32>) -> DrySize {
+        let width = max_width.unwrap_or_else(|| self.available_rect().width());
+        measure_with_font(self.font, spec, width)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6757,5 +6879,176 @@ mod tree_nav_tests {
             }
         );
         assert!(TreeNav::extra_bytes_per_row() > 0);
+    }
+}
+
+#[cfg(test)]
+mod dry_layout_tests {
+    use super::*;
+
+    struct CountingCanvas {
+        clip: IRect,
+        draws: usize,
+    }
+
+    impl CountingCanvas {
+        fn new(w: i32, h: i32) -> Self {
+            Self {
+                clip: IRect::new(0, 0, w, h),
+                draws: 0,
+            }
+        }
+    }
+
+    impl Canvas for CountingCanvas {
+        fn clip_rect(&self) -> IRect {
+            self.clip
+        }
+
+        fn clear(&mut self, _color: Color) {
+            self.draws += 1;
+        }
+
+        fn set_pixel(&mut self, _x: i32, _y: i32, _color: Color) {
+            self.draws += 1;
+        }
+
+        fn fill_rect(&mut self, _rect: IRect, _color: Color) {
+            self.draws += 1;
+        }
+    }
+
+    struct CountingAnim {
+        ticks: usize,
+    }
+
+    impl AnimContext for CountingAnim {
+        fn step_range(
+            &mut self,
+            _key: AnimKey,
+            _from: u8,
+            target: f32,
+            _motion: Motion,
+            _rect: Option<IRect>,
+        ) -> f32 {
+            self.ticks += 1;
+            target
+        }
+
+        fn step_length(
+            &mut self,
+            _key: AnimKey,
+            _slot: u8,
+            target: f32,
+            _motion: Motion,
+            _dirty_rect: Option<IRect>,
+        ) -> f32 {
+            self.ticks += 1;
+            target
+        }
+
+        fn fade(
+            &mut self,
+            _key: AnimKey,
+            _slot: u8,
+            on: bool,
+            _motion: Motion,
+            _dirty_rect: Option<IRect>,
+        ) -> f32 {
+            self.ticks += 1;
+            if on { 1.0 } else { 0.0 }
+        }
+
+        fn record_dirty(&mut self, _rect: IRect) {
+            self.ticks += 1;
+        }
+    }
+
+    #[test]
+    fn measure_matches_actual_layout_across_three_widths() {
+        let text = "hello world embedded ui layout";
+        for width in [48, 96, 160] {
+            let screen = IRect::new(0, 0, width, 200);
+            let mut canvas = CountingCanvas::new(width, 200);
+            let mut ui = Ui::new(&mut canvas, screen, Theme::DARK, Input::default());
+
+            let p_dry = ui.measure(
+                MeasureSpec::Paragraph {
+                    text,
+                    max_width: None,
+                },
+                None,
+            );
+            let p_actual = ui.paragraph(text, None);
+            assert_eq!(p_dry, DrySize::Exact(p_actual.width(), p_actual.height()));
+
+            let d_dry = ui.measure(MeasureSpec::Divider, None);
+            let d_actual = ui.divider();
+            assert_eq!(d_dry, DrySize::Exact(d_actual.width(), d_actual.height()));
+
+            let h_dry = ui.measure(MeasureSpec::Heading("Title"), None);
+            let h_actual = ui.heading("Title").rect;
+            assert_eq!(h_dry, DrySize::Exact(h_actual.width(), h_actual.height()));
+
+            let l_dry = ui.measure(MeasureSpec::Label("Item"), None);
+            let l_actual = ui.label("Item").rect;
+            assert_eq!(l_dry, DrySize::Exact(l_actual.width(), l_actual.height()));
+
+            let b_dry = ui.measure(MeasureSpec::Badge("OK"), None);
+            let b_actual = ui.badge("OK", Tone::Success).rect;
+            assert_eq!(b_dry, DrySize::Exact(b_actual.width(), b_actual.height()));
+
+            let btn_style = Style::new().px(6).py(3);
+            let btn_dry = ui.measure(
+                MeasureSpec::Button {
+                    text: "Run",
+                    style: btn_style,
+                },
+                None,
+            );
+            let btn_actual = ui.button("Run", btn_style).rect;
+            assert_eq!(
+                btn_dry,
+                DrySize::Exact(btn_actual.width(), btn_actual.height())
+            );
+
+            let mut on = false;
+            let sw_dry = ui.measure(MeasureSpec::Switch("Wifi"), None);
+            let sw_actual = ui.switch("Wifi", &mut on).rect;
+            assert_eq!(sw_dry, DrySize::Exact(sw_actual.width(), sw_actual.height()));
+
+            let mut checked = false;
+            let chk_dry = ui.measure(MeasureSpec::Checkbox("Auto"), None);
+            let chk_actual = ui.checkbox("Auto", &mut checked).rect;
+            assert_eq!(
+                chk_dry,
+                DrySize::Exact(chk_actual.width(), chk_actual.height())
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_measure_has_no_side_effects_and_reports_unknown() {
+        let mut canvas = CountingCanvas::new(128, 64);
+        let mut anim = CountingAnim { ticks: 0 };
+        let screen = IRect::new(0, 0, 128, 64);
+        let input = Input {
+            pointer: Some((10, 10)),
+            pointer_down: true,
+            pointer_clicked: true,
+            confirm: true,
+        };
+        let form_value = true;
+
+        let ui = Ui::new(&mut canvas, screen, Theme::DARK, input).with_animator(&mut anim);
+        for _ in 0..5 {
+            assert!(ui.measure(MeasureSpec::Button { text: "OK", style: Style::new() }, None).is_known());
+            assert_eq!(ui.measure(MeasureSpec::Unknown, None), DrySize::Unknown);
+            assert_eq!(ui.measure(MeasureSpec::Unknown, Some(64)).size(), None);
+        }
+
+        assert!(form_value);
+        assert_eq!(ui.canvas.draws, 0);
+        assert_eq!(anim.ticks, 0);
     }
 }
