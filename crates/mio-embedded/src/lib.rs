@@ -85,8 +85,8 @@ pub use declarative::{
 pub use dnd::{DEFAULT_DRAG_THRESHOLD, DragOutcome, DragSession, DragState, DropCommit};
 pub use font::{
     BitmapFont, FONT_5X7, Font5x7, GlyphCache, GlyphCacheStats, KernPair, PackedFont, PackedGlyph,
-    TextFont, WrappedLineIter, draw_text_line, draw_text_wrapped, is_cjk_breakable,
-    measure_text_wrapped,
+    TextFont, WrapCacheKey, WrappedLineIter, WrappedLineSpan, WrappedTextCache, draw_text_line,
+    draw_text_wrapped, is_cjk_breakable, measure_text_wrapped,
 };
 pub use geometry::{Corners, Rect, RoundSafeArea, Transform2D};
 pub use icon::{
