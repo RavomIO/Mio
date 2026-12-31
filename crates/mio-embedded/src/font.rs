@@ -314,6 +314,8 @@ pub fn draw_text_line_with_box_drawing<C: Canvas + ?Sized>(
     }
 
     IRect::new(x, y, (cursor_x - x).max(0), lh)
+}
+
 /// Vertical anchor used to align an inline element without font metrics
 /// (such as an icon or badge) against a shared text baseline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2660,6 +2662,8 @@ mod tests {
         assert!(!bounded.push_fallback(&FONT_CJK_15_4BPP));
         assert_eq!(bounded.max_lookups(), 2);
     }
+
+    #[test]
     fn baseline_align_temperature_and_unit_with_font_swap() {
         let icon_bottom = InlineMetrics::from_graphic(12, BaselineAnchor::Bottom);
         let icon_center = InlineMetrics::from_graphic(12, BaselineAnchor::Center);
