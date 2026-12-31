@@ -281,3 +281,6 @@ pub use motion::{
 };
 
 pub use ui::{App, Axis, ButtonVariant, DialogAction, Input, Response, SpinnerClock, StatusState, Style, Theme, Tone, Ui};
+
+pub mod stroke_cache;
+pub use stroke_cache::{CacheOutcome, StrokeCacheStats, StrokeGenCache, StrokeMaskKey};
