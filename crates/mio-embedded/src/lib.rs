@@ -492,3 +492,8 @@ pub use derived::{DerivedSlot, DerivedTable, quantize_f32};
 
 pub mod row_pool;
 pub use row_pool::{RowKey, RowLayout, RowPoolStats, RowSlotPool, RowType};
+
+pub mod scroll_prefetch;
+pub use scroll_prefetch::{
+    PrefetchConfig, PrefetchPlanner, PrefetchStats, PrefetchWindow, ScrollDirection,
+};
