@@ -414,3 +414,8 @@ pub use model_diff::{DirtyRows, ModelChange, ModelTracker, VisibleRange};
 
 pub mod model;
 pub use model::{ModelProjection, ProjectionError};
+
+pub use render::{
+    DisplaySink, FrameStats, LineBufferProvider, MonoPageSink, render_lines, render_mono_pages,
+    render_strips,
+};
