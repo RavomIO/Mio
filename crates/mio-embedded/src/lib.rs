@@ -4,6 +4,7 @@ pub mod accel;
 pub mod cjk_fonts;
 pub mod damage;
 pub mod declarative;
+pub mod eg_sink;
 pub mod font;
 pub mod frame;
 mod geometry;
@@ -35,6 +36,7 @@ pub use declarative::{
     ResponsiveTokens, ScreenTier, SizeConstraint, SpecError, ThemeToken, UI_SPEC_VERSION,
     UiNode, UiSpec, VisibilityMask,
 };
+pub use eg_sink::{EgDrawTarget, EgPoint, EgRect, EgSink, EgSize};
 pub use font::{
     BitmapFont, FONT_5X7, Font5x7, PackedFont, PackedGlyph, TextFont, WrappedLineIter,
     draw_text_line, draw_text_wrapped, is_cjk_breakable, measure_text_wrapped,
