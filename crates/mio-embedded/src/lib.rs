@@ -5,6 +5,7 @@ pub mod cjk_fonts;
 pub mod damage;
 pub mod declarative;
 pub mod font;
+pub mod form;
 pub mod frame;
 mod geometry;
 #[cfg(feature = "embedded")]
@@ -39,6 +40,7 @@ pub use font::{
     BitmapFont, FONT_5X7, Font5x7, PackedFont, PackedGlyph, TextFont, WrappedLineIter,
     draw_text_line, draw_text_wrapped, is_cjk_breakable, measure_text_wrapped,
 };
+pub use form::{FieldSemanticSnapshot, FormError, FormFieldId, FormFieldMeta, FormState};
 pub use geometry::{Corners, Rect};
 pub use icon::{
     draw_icon, draw_icon_aa, draw_icon_rotated, draw_icon_rotated_aa, draw_shapes_rotated_aa,
