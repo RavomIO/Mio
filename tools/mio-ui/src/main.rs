@@ -1,4 +1,5 @@
 mod check;
+mod codegen;
 mod project;
 mod terminal;
 
@@ -25,8 +26,9 @@ const AFTER_HELP: &str = "\
     mio-ui check [--json]        检查内置字形覆盖、许可资源与静态缓冲预算
     mio-ui replay [case] [--json] 运行固定输入与时钟回放，比对业务状态与像素摘要
 
-  资源烘焙
+  资源烘焙与静态编译
     mio-ui bake-icons --out <dir> <Icon:Size>...  使用 SSAA 预烘焙 8-bpp 图标掩码
+    mio-ui compile-ui <input> [--out <file>] [--name <IDENT>]  将 UiSpec DSL 编译为 no_std 常量表
 
   桌面交互
     mio-ui preview               打开桌面模拟器窗口（需要图形会话，无需连接开发板）
@@ -91,6 +93,17 @@ enum Action {
         /// 图标规格列表，格式 `<IconName>:<Size>`（例如 `Bluetooth:18 ChevronUp:16`）
         #[arg(required = true)]
         specs: Vec<String>,
+    },
+    /// 将声明式 UiSpec DSL 静态编译为 #![no_std] 零堆 Rust 常量表与构造函数
+    CompileUi {
+        /// 输入 DSL 文件路径
+        input: PathBuf,
+        /// 输出 Rust 文件路径（省略时打印到标准输出）
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// 生成符号前缀（默认 UI_SPEC）
+        #[arg(long, default_value = "UI_SPEC")]
+        name: String,
     },
 }
 
@@ -828,7 +841,30 @@ fn run_cli() -> Result<()> {
             gamma,
             specs,
         } => run_bake_icons(out, ss, gamma, specs),
+        Action::CompileUi { input, out, name } => run_compile_ui(input, out, name),
     }
+}
+
+fn run_compile_ui(input: PathBuf, out: Option<PathBuf>, name: String) -> Result<()> {
+    let dsl = fs::read_to_string(&input)
+        .with_context(|| format!("读取 DSL 文件失败: {}", input.display()))?;
+    let rust_src = codegen::compile_dsl_to_rust(&dsl, &name)?;
+    match out {
+        Some(path) => {
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("创建输出目录失败: {}", parent.display()))?;
+            }
+            fs::write(&path, rust_src)
+                .with_context(|| format!("写入生成文件失败: {}", path.display()))?;
+        }
+        None => {
+            print!("{rust_src}");
+        }
+    }
+    Ok(())
 }
 
 fn main() -> ExitCode {
