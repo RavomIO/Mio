@@ -590,6 +590,113 @@ pub enum DialogAction {
     Cancelled,
 }
 
+/// Initial focus policy for modal confirmation dialogs.
+///
+/// Following W3C WAI-ARIA APG `dialog-modal`, irreversible actions default to
+/// [`InitialFocus::Cancel`] so a carried-over confirm press cannot trigger them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum InitialFocus {
+    /// Focus the safe cancel action first (recommended for irreversible actions).
+    #[default]
+    Cancel,
+    /// Focus the confirm action first (for low-risk, reversible actions only).
+    Confirm,
+}
+
+/// Zero-heap state guard enforcing safe initial focus and release-before-confirm
+/// semantics for modal confirmation dialogs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct ConfirmGuard {
+    initial_focus: InitialFocus,
+    was_open: bool,
+    awaiting_release: bool,
+    committed: bool,
+}
+
+impl ConfirmGuard {
+    /// Creates a guard with the specified initial focus policy.
+    #[inline]
+    pub const fn new(initial_focus: InitialFocus) -> Self {
+        Self {
+            initial_focus,
+            was_open: false,
+            awaiting_release: false,
+            committed: false,
+        }
+    }
+
+    /// Creates a safe guard for irreversible operations ([`InitialFocus::Cancel`]).
+    #[inline]
+    pub const fn safe() -> Self {
+        Self::new(InitialFocus::Cancel)
+    }
+
+    /// Returns the configured initial focus policy.
+    #[inline]
+    pub const fn initial_focus(&self) -> InitialFocus {
+        self.initial_focus
+    }
+
+    /// Returns `true` if the dialog opened while an input was held and is still
+    /// waiting for all confirm/pointer inputs to be released before accepting a new edge.
+    #[inline]
+    pub const fn is_awaiting_release(&self) -> bool {
+        self.awaiting_release
+    }
+
+    /// Returns `true` if a confirmation has already been committed in this open cycle.
+    #[inline]
+    pub const fn has_committed(&self) -> bool {
+        self.committed
+    }
+
+    /// Resets the guard to its closed state.
+    #[inline]
+    pub fn reset(&mut self) {
+        self.was_open = false;
+        self.awaiting_release = false;
+        self.committed = false;
+    }
+
+    /// Updates the guard for the current frame.
+    ///
+    /// Returns `Some(initial_focus)` on the frame the dialog transitions from closed
+    /// to open, so callers can place initial focus without altering existing focus scopes.
+    pub fn begin_frame(
+        &mut self,
+        open: bool,
+        confirm_held: bool,
+        pointer_down: bool,
+    ) -> Option<InitialFocus> {
+        if !open {
+            self.reset();
+            return None;
+        }
+        if !self.was_open {
+            self.was_open = true;
+            self.committed = false;
+            self.awaiting_release = confirm_held || pointer_down;
+            return Some(self.initial_focus);
+        }
+        if self.awaiting_release && !confirm_held && !pointer_down {
+            self.awaiting_release = false;
+        }
+        None
+    }
+
+    /// Returns `true` only if a fresh confirm edge is allowed and has not yet committed.
+    pub fn accept_confirm(&mut self, confirm_edge: bool) -> bool {
+        if self.was_open && !self.awaiting_release && !self.committed && confirm_edge {
+            self.committed = true;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// Maximum nesting depth for modal [`FocusScopeStack`] (zero-heap).
 pub const MAX_FOCUS_SCOPES: usize = 8;
 
@@ -1520,33 +1627,53 @@ impl<'a, C: Canvas + ?Sized> Ui<'a, C> {
         if rect.is_empty() {
             return;
         }
-        if rounded == 0 || rect.width() < 4 || rect.height() < 4 {
-            if let Some(bg_c) = bg {
-                self.canvas.fill_rect(rect, bg_c);
-            }
-            if let Some(bd_c) = border {
-                self.canvas.stroke_rect(rect, 1, bd_c);
+        let w = rect.width();
+        let h = rect.height();
+        if rounded == 0 || w < 4 || h < 4 {
+            match (bg, border) {
+                (Some(bg_c), Some(bd_c)) => {
+                    if w > 2 && h > 2 {
+                        self.canvas
+                            .fill_rect(IRect::new(rect.x0 + 1, rect.y0 + 1, w - 2, h - 2), bg_c);
+                    }
+                    self.canvas.stroke_rect(rect, 1, bd_c);
+                }
+                (Some(bg_c), None) => {
+                    self.canvas.fill_rect(rect, bg_c);
+                }
+                (None, Some(bd_c)) => {
+                    self.canvas.stroke_rect(rect, 1, bd_c);
+                }
+                (None, None) => {}
             }
         } else {
-            if let Some(bg_c) = bg {
-                self.canvas.fill_rect(
-                    IRect::new(rect.x0 + 1, rect.y0, rect.width() - 2, rect.height()),
-                    bg_c,
-                );
-                self.canvas.fill_rect(
-                    IRect::new(rect.x0, rect.y0 + 1, rect.width(), rect.height() - 2),
-                    bg_c,
-                );
-            }
-            if let Some(bd_c) = border {
-                self.canvas
-                    .draw_hline(rect.x0 + 1, rect.y0, rect.width() - 2, bd_c);
-                self.canvas
-                    .draw_hline(rect.x0 + 1, rect.y1 - 1, rect.width() - 2, bd_c);
-                self.canvas
-                    .draw_vline(rect.x0, rect.y0 + 1, rect.height() - 2, bd_c);
-                self.canvas
-                    .draw_vline(rect.x1 - 1, rect.y0 + 1, rect.height() - 2, bd_c);
+            match (bg, border) {
+                (Some(bg_c), Some(bd_c)) => {
+                    self.canvas
+                        .fill_rect(IRect::new(rect.x0 + 1, rect.y0 + 1, w - 2, h - 2), bg_c);
+                    self.canvas.draw_hline(rect.x0 + 1, rect.y0, w - 2, bd_c);
+                    self.canvas
+                        .draw_hline(rect.x0 + 1, rect.y1 - 1, w - 2, bd_c);
+                    self.canvas.draw_vline(rect.x0, rect.y0 + 1, h - 2, bd_c);
+                    self.canvas
+                        .draw_vline(rect.x1 - 1, rect.y0 + 1, h - 2, bd_c);
+                }
+                (Some(bg_c), None) => {
+                    self.canvas.draw_hline(rect.x0 + 1, rect.y0, w - 2, bg_c);
+                    self.canvas
+                        .fill_rect(IRect::new(rect.x0, rect.y0 + 1, w, h - 2), bg_c);
+                    self.canvas
+                        .draw_hline(rect.x0 + 1, rect.y1 - 1, w - 2, bg_c);
+                }
+                (None, Some(bd_c)) => {
+                    self.canvas.draw_hline(rect.x0 + 1, rect.y0, w - 2, bd_c);
+                    self.canvas
+                        .draw_hline(rect.x0 + 1, rect.y1 - 1, w - 2, bd_c);
+                    self.canvas.draw_vline(rect.x0, rect.y0 + 1, h - 2, bd_c);
+                    self.canvas
+                        .draw_vline(rect.x1 - 1, rect.y0 + 1, h - 2, bd_c);
+                }
+                (None, None) => {}
             }
         }
     }
@@ -4919,6 +5046,119 @@ impl<'a, C: Canvas + ?Sized> Ui<'a, C> {
         action
     }
 
+    /// Modal confirmation dialog with safe initial focus and release-before-confirm guarding.
+    ///
+    /// Unlike [`Ui::dialog`], this variant uses [`ConfirmGuard`] to:
+    /// - place initial focus according to `guard.initial_focus()` (default: [`InitialFocus::Cancel`])
+    /// - ignore confirm/touch edges until any input held when the dialog opened is released
+    /// - commit at most once per open cycle
+    pub fn dialog_guarded(
+        &mut self,
+        open: &mut bool,
+        title: &str,
+        message: &str,
+        screen: IRect,
+        guard: &mut ConfirmGuard,
+    ) -> DialogAction {
+        let _initial = guard.begin_frame(*open, self.input.confirm, self.input.pointer_down);
+        let key = self.next_widget_key(b"dlg_g");
+        let w = (screen.width() - 12).clamp(80, 210);
+        let h = if screen.height() <= 68 { 46 } else { 62 };
+        let x0 = screen.x0 + (screen.width() - w) / 2;
+        let rest_y = screen.y0 + (screen.height() - h) / 2;
+        let dirty_zone = IRect::new(x0 - 2, rest_y - 2, w + 4, h + 10);
+
+        let shown = match self.anim.as_deref_mut() {
+            Some(a) => a.fade(key, 0, *open, Motion::REVEAL, Some(dirty_zone)),
+            None => {
+                if *open {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+        };
+        if !*open && shown <= 0.01 {
+            return DialogAction::None;
+        }
+
+        let dy = (6.0 * (1.0 - shown) + 0.5) as i32;
+        let rect = IRect::new(x0, rest_y + dy, w, h);
+
+        self.canvas.fill_rect(
+            IRect::new(rect.x0 + 2, rect.y0 + 2, rect.width(), rect.height()),
+            self.theme.bg,
+        );
+        self.paint_box(rect, Some(self.theme.surface), Some(self.theme.accent), 1);
+
+        let fh = self.font.line_height();
+        draw_text_line(
+            self.font,
+            self.canvas,
+            rect.x0 + 5,
+            rect.y0 + 3,
+            title,
+            self.theme.text,
+            None,
+        );
+        self.canvas
+            .draw_hline(rect.x0 + 3, rect.y0 + fh + 5, rect.width() - 6, self.theme.border);
+        draw_text_wrapped(
+            self.font,
+            self.canvas,
+            rect.x0 + 5,
+            rect.y0 + fh + 8,
+            (rect.width() - 10).max(16),
+            message,
+            self.theme.muted_text,
+        );
+
+        let mut action = DialogAction::None;
+        let btn_h = (fh + 4).max(11);
+        let btn_y = rect.y1 - btn_h - 3;
+        let btn_w = (self.font.measure_line("确认").0 + 10).max(30);
+        let cancel_r = IRect::new(rect.x1 - btn_w * 2 - 8, btn_y, btn_w, btn_h);
+        let ok_r = IRect::new(rect.x1 - btn_w - 4, btn_y, btn_w, btn_h);
+
+        if *open {
+            let (c_foc, c_hov, c_clk) = self.next_focus_hit(cancel_r);
+            let (o_foc, o_hov, o_clk) = self.next_focus_hit(ok_r);
+            let safe_default = guard.initial_focus() == InitialFocus::Cancel;
+
+            for (r, hot, primary, txt) in [
+                (cancel_r, c_foc || c_hov, safe_default, "NO"),
+                (ok_r, o_foc || o_hov, !safe_default, "OK"),
+            ] {
+                let (bg, fg) = if hot || primary {
+                    (self.theme.accent, self.theme.accent_text)
+                } else {
+                    (self.theme.bg, self.theme.text)
+                };
+                self.paint_box(r, Some(bg), Some(self.theme.border), 1);
+                let (tw, th) = self.font.measure_line(txt);
+                draw_text_line(
+                    self.font,
+                    self.canvas,
+                    r.x0 + (r.width() - tw) / 2,
+                    r.y0 + (r.height() - th) / 2,
+                    txt,
+                    fg,
+                    None,
+                );
+            }
+
+            if c_clk && !guard.is_awaiting_release() {
+                *open = false;
+                guard.reset();
+                action = DialogAction::Cancelled;
+            } else if o_clk && guard.accept_confirm(true) {
+                *open = false;
+                action = DialogAction::Confirmed;
+            }
+        }
+        action
+    }
+
     /// Modal confirmation dialog with a nested [`FocusScopeStack`] trap.
     ///
     /// Focus for the dialog's `NO` (`0`) and `OK` (`1`) buttons is isolated from
@@ -7656,5 +7896,217 @@ mod border_sides_tests {
         for &w in &c.writes[..(6 * 5)] {
             assert_eq!(w, 1, "expected every pixel written exactly once, got {w}");
         }
+    }
+}
+
+#[cfg(test)]
+mod paint_box_overdraw_tests {
+    use super::*;
+    use crate::pixel::{Pixel, Xrgb8888};
+    use crate::surface::StripBuffer;
+
+    struct CountingCanvas<'a> {
+        inner: StripBuffer<'a, Xrgb8888>,
+        writes: [u8; 64],
+        width: i32,
+        height: i32,
+    }
+
+    impl<'a> CountingCanvas<'a> {
+        fn new(rect: IRect, buf: &'a mut [Xrgb8888]) -> Self {
+            Self {
+                inner: StripBuffer::new(rect, buf).unwrap(),
+                writes: [0; 64],
+                width: rect.width(),
+                height: rect.height(),
+            }
+        }
+
+        fn count(&self, x: i32, y: i32) -> u8 {
+            self.writes[(y * self.width + x) as usize]
+        }
+
+        fn pixel(&self, x: i32, y: i32) -> Xrgb8888 {
+            self.inner.pixels()[(y * self.width + x) as usize]
+        }
+    }
+
+    impl Canvas for CountingCanvas<'_> {
+        fn clip_rect(&self) -> IRect {
+            self.inner.clip_rect()
+        }
+
+        fn clear(&mut self, color: Color) {
+            self.inner.clear(color);
+        }
+
+        fn set_pixel(&mut self, x: i32, y: i32, color: Color) {
+            if x >= 0 && y >= 0 && x < self.width && y < self.height {
+                self.writes[(y * self.width + x) as usize] += 1;
+                self.inner.set_pixel(x, y, color);
+            }
+        }
+    }
+
+    #[test]
+    fn paint_box_sharp_writes_every_pixel_once() {
+        let mut buf = [Xrgb8888(0); 64];
+        let bounds = IRect::new(0, 0, 8, 8);
+        let mut canvas = CountingCanvas::new(bounds, &mut buf);
+        canvas.clear(Color::BLACK);
+
+        let bg = Color::from_hex(0x204060);
+        let bd = Color::from_hex(0xFF00AA);
+        let rect = IRect::new(1, 1, 6, 5);
+        {
+            let mut ui = Ui::new(&mut canvas, bounds, Theme::DARK, Input::default());
+            ui.paint_box(rect, Some(bg), Some(bd), 0);
+        }
+
+        for y in 0..8 {
+            for x in 0..8 {
+                let in_rect = x >= rect.x0 && x < rect.x1 && y >= rect.y0 && y < rect.y1;
+                let on_border = in_rect
+                    && (x == rect.x0 || x == rect.x1 - 1 || y == rect.y0 || y == rect.y1 - 1);
+                if on_border {
+                    assert_eq!(canvas.count(x, y), 1, "border ({x},{y}) written twice");
+                    assert_eq!(canvas.pixel(x, y), Xrgb8888::from_color(bd));
+                } else if in_rect {
+                    assert_eq!(canvas.count(x, y), 1, "interior ({x},{y}) written twice");
+                    assert_eq!(canvas.pixel(x, y), Xrgb8888::from_color(bg));
+                } else {
+                    assert_eq!(canvas.count(x, y), 0, "outside ({x},{y}) touched");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn paint_box_rounded_writes_every_pixel_once_and_skips_corners() {
+        let mut buf = [Xrgb8888(0); 64];
+        let bounds = IRect::new(0, 0, 8, 8);
+        let mut canvas = CountingCanvas::new(bounds, &mut buf);
+        canvas.clear(Color::BLACK);
+
+        let bg = Color::from_hex(0x108040);
+        let bd = Color::from_hex(0xFFEE00);
+        let rect = IRect::new(1, 1, 6, 6);
+        {
+            let mut ui = Ui::new(&mut canvas, bounds, Theme::DARK, Input::default());
+            ui.paint_box(rect, Some(bg), Some(bd), 1);
+        }
+
+        for y in 0..8 {
+            for x in 0..8 {
+                let in_rect = x >= rect.x0 && x < rect.x1 && y >= rect.y0 && y < rect.y1;
+                let is_corner = (x == rect.x0 || x == rect.x1 - 1)
+                    && (y == rect.y0 || y == rect.y1 - 1);
+                let on_border = in_rect
+                    && !is_corner
+                    && (x == rect.x0 || x == rect.x1 - 1 || y == rect.y0 || y == rect.y1 - 1);
+                if !in_rect || is_corner {
+                    assert_eq!(canvas.count(x, y), 0, "outside/corner ({x},{y}) touched");
+                    assert_eq!(canvas.pixel(x, y), Xrgb8888::from_color(Color::BLACK));
+                } else if on_border {
+                    assert_eq!(canvas.count(x, y), 1, "border ({x},{y}) written twice");
+                    assert_eq!(canvas.pixel(x, y), Xrgb8888::from_color(bd));
+                } else {
+                    assert_eq!(canvas.count(x, y), 1, "interior ({x},{y}) written twice");
+                    assert_eq!(canvas.pixel(x, y), Xrgb8888::from_color(bg));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn paint_box_rounded_fill_only_writes_every_pixel_once() {
+        let mut buf = [Xrgb8888(0); 64];
+        let bounds = IRect::new(0, 0, 8, 8);
+        let mut canvas = CountingCanvas::new(bounds, &mut buf);
+        canvas.clear(Color::BLACK);
+
+        let bg = Color::from_hex(0x336699);
+        let rect = IRect::new(1, 1, 6, 6);
+        {
+            let mut ui = Ui::new(&mut canvas, bounds, Theme::DARK, Input::default());
+            ui.paint_box(rect, Some(bg), None, 1);
+        }
+
+        for y in 0..8 {
+            for x in 0..8 {
+                let in_rect = x >= rect.x0 && x < rect.x1 && y >= rect.y0 && y < rect.y1;
+                let is_corner = (x == rect.x0 || x == rect.x1 - 1)
+                    && (y == rect.y0 || y == rect.y1 - 1);
+                if !in_rect || is_corner {
+                    assert_eq!(canvas.count(x, y), 0, "outside/corner ({x},{y}) touched");
+                } else {
+                    assert_eq!(canvas.count(x, y), 1, "fill ({x},{y}) written twice");
+                    assert_eq!(canvas.pixel(x, y), Xrgb8888::from_color(bg));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod confirm_guard_tests {
+    use super::*;
+
+    #[test]
+    fn safe_default_focus_is_cancel() {
+        let mut guard = ConfirmGuard::safe();
+        assert_eq!(guard.initial_focus(), InitialFocus::Cancel);
+        assert_eq!(guard.begin_frame(true, false, false), Some(InitialFocus::Cancel));
+        assert!(!guard.is_awaiting_release());
+    }
+
+    #[test]
+    fn held_confirm_on_open_blocks_repeats_until_release() {
+        let mut guard = ConfirmGuard::safe();
+        // Open while confirm is held.
+        assert_eq!(guard.begin_frame(true, true, false), Some(InitialFocus::Cancel));
+        assert!(guard.is_awaiting_release());
+        assert!(!guard.accept_confirm(true));
+
+        // Repeated confirm frames while still held must not commit.
+        assert_eq!(guard.begin_frame(true, true, false), None);
+        assert!(guard.is_awaiting_release());
+        assert!(!guard.accept_confirm(true));
+
+        // Release clears the latch.
+        assert_eq!(guard.begin_frame(true, false, false), None);
+        assert!(!guard.is_awaiting_release());
+
+        // Fresh press commits exactly once.
+        assert!(guard.accept_confirm(true));
+        assert!(guard.has_committed());
+        assert!(!guard.accept_confirm(true));
+    }
+
+    #[test]
+    fn held_pointer_matches_encoder_behavior() {
+        let mut guard = ConfirmGuard::safe();
+        // Open while touch/pointer is down.
+        assert_eq!(guard.begin_frame(true, false, true), Some(InitialFocus::Cancel));
+        assert!(guard.is_awaiting_release());
+        assert!(!guard.accept_confirm(true));
+
+        // Release pointer.
+        guard.begin_frame(true, false, false);
+        assert!(!guard.is_awaiting_release());
+
+        // Subsequent confirmation succeeds once.
+        assert!(guard.accept_confirm(true));
+        assert!(!guard.accept_confirm(true));
+    }
+
+    #[test]
+    fn cancel_resets_without_committing() {
+        let mut guard = ConfirmGuard::safe();
+        guard.begin_frame(true, false, false);
+        guard.reset();
+        assert!(!guard.has_committed());
+        assert!(!guard.is_awaiting_release());
+        assert!(!guard.accept_confirm(true));
     }
 }
