@@ -355,3 +355,9 @@ pub use combobox::{ComboCommit, ComboOption, ComboboxDraft};
 
 pub mod toggle_group;
 pub use toggle_group::{ToggleGroupAction, ToggleGroupKey, ToggleGroupState};
+
+pub mod touch_select;
+pub use touch_select::{
+    ActiveHandle, EditAction, EditMenuCaps, HandleGeometry, MAX_EDIT_ACTIONS, SelectionRange,
+    TouchSelectConfig, TouchSelectEvent, TouchSelectionState, snap_to_char_boundary,
+};
