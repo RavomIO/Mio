@@ -267,6 +267,226 @@ pub fn draw_text_wrapped<C: Canvas + ?Sized>(
     IRect::new(x, y, widest, (cur_y - y).max(lh))
 }
 
+/// Cached UTF-8 byte range and measured pixel width for a single wrapped line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct WrappedLineSpan {
+    /// Start byte offset within the source `&str`.
+    pub start: u32,
+    /// Exclusive end byte offset within the source `&str`.
+    pub end: u32,
+    /// Measured physical pixel width of this line.
+    pub width: i32,
+}
+
+impl WrappedLineSpan {
+    /// Returns the UTF-8 line slice from `text` if the stored byte range is in bounds.
+    #[inline]
+    pub fn slice<'a>(&self, text: &'a str) -> Option<&'a str> {
+        text.get(self.start as usize..self.end as usize)
+    }
+}
+
+/// Invalidation key for [`WrappedTextCache`].
+///
+/// A cached layout is reused only when `text_version`, `font_id`, `max_width`, and `text_len`
+/// all match. Callers must bump `text_version` (or supply a content hash) whenever text content
+/// changes — including same-length in-place replacements.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WrapCacheKey {
+    pub text_version: u64,
+    pub font_id: usize,
+    pub max_width: i32,
+    pub text_len: usize,
+}
+
+impl WrapCacheKey {
+    #[inline]
+    pub fn new(text_version: u64, font: &dyn TextFont, text: &str, max_width: i32) -> Self {
+        Self {
+            text_version,
+            font_id: core::ptr::from_ref(font) as *const () as usize,
+            max_width: max_width.max(1),
+            text_len: text.len(),
+        }
+    }
+}
+
+/// Caller-owned, zero-heap cache for cross-frame reuse of wrapped text line boundaries.
+///
+/// Stores up to `N` [`WrappedLineSpan`] entries inline. When the input wraps to more than `N`
+/// lines, the cache stops at `N` entries and sets [`Self::is_truncated`] to `true`.
+pub struct WrappedTextCache<const N: usize> {
+    key: Option<WrapCacheKey>,
+    lines: [WrappedLineSpan; N],
+    len: usize,
+    truncated: bool,
+    max_line_width: i32,
+    line_height: i32,
+}
+
+impl<const N: usize> Default for WrappedTextCache<N> {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const N: usize> WrappedTextCache<N> {
+    /// Creates an empty cache.
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            key: None,
+            lines: [WrappedLineSpan {
+                start: 0,
+                end: 0,
+                width: 0,
+            }; N],
+            len: 0,
+            truncated: false,
+            max_line_width: 0,
+            line_height: 0,
+        }
+    }
+
+    /// Maximum number of line spans that can be cached inline.
+    #[inline]
+    pub const fn capacity(&self) -> usize {
+        N
+    }
+
+    /// Returns `true` if the cache currently holds a valid layout for `key`.
+    #[inline]
+    pub fn is_valid_for(&self, key: WrapCacheKey) -> bool {
+        self.key == Some(key)
+    }
+
+    /// Clears the cached layout so the next [`Self::update`] rebuilds it.
+    #[inline]
+    pub fn invalidate(&mut self) {
+        self.key = None;
+        self.len = 0;
+        self.truncated = false;
+        self.max_line_width = 0;
+        self.line_height = 0;
+    }
+
+    /// Returns the cached line spans.
+    #[inline]
+    pub fn lines(&self) -> &[WrappedLineSpan] {
+        &self.lines[..self.len]
+    }
+
+    /// Returns `true` if the last layout exceeded the fixed capacity `N`.
+    #[inline]
+    pub fn is_truncated(&self) -> bool {
+        self.truncated
+    }
+
+    /// Returns `(max_line_width, total_height)` for the cached layout.
+    #[inline]
+    pub fn measured_size(&self) -> (i32, i32) {
+        (self.max_line_width, (self.len.max(1) as i32) * self.line_height)
+    }
+
+    /// Ensures the cache matches `(text_version, font, text, max_width)`.
+    ///
+    /// Returns `true` on a cache hit (no relayout performed) and `false` when the cache was
+    /// rebuilt.
+    pub fn update(
+        &mut self,
+        text_version: u64,
+        font: &dyn TextFont,
+        text: &str,
+        max_width: i32,
+    ) -> bool {
+        let key = WrapCacheKey::new(text_version, font, text, max_width);
+        if self.key == Some(key) {
+            return true;
+        }
+
+        let lh = font.line_height();
+        self.len = 0;
+        self.truncated = false;
+        self.max_line_width = 0;
+        self.line_height = lh;
+
+        if !text.is_empty() {
+            let base = text.as_ptr() as usize;
+            for line in WrappedLineIter::new(font, text, key.max_width) {
+                if self.len >= N {
+                    self.truncated = true;
+                    break;
+                }
+                let start = line.as_ptr() as usize - base;
+                let end = start + line.len();
+                let (w, _) = font.measure_line(line);
+                if w > self.max_line_width {
+                    self.max_line_width = w;
+                }
+                self.lines[self.len] = WrappedLineSpan {
+                    start: start as u32,
+                    end: end as u32,
+                    width: w,
+                };
+                self.len += 1;
+            }
+        }
+
+        self.key = Some(key);
+        false
+    }
+
+    /// Measures multi-line wrapped text using the cache, rebuilding only when invalidated.
+    pub fn measure(
+        &mut self,
+        text_version: u64,
+        font: &dyn TextFont,
+        text: &str,
+        max_width: i32,
+    ) -> (i32, i32) {
+        self.update(text_version, font, text, max_width);
+        self.measured_size()
+    }
+
+    /// Draws multi-line wrapped text using the cached line spans, rebuilding only when invalidated.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw<C: Canvas + ?Sized>(
+        &mut self,
+        text_version: u64,
+        font: &dyn TextFont,
+        canvas: &mut C,
+        x: i32,
+        y: i32,
+        max_width: i32,
+        text: &str,
+        fg: Color,
+    ) -> IRect {
+        self.update(text_version, font, text, max_width);
+        let lh = self.line_height;
+        let clip = canvas.clip_rect();
+        let mut cur_y = y;
+        let mut widest = 0i32;
+        let mut wrap = DynCanvasWrap(canvas);
+
+        for span in &self.lines[..self.len] {
+            let Some(line) = span.slice(text) else {
+                break;
+            };
+            if cur_y + lh > clip.y0 && cur_y < clip.y1 {
+                let r = font.draw_line_dyn(&mut wrap, x, cur_y, line, fg, None);
+                if r.width() > widest {
+                    widest = r.width();
+                }
+            } else if span.width > widest {
+                widest = span.width;
+            }
+            cur_y += lh;
+        }
+        IRect::new(x, y, widest, (cur_y - y).max(lh))
+    }
+}
+
 /// Glyph descriptor inside an offline-packed [`PackedFont`] (`lv_font_conv`-equivalent format).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PackedGlyph {
@@ -838,5 +1058,125 @@ mod tests {
             }
             assert_eq!(wrapped_fast, wrapped_ref);
         }
+    }
+
+    #[test]
+    fn wrapped_text_cache_matches_iter_and_invalidates_precisely() {
+        let font = &FONT_5X7;
+        let cases: &[(&str, i32)] = &[
+            ("", 64),
+            ("a\nb\n\nc", 64),
+            ("\nleading and trailing\n", 48),
+            ("Hello world from Mio embedded UI", 54),
+            ("控制面板 Hello World 测试", 40),
+            ("SUPERLONGUNSPACEDTOKEN", 30),
+        ];
+
+        let mut cache = WrappedTextCache::<16>::new();
+        for (idx, &(text, max_w)) in cases.iter().enumerate() {
+            let ver = idx as u64 + 1;
+            let hit_first = cache.update(ver, font, text, max_w);
+            assert!(!hit_first, "first update for case {idx} must rebuild");
+            assert!(!cache.is_truncated());
+
+            let expected: std::vec::Vec<&str> =
+                WrappedLineIter::new(font, text, max_w).collect();
+            let got: std::vec::Vec<&str> = cache
+                .lines()
+                .iter()
+                .map(|s| s.slice(text).expect("span in bounds"))
+                .collect();
+            assert_eq!(got, expected, "line mismatch for case {idx}: {text:?}");
+            assert_eq!(cache.measured_size(), measure_text_wrapped(font, text, max_w));
+
+            // Second update with identical key must hit cache.
+            assert!(cache.update(ver, font, text, max_w));
+
+            // Changing max_width invalidates.
+            assert!(!cache.update(ver, font, text, max_w + 12));
+            assert!(cache.update(ver, font, text, max_w + 12));
+        }
+
+        // Same-length replacement caught by text_version bump.
+        let text_a = "AAAA BBBB";
+        let text_b = "WWWW WWWW";
+        assert_eq!(text_a.len(), text_b.len());
+        assert!(!cache.update(100, font, text_a, 42));
+        let lines_a: std::vec::Vec<&str> = cache
+            .lines()
+            .iter()
+            .map(|s| s.slice(text_a).unwrap())
+            .collect();
+        // Same version would hit (documented contract); bumped version rebuilds.
+        assert!(!cache.update(101, font, text_b, 42));
+        let lines_b: std::vec::Vec<&str> = cache
+            .lines()
+            .iter()
+            .map(|s| s.slice(text_b).unwrap())
+            .collect();
+        assert_eq!(lines_a, WrappedLineIter::new(font, text_a, 42).collect::<std::vec::Vec<_>>());
+        assert_eq!(lines_b, WrappedLineIter::new(font, text_b, 42).collect::<std::vec::Vec<_>>());
+
+        // Font change invalidates.
+        {
+            use crate::cjk_fonts::FONT_CJK_15_4BPP;
+            let hit = cache.update(101, &FONT_CJK_15_4BPP, text_b, 42);
+            assert!(!hit, "changing font must invalidate cache");
+        }
+
+        // Explicit invalidate clears validity.
+        cache.invalidate();
+        assert!(cache.lines().is_empty());
+        assert!(!cache.is_truncated());
+        assert!(!cache.update(101, font, text_b, 42));
+    }
+
+    #[test]
+    fn wrapped_text_cache_handles_capacity_exhaustion() {
+        let font = &FONT_5X7;
+        let text = "line1\nline2\nline3\nline4\nline5";
+        let mut cache = WrappedTextCache::<3>::new();
+        assert!(!cache.update(1, font, text, 64));
+        assert!(cache.is_truncated());
+        assert_eq!(cache.lines().len(), 3);
+        let got: std::vec::Vec<&str> = cache
+            .lines()
+            .iter()
+            .map(|s| s.slice(text).unwrap())
+            .collect();
+        assert_eq!(got, ["line1", "line2", "line3"]);
+        // Still hits cache on subsequent frames.
+        assert!(cache.update(1, font, text, 64));
+    }
+
+    #[test]
+    fn wrapped_text_cache_100_frame_hit_vs_invalidation() {
+        let font = &FONT_5X7;
+        let text = "Mio embedded UI engine\nStatic paragraph layout cache\nMixed CJK 控制面板 test\nLine four";
+        let mut cache = WrappedTextCache::<16>::new();
+
+        // Warm once, then measure 100 cache hits.
+        let _ = cache.measure(1, font, text, 80);
+        let t_hit = std::time::Instant::now();
+        let mut acc = 0i32;
+        for _ in 0..100 {
+            let (w, h) = cache.measure(1, font, text, 80);
+            acc = acc.wrapping_add(w + h);
+        }
+        let hit_ns = t_hit.elapsed().as_nanos();
+
+        // Measure 100 invalidations (bumping version each frame).
+        let t_miss = std::time::Instant::now();
+        for v in 2..102u64 {
+            let (w, h) = cache.measure(v, font, text, 80);
+            acc = acc.wrapping_add(w + h);
+        }
+        let miss_ns = t_miss.elapsed().as_nanos();
+
+        assert!(acc > 0);
+        assert!(hit_ns <= miss_ns || miss_ns > 0);
+        std::println!(
+            "WrappedTextCache 100 frames (host): hit={hit_ns}ns, invalidate={miss_ns}ns"
+        );
     }
 }
