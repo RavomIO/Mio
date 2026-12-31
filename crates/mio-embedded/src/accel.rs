@@ -13,6 +13,101 @@ use crate::pixel::{Color, Pixel};
 use crate::render::FrameStats;
 use crate::surface::{Canvas, StripBuffer, unpack_alpha_sample};
 
+/// Draw primitive category used for per-operation backend cost estimation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum DrawOp {
+    /// Solid rectangular fill (`DMA2D R2M` vs CPU fill loop).
+    Fill,
+    /// Rectangular pixel copy/blit (`DMA2D M2M` vs `copy_from_slice`).
+    Copy,
+    /// Anti-aliased alpha mask blend (`DMA2D M2M_BLEND` vs CPU blend loop).
+    Blend,
+}
+
+/// Linear cost model for a single draw operation category on one backend.
+///
+/// Total estimated cost is `setup_cost + per_pixel_cost * pixels` (saturating arithmetic,
+/// typically calibrated in CPU cycles or scaled nanoseconds on target hardware).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct BackendCost {
+    /// Fixed per-command launch/register-setup/cache-maintenance overhead.
+    pub setup_cost: u32,
+    /// Marginal execution cost per pixel.
+    pub per_pixel_cost: u32,
+}
+
+impl BackendCost {
+    #[inline]
+    pub const fn new(setup_cost: u32, per_pixel_cost: u32) -> Self {
+        Self {
+            setup_cost,
+            per_pixel_cost,
+        }
+    }
+
+    #[inline]
+    pub const fn estimate(self, pixels: u32) -> u32 {
+        self.setup_cost
+            .saturating_add(self.per_pixel_cost.saturating_mul(pixels))
+    }
+}
+
+/// Per-category cost model calibrated for one draw backend (CPU or hardware 2D blitter).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct DrawCostModel {
+    pub fill: BackendCost,
+    pub copy: BackendCost,
+    pub blend: BackendCost,
+}
+
+impl DrawCostModel {
+    #[inline]
+    pub const fn new(fill: BackendCost, copy: BackendCost, blend: BackendCost) -> Self {
+        Self { fill, copy, blend }
+    }
+
+    /// Estimates the execution cost of `op` over `pixels` pixels.
+    #[inline]
+    pub const fn cost_for(self, op: DrawOp, pixels: u32) -> u32 {
+        match op {
+            DrawOp::Fill => self.fill.estimate(pixels),
+            DrawOp::Copy => self.copy.estimate(pixels),
+            DrawOp::Blend => self.blend.estimate(pixels),
+        }
+    }
+}
+
+/// Selected draw backend for a task after capability filtering and cost estimation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum DrawTarget {
+    Cpu,
+    Hw,
+}
+
+/// Separates execution legality (`hw_capable`) from cost preference (`cpu_cost` vs `hw_cost`).
+///
+/// Returns [`DrawTarget::Hw`] only when the hardware backend supports the task *and* its
+/// estimated cost is strictly lower than CPU execution; ties stay on [`DrawTarget::Cpu`].
+/// Single-backend builds can fold this away at compile time by passing a constant `hw_capable`.
+#[inline]
+pub const fn select_draw_target(
+    op: DrawOp,
+    pixels: u32,
+    hw_capable: bool,
+    cpu_cost: DrawCostModel,
+    hw_cost: DrawCostModel,
+) -> DrawTarget {
+    if hw_capable && hw_cost.cost_for(op, pixels) < cpu_cost.cost_for(op, pixels) {
+        DrawTarget::Hw
+    } else {
+        DrawTarget::Cpu
+    }
+}
+
 /// Hardware offload counters collected during a render pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -605,5 +700,93 @@ mod tests {
             clipped.blend_alpha_mask((5, 6), 5, 4, 1, &mask_1bpp, fg);
         }
         assert_eq!(hw_1bpp, ref_1bpp);
+    }
+
+    #[test]
+    fn cost_model_keeps_small_capable_tasks_on_cpu_and_beats_fixed_threshold() {
+        let cpu = DrawCostModel::new(
+            BackendCost::new(10, 4),  // Fill: cheap per-pixel CPU loop
+            BackendCost::new(16, 6),  // Copy: moderate CPU memcpy cost
+            BackendCost::new(24, 18), // Blend: expensive per-pixel alpha math on CPU
+        );
+        let hw = DrawCostModel::new(
+            BackendCost::new(180, 1), // Fill: high DMA2D launch overhead, fast fill
+            BackendCost::new(220, 2), // Copy: high launch overhead, faster copy
+            BackendCost::new(240, 3), // Blend: high launch overhead, much faster blend
+        );
+
+        // Capability filtering takes precedence over cost.
+        assert_eq!(
+            select_draw_target(DrawOp::Blend, 4096, false, cpu, hw),
+            DrawTarget::Cpu
+        );
+
+        // Same backend can handle all tasks, yet small tasks stay on CPU to avoid inversion.
+        // Break-even: Fill > 56 px, Copy > 51 px, Blend > 14 px.
+        assert_eq!(select_draw_target(DrawOp::Fill, 32, true, cpu, hw), DrawTarget::Cpu);
+        assert_eq!(select_draw_target(DrawOp::Fill, 64, true, cpu, hw), DrawTarget::Hw);
+        assert_eq!(select_draw_target(DrawOp::Copy, 48, true, cpu, hw), DrawTarget::Cpu);
+        assert_eq!(select_draw_target(DrawOp::Copy, 64, true, cpu, hw), DrawTarget::Hw);
+        assert_eq!(select_draw_target(DrawOp::Blend, 12, true, cpu, hw), DrawTarget::Cpu);
+        assert_eq!(select_draw_target(DrawOp::Blend, 24, true, cpu, hw), DrawTarget::Hw);
+
+        // Compare fixed area threshold (48 px) vs per-category cost selection on a mixed workload.
+        let workload = [
+            (DrawOp::Fill, 40u32),
+            (DrawOp::Copy, 40u32),
+            (DrawOp::Blend, 24u32),
+            (DrawOp::Fill, 52u32),
+            (DrawOp::Blend, 36u32),
+            (DrawOp::Fill, 200u32),
+        ];
+        let fixed_threshold = 48u32;
+        let mut fixed_cost = 0u32;
+        let mut model_cost = 0u32;
+        let mut fixed_hw_dispatches = 0u32;
+        let mut model_hw_dispatches = 0u32;
+        for &(op, pixels) in &workload {
+            let fixed_target = if pixels >= fixed_threshold {
+                fixed_hw_dispatches += 1;
+                DrawTarget::Hw
+            } else {
+                DrawTarget::Cpu
+            };
+            let model_target = select_draw_target(op, pixels, true, cpu, hw);
+            if model_target == DrawTarget::Hw {
+                model_hw_dispatches += 1;
+            }
+            fixed_cost += match fixed_target {
+                DrawTarget::Cpu => cpu.cost_for(op, pixels),
+                DrawTarget::Hw => hw.cost_for(op, pixels),
+            };
+            model_cost += match model_target {
+                DrawTarget::Cpu => cpu.cost_for(op, pixels),
+                DrawTarget::Hw => hw.cost_for(op, pixels),
+            };
+        }
+        assert_eq!(fixed_hw_dispatches, 2);
+        assert_eq!(model_hw_dispatches, 3);
+        assert!(
+            model_cost < fixed_cost,
+            "per-op cost model ({model_cost}) should beat fixed threshold ({fixed_cost})"
+        );
+
+        // Verify output pixels are identical between CPU fallback and HW-accelerated paths.
+        let rect = IRect::new(0, 0, 8, 6);
+        let fill_rect = IRect::new(1, 1, 4, 3);
+        let bg = Color::rgb(0x10, 0x20, 0x30);
+        let fg = Color::rgb(0xe0, 0x60, 0x20);
+        let mut cpu_buf = [Rgb565::from_color(bg); 48];
+        let mut hw_buf = [Rgb565::from_color(bg); 48];
+        {
+            let mut s = StripBuffer::new(rect, &mut cpu_buf).unwrap();
+            s.fill_rect(fill_rect, fg);
+        }
+        let mut accel = ChromArt2dSim::new(0);
+        {
+            let mut s = AcceleratedStripBuffer::new(rect, &mut hw_buf, &mut accel).unwrap();
+            s.fill_rect(fill_rect, fg);
+        }
+        assert_eq!(cpu_buf, hw_buf);
     }
 }
