@@ -221,6 +221,87 @@ pub struct Response {
     pub hovered: bool,
 }
 
+/// Sort direction requested or currently active for a table column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum SortDirection {
+    Ascending,
+    Descending,
+}
+
+impl SortDirection {
+    #[inline]
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::Ascending => Self::Descending,
+            Self::Descending => Self::Ascending,
+        }
+    }
+}
+
+/// Table sort specification owned by the application.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct TableSort {
+    pub column: usize,
+    pub direction: SortDirection,
+}
+
+impl TableSort {
+    /// Returns the next sort intent when the user clicks `column`.
+    #[inline]
+    pub const fn toggled(self, column: usize) -> Self {
+        if self.column == column {
+            Self {
+                column,
+                direction: self.direction.toggle(),
+            }
+        } else {
+            Self {
+                column,
+                direction: SortDirection::Ascending,
+            }
+        }
+    }
+}
+
+/// Caller-supplied column descriptor for [`Ui::data_table`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TableColumn<'a> {
+    pub header: &'a str,
+    pub width: i32,
+    pub sortable: bool,
+}
+
+/// Persistent view state for [`Ui::data_table`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct TableState {
+    pub scroll_y: i32,
+    pub scroll_x: i32,
+    pub selected_key: Option<u64>,
+    pub sort: Option<TableSort>,
+}
+
+/// On-demand data provider for [`Ui::data_table`].
+pub trait TableDataSource<const COLS: usize> {
+    fn row_count(&self) -> usize;
+    fn row_key(&self, row: usize) -> u64;
+    fn cell_text(&mut self, row: usize, col: usize) -> &str;
+}
+
+/// Layout and interaction output from [`Ui::data_table`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct TableOutput {
+    pub rect: IRect,
+    pub header_rect: IRect,
+    pub body_rect: IRect,
+    pub sort_request: Option<TableSort>,
+    pub selected_key: Option<u64>,
+    pub visible_range: (usize, usize),
+}
+
 impl Response {
     #[inline]
     pub const fn clicked(self) -> bool {
@@ -2447,6 +2528,166 @@ impl<'a, C: Canvas + ?Sized> Ui<'a, C> {
             }
         }
         rect
+    }
+
+    /// Fixed-header, virtualized data table with caller-owned sorting and shared horizontal scroll.
+    ///
+    /// Only rows intersecting the visible body viewport are queried from `source`, so large tables
+    /// (e.g., 10,000+ rows) require zero heap allocation and no full-data copy. Clicking a sortable
+    /// header emits a single [`TableSort`] intent in [`TableOutput::sort_request`]; selection is
+    /// tracked by stable row key (`TableState::selected_key`) so it survives re-sorting.
+    pub fn data_table<const COLS: usize, S: TableDataSource<COLS>>(
+        &mut self,
+        columns: &[TableColumn<'_>; COLS],
+        source: &mut S,
+        state: &mut TableState,
+        width: i32,
+        viewport_height: i32,
+        row_height: i32,
+    ) -> TableOutput {
+        let row_h = row_height.max(1);
+        let h = viewport_height.max(row_h + 2);
+        let rect = self.alloc_rect(width, h);
+        self.canvas.fill_rect(rect, self.theme.surface);
+        self.canvas.stroke_rect(rect, 1, self.theme.border);
+
+        let inner_x = rect.x0 + 1;
+        let inner_w = (rect.width() - 2).max(0);
+        let hdr_rect = IRect::new(inner_x, rect.y0 + 1, inner_w, (row_h - 1).max(0));
+        let body_y = rect.y0 + row_h + 1;
+        let body_h = (rect.y1 - 1 - body_y).max(0);
+        let body_rect = IRect::new(inner_x, body_y, inner_w, body_h);
+
+        let fh = self.font.line_height();
+        let scroll_x = state.scroll_x.max(0);
+        let mut sort_request = None;
+
+        // Draw fixed header (independent of vertical scroll_y).
+        self.canvas.fill_rect(hdr_rect, self.theme.bg);
+        let mut col_x = inner_x - scroll_x;
+        let hdr_clip = hdr_rect.intersect(self.canvas.clip_rect());
+        for (c, col) in columns.iter().enumerate() {
+            let cw = col.width.max(0);
+            let cell_rect = IRect::new(col_x, hdr_rect.y0, cw, hdr_rect.height());
+            let vis_cell = cell_rect.intersect(hdr_clip);
+            if !vis_cell.is_empty() {
+                if col.sortable
+                    && self.input.pointer_clicked
+                    && let Some((px, py)) = self.input.pointer
+                    && vis_cell.contains(px, py)
+                {
+                    sort_request = Some(match state.sort {
+                        Some(s) => s.toggled(c),
+                        None => TableSort {
+                            column: c,
+                            direction: SortDirection::Ascending,
+                        },
+                    });
+                }
+                let indicator = match state.sort {
+                    Some(s) if s.column == c => match s.direction {
+                        SortDirection::Ascending => " ^",
+                        SortDirection::Descending => " v",
+                    },
+                    _ => "",
+                };
+                let max_px = (cw - 5).max(0);
+                let tx = (cell_rect.x0 + 3).max(vis_cell.x0);
+                let ty = hdr_rect.y0 + (hdr_rect.height() - fh).max(0) / 2;
+                let drawn = clip_text_px(self.font, col.header, max_px);
+                draw_text_line(self.font, self.canvas, tx, ty, drawn, self.theme.muted_text, None);
+                if !indicator.is_empty() {
+                    let (dw, _) = self.font.measure_line(drawn);
+                    let ix = tx + dw;
+                    if ix < vis_cell.x1 {
+                        draw_text_line(
+                            self.font,
+                            self.canvas,
+                            ix,
+                            ty,
+                            clip_text_px(self.font, indicator, vis_cell.x1 - ix),
+                            self.theme.accent,
+                            None,
+                        );
+                    }
+                }
+            }
+            col_x = col_x.saturating_add(cw);
+        }
+        self.canvas
+            .draw_hline(inner_x, rect.y0 + row_h, inner_w, self.theme.border);
+
+        // Virtualized body: query only rows overlapping body_rect.
+        let row_count = source.row_count();
+        let scroll_y = state.scroll_y.max(0);
+        let first_row = (scroll_y / row_h) as usize;
+        let sub_scroll = scroll_y % row_h;
+        let max_vis_rows = if body_h > 0 {
+            ((body_h + sub_scroll + row_h - 1) / row_h) as usize
+        } else {
+            0
+        };
+        let last_row = first_row.saturating_add(max_vis_rows).min(row_count);
+        let body_clip = body_rect.intersect(self.canvas.clip_rect());
+
+        if row_count > 0 && !body_clip.is_empty() {
+            for r in first_row..last_row {
+                let ry = body_rect.y0 + ((r - first_row) as i32) * row_h - sub_scroll;
+                let r_rect = IRect::new(inner_x, ry, inner_w, row_h);
+                let vis_row = r_rect.intersect(body_clip);
+                if vis_row.is_empty() {
+                    continue;
+                }
+                let key = source.row_key(r);
+                if self.input.pointer_clicked
+                    && let Some((px, py)) = self.input.pointer
+                    && vis_row.contains(px, py)
+                {
+                    state.selected_key = Some(key);
+                }
+                let is_selected = state.selected_key == Some(key);
+                if is_selected {
+                    self.canvas.fill_rect(vis_row, self.theme.accent);
+                }
+                let fg = if is_selected {
+                    self.theme.accent_text
+                } else {
+                    self.theme.text
+                };
+
+                let mut cx = inner_x - scroll_x;
+                for (c, col) in columns.iter().enumerate() {
+                    let cw = col.width.max(0);
+                    let cell_rect = IRect::new(cx, r_rect.y0, cw, r_rect.height());
+                    let vis_cell = cell_rect.intersect(vis_row);
+                    if !vis_cell.is_empty() {
+                        let cell_txt = source.cell_text(r, c);
+                        let max_px = (cw - 5).max(0);
+                        let tx = (cell_rect.x0 + 3).max(vis_cell.x0);
+                        let ty = r_rect.y0 + (r_rect.height() - fh).max(0) / 2;
+                        draw_text_line(
+                            self.font,
+                            self.canvas,
+                            tx,
+                            ty,
+                            clip_text_px(self.font, cell_txt, max_px),
+                            fg,
+                            None,
+                        );
+                    }
+                    cx = cx.saturating_add(cw);
+                }
+            }
+        }
+
+        TableOutput {
+            rect,
+            header_rect: hdr_rect,
+            body_rect,
+            sort_request,
+            selected_key: state.selected_key,
+            visible_range: (first_row.min(row_count), last_row),
+        }
     }
 
     /// Custom immediate-mode drawing area (waveforms, gauges, charts; matches `cpui::Ui::canvas`).

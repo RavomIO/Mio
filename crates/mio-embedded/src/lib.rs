@@ -62,7 +62,10 @@ pub use tier::{
     AccelDmaBackend, BudgetError, LowRamMonoPageBackend, LowRamStripBackend, RenderBackend,
     RenderProfile, RenderTier, TierFrameStats,
 };
-pub use ui::{App, Axis, ButtonVariant, DialogAction, Input, Response, StatusState, Style, Theme, Tone, Ui};
+pub use ui::{
+    App, Axis, ButtonVariant, DialogAction, Input, Response, SortDirection, StatusState, Style,
+    TableColumn, TableDataSource, TableOutput, TableSort, TableState, Theme, Tone, Ui,
+};
 
 /// Physical pixel bounds, exclusive right and bottom.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
