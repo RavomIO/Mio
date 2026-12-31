@@ -21,6 +21,7 @@ pub mod render;
 pub mod surface;
 pub mod text;
 pub mod tier;
+pub mod touch;
 pub mod ui;
 
 pub use accel::{
@@ -62,6 +63,7 @@ pub use tier::{
     AccelDmaBackend, BudgetError, LowRamMonoPageBackend, LowRamStripBackend, RenderBackend,
     RenderProfile, RenderTier, TierFrameStats,
 };
+pub use touch::{TouchCandidate, TouchTargetConfig, expand_hit_rect, resolve_touch_hit};
 pub use ui::{App, Axis, ButtonVariant, DialogAction, Input, Response, StatusState, Style, Theme, Tone, Ui};
 
 /// Physical pixel bounds, exclusive right and bottom.
