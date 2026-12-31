@@ -542,6 +542,10 @@ impl<const N: usize> fmt::Debug for TabularDigits<N> {
             .field("text", &self.as_str())
             .field("align", &self.align)
             .field("overflow", &self.overflow)
+            .finish()
+    }
+}
+
 /// Policy for handling line breaks (`'\n'` / `'\r'`) during checked single-line edits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum NewlinePolicy {
@@ -776,6 +780,9 @@ impl<const N: usize> TabularDigits<N> {
             }
         }
         damage
+    }
+}
+
 impl<const N: usize> SingleLineEditor<N> {
     /// Creates an empty single-line editor with [`NewlinePolicy::Reject`] and no char limit.
     #[inline]
@@ -1118,6 +1125,9 @@ mod tests {
                 assert_eq!(&buf, next.slots());
             }
         }
+    }
+
+    #[test]
     fn replace_multibyte_exact_fit_and_single_change() {
         let mut editor = SingleLineEditor::<12>::new().with_max_chars(4);
         assert_eq!(editor.replace_selection("你好"), Ok(()));
