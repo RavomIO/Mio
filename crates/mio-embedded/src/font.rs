@@ -79,6 +79,8 @@ pub trait TextFont: Sync {
     #[inline]
     fn kern_pair(&self, _left: char, _right: char) -> i32 {
         0
+    }
+
     /// Returns `true` if this font provides an explicit glyph for `ch`.
     fn has_glyph(&self, ch: char) -> bool {
         let _ = ch;
@@ -809,6 +811,9 @@ impl<const N: usize> WrappedTextCache<N> {
             cur_y += lh;
         }
         IRect::new(x, y, widest, (cur_y - y).max(lh))
+    }
+}
+
 /// Default maximum number of fallback fonts in [`FontFallbackChain`].
 pub const MAX_FONT_FALLBACKS: usize = 4;
 
@@ -2442,6 +2447,9 @@ mod tests {
         std::println!(
             "WrappedTextCache 100 frames (host): hit={hit_ns}ns, invalidate={miss_ns}ns"
         );
+    }
+
+    #[test]
     fn font_fallback_chain_width_baseline_clip_and_lookup_bound() {
         use crate::cjk_fonts::FONT_CJK_12_1BPP;
 
