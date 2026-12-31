@@ -4937,3 +4937,372 @@ mod tests {
         assert!(checked_px > mixed_px);
     }
 }
+
+/// Ordered input operation for [`SelectMenuState::apply_ops`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectMenuOp {
+    /// Moves the highlight by `delta` enabled items (negative = up, positive = down).
+    Move(isize),
+    /// Confirms the currently highlighted item if it still exists and is enabled.
+    Confirm,
+    /// Closes the menu without changing the selected value.
+    Close,
+}
+
+/// Result of confirming or closing a [`SelectMenuState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectMenuOutcome {
+    /// Menu stayed open or closed without committing a new selection.
+    None,
+    /// Highlight was missing, filtered out, or disabled; confirm was ignored.
+    Ignored,
+    /// Valid confirmation committed the given stable item key.
+    Confirmed(u32),
+    /// Menu was explicitly closed without changing the selected value.
+    Closed,
+}
+
+/// Zero-heap state machine for long virtualized select menus with a finite viewport,
+/// independent highlight key, disabled-item skipping, and filter-safe confirmation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SelectMenuState {
+    open: bool,
+    visible_rows: usize,
+    scroll_top: usize,
+    selected: Option<u32>,
+    highlighted: Option<u32>,
+}
+
+impl SelectMenuState {
+    /// Creates a closed select menu with the given viewport row count (minimum 1).
+    pub const fn new(visible_rows: usize, selected: Option<u32>) -> Self {
+        Self {
+            open: false,
+            visible_rows: if visible_rows == 0 { 1 } else { visible_rows },
+            scroll_top: 0,
+            selected,
+            highlighted: None,
+        }
+    }
+
+    /// Returns whether the popup menu is currently open.
+    #[inline]
+    pub const fn is_open(&self) -> bool {
+        self.open
+    }
+
+    /// Returns the committed display value key (only updated on valid confirm).
+    #[inline]
+    pub const fn selected(&self) -> Option<u32> {
+        self.selected
+    }
+
+    /// Returns the currently highlighted item key, independent of `selected`.
+    #[inline]
+    pub const fn highlighted(&self) -> Option<u32> {
+        self.highlighted
+    }
+
+    /// Returns the first visible row index in the finite viewport.
+    #[inline]
+    pub const fn scroll_top(&self) -> usize {
+        self.scroll_top
+    }
+
+    /// Returns the row count visible in the finite viewport.
+    #[inline]
+    pub const fn visible_rows(&self) -> usize {
+        self.visible_rows
+    }
+
+    /// Returns the clamped on-demand row range to fetch and render for `total_count` items.
+    #[inline]
+    pub fn visible_range(&self, total_count: usize) -> core::ops::Range<usize> {
+        let max_top = total_count.saturating_sub(self.visible_rows);
+        let start = self.scroll_top.min(max_top);
+        let end = start.saturating_add(self.visible_rows).min(total_count);
+        start..end
+    }
+
+    /// Opens the menu at the current `selected` item, scrolling the viewport to show it.
+    ///
+    /// If `selected` is absent or disabled in the current list, `highlighted` stays `None`
+    /// so a stray confirm cannot accidentally commit a substitute item.
+    pub fn open<K, E>(&mut self, total_count: usize, key_at: K, is_enabled: E)
+    where
+        K: Fn(usize) -> u32,
+        E: Fn(usize) -> bool,
+    {
+        self.open = true;
+        self.highlighted = None;
+        if let Some(sel) = self.selected
+            && let Some(idx) = find_key(total_count, &key_at, sel)
+        {
+            self.ensure_visible(idx, total_count);
+            if is_enabled(idx) {
+                self.highlighted = Some(sel);
+            }
+            return;
+        }
+        self.clamp_scroll(total_count);
+    }
+
+    /// Closes the menu without altering `selected`.
+    pub fn close(&mut self) {
+        self.open = false;
+        self.highlighted = None;
+    }
+
+    /// Re-validates `highlighted` after the backing list is filtered or reordered.
+    ///
+    /// If the highlighted key disappeared or became disabled, it is cleared instead of
+    /// silently transferring to the replacement item occupying the same row index.
+    pub fn sync_after_filter<K, E>(&mut self, total_count: usize, key_at: K, is_enabled: E)
+    where
+        K: Fn(usize) -> u32,
+        E: Fn(usize) -> bool,
+    {
+        if let Some(hl) = self.highlighted {
+            match find_key(total_count, &key_at, hl) {
+                Some(idx) if is_enabled(idx) => {
+                    self.ensure_visible(idx, total_count);
+                }
+                _ => {
+                    self.highlighted = None;
+                    self.clamp_scroll(total_count);
+                }
+            }
+        } else {
+            self.clamp_scroll(total_count);
+        }
+    }
+
+    /// Moves the highlight by `delta` enabled items, skipping disabled rows across viewports.
+    /// Returns `true` if `highlighted` changed.
+    pub fn move_highlight<K, E>(
+        &mut self,
+        delta: isize,
+        total_count: usize,
+        key_at: K,
+        is_enabled: E,
+    ) -> bool
+    where
+        K: Fn(usize) -> u32,
+        E: Fn(usize) -> bool,
+    {
+        if !self.open || total_count == 0 || delta == 0 {
+            return false;
+        }
+        let forward = delta > 0;
+        let steps = delta.unsigned_abs();
+        let start_idx = self
+            .highlighted
+            .and_then(|k| find_key(total_count, &key_at, k));
+
+        let mut cur = match start_idx {
+            Some(idx) => idx,
+            None => {
+                // Start from the first/last enabled item when nothing is highlighted.
+                let found = if forward {
+                    (0..total_count).find(|&i| is_enabled(i))
+                } else {
+                    (0..total_count).rev().find(|&i| is_enabled(i))
+                };
+                match found {
+                    Some(idx) => {
+                        let key = key_at(idx);
+                        let changed = self.highlighted != Some(key);
+                        self.highlighted = Some(key);
+                        self.ensure_visible(idx, total_count);
+                        return changed;
+                    }
+                    None => return false,
+                }
+            }
+        };
+
+        let mut moved = false;
+        for _ in 0..steps {
+            let next = if forward {
+                ((cur + 1)..total_count).find(|&i| is_enabled(i))
+            } else {
+                (0..cur).rev().find(|&i| is_enabled(i))
+            };
+            match next {
+                Some(idx) => {
+                    cur = idx;
+                    moved = true;
+                }
+                None => break,
+            }
+        }
+
+        if moved {
+            self.highlighted = Some(key_at(cur));
+            self.ensure_visible(cur, total_count);
+        }
+        moved
+    }
+
+    /// Confirms the currently highlighted item if the menu is open and the item is valid and enabled.
+    pub fn confirm<K, E>(
+        &mut self,
+        total_count: usize,
+        key_at: K,
+        is_enabled: E,
+    ) -> SelectMenuOutcome
+    where
+        K: Fn(usize) -> u32,
+        E: Fn(usize) -> bool,
+    {
+        if !self.open {
+            return SelectMenuOutcome::Ignored;
+        }
+        let Some(hl) = self.highlighted else {
+            return SelectMenuOutcome::Ignored;
+        };
+        let Some(idx) = find_key(total_count, &key_at, hl) else {
+            self.highlighted = None;
+            return SelectMenuOutcome::Ignored;
+        };
+        if !is_enabled(idx) {
+            self.highlighted = None;
+            return SelectMenuOutcome::Ignored;
+        }
+        self.selected = Some(hl);
+        self.open = false;
+        self.highlighted = None;
+        SelectMenuOutcome::Confirmed(hl)
+    }
+
+    /// Applies a sequence of same-frame operations strictly in order.
+    /// Returns the last meaningful outcome (`Confirmed`, `Closed`, `Ignored`, or `None`).
+    pub fn apply_ops<K, E>(
+        &mut self,
+        ops: &[SelectMenuOp],
+        total_count: usize,
+        key_at: K,
+        is_enabled: E,
+    ) -> SelectMenuOutcome
+    where
+        K: Fn(usize) -> u32,
+        E: Fn(usize) -> bool,
+    {
+        let mut last = SelectMenuOutcome::None;
+        for &op in ops {
+            match op {
+                SelectMenuOp::Move(delta) => {
+                    self.move_highlight(delta, total_count, &key_at, &is_enabled);
+                }
+                SelectMenuOp::Confirm => {
+                    last = self.confirm(total_count, &key_at, &is_enabled);
+                }
+                SelectMenuOp::Close => {
+                    self.close();
+                    last = SelectMenuOutcome::Closed;
+                }
+            }
+        }
+        last
+    }
+
+    fn clamp_scroll(&mut self, total_count: usize) {
+        let max_top = total_count.saturating_sub(self.visible_rows);
+        if self.scroll_top > max_top {
+            self.scroll_top = max_top;
+        }
+    }
+
+    fn ensure_visible(&mut self, idx: usize, total_count: usize) {
+        if idx < self.scroll_top {
+            self.scroll_top = idx;
+        } else if idx >= self.scroll_top.saturating_add(self.visible_rows) {
+            self.scroll_top = idx.saturating_add(1).saturating_sub(self.visible_rows);
+        }
+        self.clamp_scroll(total_count);
+    }
+}
+
+fn find_key<K: Fn(usize) -> u32>(total_count: usize, key_at: &K, target: u32) -> Option<usize> {
+    (0..total_count).find(|&i| key_at(i) == target)
+}
+
+#[cfg(test)]
+mod select_menu_tests {
+    use super::*;
+
+    #[test]
+    fn open_at_900_in_thousand_row_list_and_skip_disabled_across_screens() {
+        let total = 1000usize;
+        let key_at = |i: usize| i as u32;
+        // Disable rows 901..=940 (40 rows, spanning multiple 8-row viewports).
+        let is_enabled = |i: usize| !(901..=940).contains(&i);
+
+        let mut menu = SelectMenuState::new(8, Some(900));
+        menu.open(total, key_at, is_enabled);
+        assert!(menu.is_open());
+        assert_eq!(menu.highlighted(), Some(900));
+        assert!(menu.visible_range(total).contains(&900));
+
+        // Moving down skips all 40 disabled rows and lands on 941.
+        assert!(menu.move_highlight(1, total, key_at, is_enabled));
+        assert_eq!(menu.highlighted(), Some(941));
+        assert_eq!(menu.selected(), Some(900));
+        assert!(menu.visible_range(total).contains(&941));
+    }
+
+    #[test]
+    fn all_disabled_list_never_highlights_or_commits() {
+        let total = 100usize;
+        let key_at = |i: usize| i as u32;
+        let is_enabled = |_i: usize| false;
+
+        let mut menu = SelectMenuState::new(8, Some(10));
+        menu.open(total, key_at, is_enabled);
+        assert_eq!(menu.highlighted(), None);
+        assert!(!menu.move_highlight(1, total, key_at, is_enabled));
+        assert_eq!(
+            menu.confirm(total, key_at, is_enabled),
+            SelectMenuOutcome::Ignored
+        );
+        assert_eq!(menu.selected(), Some(10));
+    }
+
+    #[test]
+    fn filter_removing_highlighted_item_blocks_confirm_on_substitute() {
+        let original = [10u32, 20, 30, 40];
+        let mut menu = SelectMenuState::new(4, Some(10));
+        menu.open(original.len(), |i| original[i], |_| true);
+        assert!(menu.move_highlight(1, original.len(), |i| original[i], |_| true));
+        assert_eq!(menu.highlighted(), Some(20));
+
+        // Filter removes key 20; key 30 shifts into index 1.
+        let filtered = [10u32, 30, 40];
+        menu.sync_after_filter(filtered.len(), |i| filtered[i], |_| true);
+        assert_eq!(menu.highlighted(), None);
+        assert_eq!(
+            menu.confirm(filtered.len(), |i| filtered[i], |_| true),
+            SelectMenuOutcome::Ignored
+        );
+        assert_eq!(menu.selected(), Some(10));
+    }
+
+    #[test]
+    fn same_frame_move_and_confirm_execute_strictly_in_order() {
+        let items = [100u32, 101, 102, 103, 104];
+        let is_enabled = |i: usize| i != 1; // 101 is disabled
+
+        let mut menu = SelectMenuState::new(4, Some(100));
+        menu.open(items.len(), |i| items[i], is_enabled);
+
+        let outcome = menu.apply_ops(
+            &[SelectMenuOp::Move(1), SelectMenuOp::Confirm],
+            items.len(),
+            |i| items[i],
+            is_enabled,
+        );
+        assert_eq!(outcome, SelectMenuOutcome::Confirmed(102));
+        assert_eq!(menu.selected(), Some(102));
+        assert!(!menu.is_open());
+    }
+}
