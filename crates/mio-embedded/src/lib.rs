@@ -18,6 +18,7 @@ pub mod marquee;
 pub mod motion;
 #[cfg(feature = "os")]
 pub mod os;
+pub mod overlay;
 pub mod pal;
 pub mod pixel;
 pub mod popup;
@@ -65,6 +66,7 @@ pub use motion::{
     SpriteFrame, SpriteLoop, SpritePlayer, SpriteStep, Transition, WipeDirection, WipeStep,
     apply_soft_leading_edge, lerp_i32_q16, mix_rgb565, q16_mul,
 };
+pub use overlay::{BackRequest, MAX_OVERLAYS, OverlayId, OverlayStack};
 pub use pal::{
     AgentContext, AgentState, Clock, EmbeddedPal, FrameInput, GestureDirection, GestureKind,
     InputSource, InputTracker, MergedInput, NullInput, Pal, PalError, PalEvent, VoiceIntent,
