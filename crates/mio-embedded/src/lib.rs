@@ -9,6 +9,7 @@ pub mod frame;
 mod geometry;
 #[cfg(feature = "embedded")]
 pub mod hal;
+pub mod hit_mask;
 pub mod icon;
 #[cfg(all(feature = "linux-fb", target_os = "linux"))]
 pub mod linux_fb;
@@ -40,6 +41,7 @@ pub use font::{
     draw_text_line, draw_text_wrapped, is_cjk_breakable, measure_text_wrapped,
 };
 pub use geometry::{Corners, Rect};
+pub use hit_mask::{HitMask, HitPolicy, hit_test_button, mask_bytes_for};
 pub use icon::{
     draw_icon, draw_icon_aa, draw_icon_rotated, draw_icon_rotated_aa, draw_shapes_rotated_aa,
     rasterize_icon_ssaa,
