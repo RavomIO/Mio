@@ -4,6 +4,7 @@ pub mod accel;
 pub mod cjk_fonts;
 pub mod damage;
 pub mod declarative;
+pub mod draft_history;
 pub mod font;
 pub mod frame;
 mod geometry;
@@ -35,6 +36,7 @@ pub use declarative::{
     ResponsiveTokens, ScreenTier, SizeConstraint, SpecError, ThemeToken, UI_SPEC_VERSION,
     UiNode, UiSpec, VisibilityMask,
 };
+pub use draft_history::{DraftDelta, DraftHistory};
 pub use font::{
     BitmapFont, FONT_5X7, Font5x7, PackedFont, PackedGlyph, TextFont, WrappedLineIter,
     draw_text_line, draw_text_wrapped, is_cjk_breakable, measure_text_wrapped,
