@@ -39,6 +39,9 @@ pub use font::{
     BitmapFont, FONT_5X7, Font5x7, PackedFont, PackedGlyph, TextFont, WrappedLineIter,
     draw_text_line, draw_text_wrapped, is_cjk_breakable, measure_text_wrapped,
 };
+pub use frame::{
+    CapacityError, Frame, NodeId, SnapshotError, SnapshotInfo, SnapshotOptions, SubtreeRecorder,
+};
 pub use geometry::{Corners, Rect};
 pub use icon::{
     draw_icon, draw_icon_aa, draw_icon_rotated, draw_icon_rotated_aa, draw_shapes_rotated_aa,
