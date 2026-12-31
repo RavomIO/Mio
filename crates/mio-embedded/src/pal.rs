@@ -1176,3 +1176,296 @@ mod pointer_capture_tests {
         );
     }
 }
+
+/// Configuration for time-based button / encoder auto-repeat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct RepeatConfig {
+    /// Delay in milliseconds from initial press before the first repeat fires.
+    pub initial_delay_ms: u32,
+    /// Interval in milliseconds between consecutive repeats. `0` disables auto-repeat.
+    pub interval_ms: u32,
+    /// Maximum step magnitude per repeat tick (effective minimum is `1`).
+    pub max_accel_step: i32,
+    /// Number of repeats after which step magnitude increases by `1`.
+    /// `0` disables acceleration (step magnitude stays `1`).
+    pub accel_after_steps: u16,
+    /// Maximum number of repeat ticks emitted in a single [`KeyRepeater::update`] call.
+    pub max_catchup_steps: u16,
+}
+
+impl RepeatConfig {
+    /// Default configuration suitable for embedded buttons and rotary encoders.
+    pub const DEFAULT: Self = Self {
+        initial_delay_ms: 400,
+        interval_ms: 100,
+        max_accel_step: 4,
+        accel_after_steps: 5,
+        max_catchup_steps: 4,
+    };
+
+    /// Returns a configuration with auto-repeat disabled (only initial presses fire).
+    pub const fn disabled() -> Self {
+        Self {
+            initial_delay_ms: 0,
+            interval_ms: 0,
+            max_accel_step: 1,
+            accel_after_steps: 0,
+            max_catchup_steps: 0,
+        }
+    }
+}
+
+impl Default for RepeatConfig {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// Zero-allocation, frame-rate-independent auto-repeat state machine for keys and encoders.
+///
+/// Tracks hold duration with wrap-safe [`elapsed_ms`] arithmetic on caller-supplied `u32`
+/// monotonic timestamps, supports capped acceleration, and bounds catch-up bursts after
+/// late polls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyRepeater {
+    config: RepeatConfig,
+    active_dir: i32,
+    last_tick_ms: u32,
+    in_initial_delay: bool,
+    repeat_count: u32,
+}
+
+impl Default for KeyRepeater {
+    fn default() -> Self {
+        Self::new(RepeatConfig::DEFAULT)
+    }
+}
+
+impl KeyRepeater {
+    /// Creates an idle repeater with the given timing and acceleration config.
+    pub const fn new(config: RepeatConfig) -> Self {
+        Self {
+            config,
+            active_dir: 0,
+            last_tick_ms: 0,
+            in_initial_delay: false,
+            repeat_count: 0,
+        }
+    }
+
+    /// Current repeat configuration.
+    #[inline]
+    pub const fn config(&self) -> RepeatConfig {
+        self.config
+    }
+
+    /// Replaces the repeat configuration.
+    #[inline]
+    pub fn set_config(&mut self, config: RepeatConfig) {
+        self.config = config;
+    }
+
+    /// Returns `true` when a key or encoder direction is currently held.
+    #[inline]
+    pub const fn is_active(&self) -> bool {
+        self.active_dir != 0
+    }
+
+    /// Currently held direction (`0` when idle).
+    #[inline]
+    pub const fn active_dir(&self) -> i32 {
+        self.active_dir
+    }
+
+    /// Number of auto-repeat ticks emitted since the current hold began.
+    #[inline]
+    pub const fn repeat_count(&self) -> u32 {
+        self.repeat_count
+    }
+
+    /// Registers a press in `dir` at `now_ms`.
+    ///
+    /// - `dir == 0` releases any active hold and returns `0`.
+    /// - Changing direction resets the delay/acceleration state and immediately returns `dir`.
+    /// - Calling again with the same active direction returns `0` without resetting the timer.
+    pub fn press(&mut self, dir: i32, now_ms: u32) -> i32 {
+        if dir == 0 {
+            self.release();
+            return 0;
+        }
+        if self.active_dir == dir {
+            return 0;
+        }
+        self.active_dir = dir;
+        self.last_tick_ms = now_ms;
+        self.in_initial_delay = true;
+        self.repeat_count = 0;
+        dir
+    }
+
+    /// Releases the currently held key or encoder direction.
+    #[inline]
+    pub fn release(&mut self) {
+        self.active_dir = 0;
+        self.in_initial_delay = false;
+        self.repeat_count = 0;
+    }
+
+    /// Advances the repeat timer to `now_ms` and returns the accumulated signed step delta.
+    pub fn update(&mut self, now_ms: u32) -> i32 {
+        if self.active_dir == 0
+            || self.config.interval_ms == 0
+            || self.config.max_catchup_steps == 0
+        {
+            return 0;
+        }
+
+        let mut elapsed = elapsed_ms(now_ms, self.last_tick_ms);
+        let mut total = 0i32;
+        let mut emitted = 0u16;
+
+        while emitted < self.config.max_catchup_steps {
+            if self.in_initial_delay {
+                if elapsed < self.config.initial_delay_ms {
+                    break;
+                }
+                elapsed -= self.config.initial_delay_ms;
+                self.last_tick_ms = self.last_tick_ms.wrapping_add(self.config.initial_delay_ms);
+                self.in_initial_delay = false;
+                total = total.saturating_add(self.next_step_delta());
+                emitted += 1;
+            } else {
+                if elapsed < self.config.interval_ms {
+                    break;
+                }
+                elapsed -= self.config.interval_ms;
+                self.last_tick_ms = self.last_tick_ms.wrapping_add(self.config.interval_ms);
+                total = total.saturating_add(self.next_step_delta());
+                emitted += 1;
+            }
+        }
+
+        // Drop excessive backlog after hitting the catch-up cap to avoid lingering bursts.
+        if emitted == self.config.max_catchup_steps
+            && !self.in_initial_delay
+            && elapsed >= self.config.interval_ms
+        {
+            self.last_tick_ms = now_ms;
+        }
+
+        total
+    }
+
+    #[inline]
+    fn next_step_delta(&mut self) -> i32 {
+        let max_step = self.config.max_accel_step.max(1);
+        let mag = if self.config.accel_after_steps == 0 {
+            1
+        } else {
+            let bonus = (self.repeat_count / u32::from(self.config.accel_after_steps))
+                .min((max_step - 1) as u32) as i32;
+            1 + bonus
+        };
+        self.repeat_count = self.repeat_count.saturating_add(1);
+        self.active_dir.saturating_mul(mag)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn replay_hold(config: RepeatConfig, start_ms: u32, timestamps: &[u32]) -> i32 {
+        let mut r = KeyRepeater::new(config);
+        let mut total = r.press(1, start_ms);
+        for &t in timestamps {
+            total = total.saturating_add(r.update(t));
+        }
+        r.release();
+        total
+    }
+
+    #[test]
+    fn frame_rate_independent_30_60_and_jitter() {
+        let cfg = RepeatConfig {
+            initial_delay_ms: 400,
+            interval_ms: 100,
+            max_accel_step: 1,
+            accel_after_steps: 0,
+            max_catchup_steps: 4,
+        };
+
+        let ts_60: [u32; 60] = core::array::from_fn(|i| ((i + 1) as u32 * 1000) / 60);
+        let ts_30: [u32; 30] = core::array::from_fn(|i| ((i + 1) as u32 * 1000) / 30);
+        let ts_jitter: [u32; 14] = [7, 45, 90, 180, 260, 399, 405, 495, 510, 620, 750, 810, 930, 1000];
+
+        let steps_60 = replay_hold(cfg, 0, &ts_60);
+        let steps_30 = replay_hold(cfg, 0, &ts_30);
+        let steps_jitter = replay_hold(cfg, 0, &ts_jitter);
+
+        assert_eq!(steps_60, 8);
+        assert_eq!(steps_30, 8);
+        assert_eq!(steps_jitter, 8);
+    }
+
+    #[test]
+    fn release_reverse_wraparound_and_disabled() {
+        let cfg = RepeatConfig {
+            initial_delay_ms: 200,
+            interval_ms: 100,
+            max_accel_step: 3,
+            accel_after_steps: 2,
+            max_catchup_steps: 4,
+        };
+
+        // Wraparound around u32::MAX
+        let start = u32::MAX - 150;
+        let mut r = KeyRepeater::new(cfg);
+        let mut total = r.press(1, start);
+        total += r.update(start.wrapping_add(199));
+        assert_eq!(total, 1);
+        total += r.update(start.wrapping_add(200));
+        assert_eq!(total, 2);
+        total += r.update(start.wrapping_add(300));
+        assert_eq!(total, 3);
+        // After 2 repeats, acceleration steps up to 2.
+        total += r.update(start.wrapping_add(400));
+        assert_eq!(total, 5);
+
+        // Reverse direction resets delay and acceleration.
+        assert_eq!(r.press(-1, start.wrapping_add(450)), -1);
+        assert_eq!(r.update(start.wrapping_add(649)), 0);
+        assert_eq!(r.update(start.wrapping_add(650)), -1);
+
+        // Release stops repeats.
+        r.release();
+        assert!(!r.is_active());
+        assert_eq!(r.update(start.wrapping_add(2000)), 0);
+
+        // Disabled repeat only emits initial press.
+        let mut disabled = KeyRepeater::new(RepeatConfig::disabled());
+        assert_eq!(disabled.press(1, 0), 1);
+        assert_eq!(disabled.update(5000), 0);
+        assert_eq!(disabled.repeat_count(), 0);
+    }
+
+    #[test]
+    fn catchup_is_capped_and_drops_backlog() {
+        let cfg = RepeatConfig {
+            initial_delay_ms: 100,
+            interval_ms: 50,
+            max_accel_step: 1,
+            accel_after_steps: 0,
+            max_catchup_steps: 3,
+        };
+        let mut r = KeyRepeater::new(cfg);
+        assert_eq!(r.press(1, 0), 1);
+        // Huge jump: should emit at most 3 repeat ticks and drop excess backlog.
+        assert_eq!(r.update(5000), 3);
+        // Next tick 10ms later must not burst remaining backlog.
+        assert_eq!(r.update(5010), 0);
+        // Normal interval after reset fires once.
+        assert_eq!(r.update(5050), 1);
+    }
+}

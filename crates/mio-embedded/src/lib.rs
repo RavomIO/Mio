@@ -766,3 +766,9 @@ pub use pal::{
     InputSource, InputTracker, MergedInput, NullInput, Pal, PalError, PalEvent,
     PointerCancelReason, PointerCapture, PointerDispatch, PointerEventKind, VoiceIntent,
 };
+
+pub use pal::{
+    AgentContext, AgentState, Clock, EmbeddedPal, FrameInput, GestureDirection, GestureKind,
+    InputSource, InputTracker, KeyRepeater, MergedInput, NullInput, Pal, PalError, PalEvent,
+    RepeatConfig, VoiceIntent,
+};
