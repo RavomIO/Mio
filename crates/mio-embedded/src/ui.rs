@@ -2474,6 +2474,35 @@ impl<'a, C: Canvas + ?Sized> Ui<'a, C> {
         item_height: i32,
         width: Option<i32>,
     ) -> (Response, Option<usize>) {
+        self.list_with(
+            items.len(),
+            scroll_offset,
+            selected,
+            visible_rows,
+            item_height,
+            width,
+            |idx| items[idx],
+        )
+    }
+
+    /// Virtualized scrollable list backed by an index-based callback so large data sources
+    /// (Flash logs, sensor ring buffers, etc.) only materialize rows inside the visible viewport.
+    ///
+    /// Automatically clamps `scroll_offset` and `selected` when `item_count` shrinks between frames.
+    #[allow(clippy::too_many_arguments)]
+    pub fn list_with<'b, F>(
+        &mut self,
+        item_count: usize,
+        scroll_offset: usize,
+        selected: usize,
+        visible_rows: usize,
+        item_height: i32,
+        width: Option<i32>,
+        mut item_text: F,
+    ) -> (Response, Option<usize>)
+    where
+        F: FnMut(usize) -> &'b str,
+    {
         let key = self.next_widget_key(b"list");
         let avail = self.available_rect();
         let w = width.unwrap_or_else(|| avail.width());
@@ -2484,8 +2513,19 @@ impl<'a, C: Canvas + ?Sized> Ui<'a, C> {
         self.canvas.stroke_rect(rect, 1, self.theme.border);
 
         let item_h = item_height.max(1);
-        let target_scroll_px = (scroll_offset as i32) * item_h;
-        let target_sel_px = (selected as i32) * item_h;
+        let max_scroll_rows = item_count.saturating_sub(visible_rows);
+        let clamped_scroll = scroll_offset.min(max_scroll_rows);
+        let clamped_selected = if item_count == 0 {
+            0
+        } else {
+            selected.min(item_count - 1)
+        };
+        let target_scroll_px = clamped_scroll
+            .saturating_mul(item_h as usize)
+            .min(i32::MAX as usize) as i32;
+        let target_sel_px = clamped_selected
+            .saturating_mul(item_h as usize)
+            .min(i32::MAX as usize) as i32;
 
         let (scroll_px, sel_px) = match self.anim.as_deref_mut() {
             Some(a) => {
@@ -2502,7 +2542,7 @@ impl<'a, C: Canvas + ?Sized> Ui<'a, C> {
             x1: (rect.x1 - 1).max(rect.x0 + 1),
             y1: (rect.y1 - 1).max(rect.y0 + 1),
         };
-        let has_scrollbar = items.len() > visible_rows && inner.width() > 16;
+        let has_scrollbar = item_count > visible_rows && inner.width() > 16;
         let content_w = if has_scrollbar {
             inner.width() - 3
         } else {
@@ -2511,14 +2551,15 @@ impl<'a, C: Canvas + ?Sized> Ui<'a, C> {
 
         let mut clicked_item = None;
         let first_idx = (scroll_px / item_h).max(0) as usize;
-        let last_idx = ((scroll_px + inner.height() + item_h - 1) / item_h)
-            .max(0)
-            .min(items.len() as i32) as usize;
+        let last_idx = (((scroll_px as i64 + inner.height() as i64 + item_h as i64 - 1)
+            / item_h as i64)
+            .max(0) as usize)
+            .min(item_count);
 
         let mut clipped = ClippedCanvas::new(self.canvas, inner);
 
         // Draw gliding selection highlight bar inside clipped viewport
-        if !items.is_empty() {
+        if item_count > 0 {
             let sel_bar = IRect::new(
                 inner.x0,
                 inner.y0 + sel_px - scroll_px,
@@ -2527,12 +2568,7 @@ impl<'a, C: Canvas + ?Sized> Ui<'a, C> {
             );
             clipped.fill_rect(sel_bar, self.theme.accent);
 
-            for (idx, &raw_item) in items
-                .iter()
-                .enumerate()
-                .take(last_idx)
-                .skip(first_idx)
-            {
+            for idx in first_idx..last_idx {
                 let row_y = inner.y0 + (idx as i32) * item_h - scroll_px;
                 let row_rect = IRect::new(inner.x0, row_y, content_w, item_h - 1);
                 let hit_rect = row_rect.intersect(inner);
@@ -2548,6 +2584,7 @@ impl<'a, C: Canvas + ?Sized> Ui<'a, C> {
                 if row_rect.intersect(clipped.clip_rect()).is_empty() {
                     continue;
                 }
+                let raw_item = item_text(idx);
                 let mid_y = row_y + (item_h - 1) / 2;
                 let over_sel = mid_y >= sel_bar.y0 && mid_y < sel_bar.y1;
                 let fg = if over_sel {
@@ -2563,14 +2600,15 @@ impl<'a, C: Canvas + ?Sized> Ui<'a, C> {
         }
 
         if has_scrollbar {
-            let total_px = ((items.len() as i32) * item_h).max(1);
-            let track_h = inner.height().max(4);
+            let total_px = ((item_count as i64) * (item_h as i64)).max(1);
+            let track_h = inner.height().max(4) as i64;
             let thumb_h = ((track_h * track_h) / total_px).clamp(4, track_h);
             let max_scroll = (total_px - track_h).max(1);
             let thumb_y = inner.y0
-                + ((scroll_px.clamp(0, max_scroll) * (track_h - thumb_h)) / max_scroll);
+                + (((scroll_px as i64).clamp(0, max_scroll) * (track_h - thumb_h)) / max_scroll)
+                    as i32;
             self.canvas.fill_rect(
-                IRect::new(inner.x1 - 2, thumb_y, 2, thumb_h),
+                IRect::new(inner.x1 - 2, thumb_y, 2, thumb_h as i32),
                 self.theme.border,
             );
         }
