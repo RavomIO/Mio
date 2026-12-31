@@ -381,3 +381,6 @@ pub use button_matrix::{ButtonCell, ButtonCtrl, ButtonMatrix};
 
 pub mod keyboard;
 pub use keyboard::{KeyAction, KeyCap, KeyEventOutcome, KeyboardLayout, SoftKeyboard};
+
+pub mod roller;
+pub use roller::{Roller, RollerRow};
