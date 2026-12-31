@@ -293,3 +293,6 @@ pub use stroke_cache::{CacheOutcome, StrokeCacheStats, StrokeGenCache, StrokeMas
 
 pub mod reorder;
 pub use reorder::{ReorderKey, ReorderLift, ReorderMove, ReorderSession, apply_reorder_move};
+
+pub mod tooltip;
+pub use tooltip::{TooltipConfig, TooltipSlot, TooltipUpdate};
