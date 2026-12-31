@@ -469,3 +469,6 @@ pub use hit_mask::{HitMask, HitPolicy, hit_test_button, mask_bytes_for};
 
 pub mod range;
 pub use range::RangeModel;
+
+pub mod curve;
+pub use curve::{CurveError, CurveErrorReport, CurveLut, Monotonicity, OutOfBoundsPolicy};
