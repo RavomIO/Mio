@@ -822,3 +822,6 @@ pub mod accel_conformance;
 pub use accel_conformance::{
     AccelConformanceFailure, AccelConformanceReport, AccelOp, run_hw_accel_conformance,
 };
+
+pub use pal::MergedInputPolicy;
+pub use ui::{FocusScopeStack, LogFollowState, SpinnerClock};
