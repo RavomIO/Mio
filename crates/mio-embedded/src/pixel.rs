@@ -121,6 +121,52 @@ impl Color {
         Rgb565(r | g | b)
     }
 
+    /// Quantizes `self` to [`Rgb565`] using 4x4 Bayer ordered dithering in screen-space `(x, y)`.
+    ///
+    /// Intended for gradients and soft shadows; solid colors should continue to use
+    /// [`Self::to_rgb565`] to avoid unnecessary pattern noise or re-dithering.
+    /// Using absolute screen coordinates guarantees bit-identical output across strip
+    /// boundaries and partial-refresh dirty rectangles.
+    #[inline]
+    pub const fn to_rgb565_dithered(self, x: i32, y: i32) -> Rgb565 {
+        const BAYER_4X4: [[u8; 4]; 4] = [
+            [0, 8, 2, 10],
+            [12, 4, 14, 6],
+            [3, 11, 1, 9],
+            [15, 7, 13, 5],
+        ];
+        let t = BAYER_4X4[(y & 3) as usize][(x & 3) as usize];
+        // 5-bit channels (R, B) drop 3 LSBs (0..=7); 6-bit G drops 2 LSBs (0..=3).
+        let d_rb = t >> 1;
+        let d_g = t >> 2;
+        let r = if self.r == 0 || self.r == 255 {
+            self.r
+        } else {
+            self.r.saturating_add(d_rb)
+        };
+        let g = if self.g == 0 || self.g == 255 {
+            self.g
+        } else {
+            self.g.saturating_add(d_g)
+        };
+        let b = if self.b == 0 || self.b == 255 {
+            self.b
+        } else {
+            self.b.saturating_add(d_rb)
+        };
+        Rgb565((((r as u16) >> 3) << 11) | (((g as u16) >> 2) << 5) | ((b as u16) >> 3))
+    }
+
+    /// Optional pre-quantization dither helper for RGB565 gradients/shadows.
+    #[inline]
+    pub const fn to_rgb565_with_dither(self, x: i32, y: i32, dither: bool) -> Rgb565 {
+        if dither {
+            self.to_rgb565_dithered(x, y)
+        } else {
+            self.to_rgb565()
+        }
+    }
+
     #[inline]
     pub const fn to_xrgb8888(self) -> Xrgb8888 {
         Xrgb8888(((self.r as u32) << 16) | ((self.g as u32) << 8) | (self.b as u32))
@@ -230,6 +276,134 @@ impl Color {
             a: 255,
         }
     }
+}
+
+/// Checked premultiplied-alpha sRGB color (`r <= a`, `g <= a`, `b <= a`).
+///
+/// Used as an explicit input contract for image compositing paths so callers
+/// cannot accidentally mix straight-alpha [`Color`] and premultiplied pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct PremultipliedColor {
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+}
+
+impl PremultipliedColor {
+    pub const TRANSPARENT: Self = Self {
+        r: 0,
+        g: 0,
+        b: 0,
+        a: 0,
+    };
+
+    /// Creates a premultiplied color if and only if `r <= a`, `g <= a`, and `b <= a`.
+    #[inline]
+    pub const fn new(r: u8, g: u8, b: u8, a: u8) -> Option<Self> {
+        if r <= a && g <= a && b <= a {
+            Some(Self { r, g, b, a })
+        } else {
+            None
+        }
+    }
+
+    /// Converts a straight-alpha [`Color`] into a premultiplied color using integer rounding.
+    #[inline]
+    pub const fn from_straight(color: Color) -> Self {
+        if color.a == 0 {
+            return Self::TRANSPARENT;
+        }
+        if color.a == 255 {
+            return Self {
+                r: color.r,
+                g: color.g,
+                b: color.b,
+                a: 255,
+            };
+        }
+        let a = color.a as u32;
+        Self {
+            r: ((color.r as u32 * a + 127) / 255) as u8,
+            g: ((color.g as u32 * a + 127) / 255) as u8,
+            b: ((color.b as u32 * a + 127) / 255) as u8,
+            a: color.a,
+        }
+    }
+
+    /// Explicitly unpremultiplies back into a straight-alpha [`Color`].
+    ///
+    /// Returns [`Color::TRANSPARENT`] when `a == 0`.
+    #[inline]
+    pub const fn to_straight(self) -> Color {
+        if self.a == 0 {
+            return Color::TRANSPARENT;
+        }
+        if self.a == 255 {
+            return Color::rgba(self.r, self.g, self.b, 255);
+        }
+        let a = self.a as u32;
+        let half = a / 2;
+        Color::rgba(
+            unpremul_channel(self.r, a, half),
+            unpremul_channel(self.g, a, half),
+            unpremul_channel(self.b, a, half),
+            self.a,
+        )
+    }
+
+    #[inline]
+    pub const fn r(self) -> u8 {
+        self.r
+    }
+
+    #[inline]
+    pub const fn g(self) -> u8 {
+        self.g
+    }
+
+    #[inline]
+    pub const fn b(self) -> u8 {
+        self.b
+    }
+
+    #[inline]
+    pub const fn a(self) -> u8 {
+        self.a
+    }
+
+    /// Composites a premultiplied source pixel over an opaque `bg` color.
+    ///
+    /// Computes `src + bg * (1 - src.a)` with integer rounding and saturates to `255`.
+    #[inline]
+    pub const fn blend_over(bg: Color, src: Self) -> Color {
+        if src.a == 0 {
+            return Color::rgba(bg.r, bg.g, bg.b, 255);
+        }
+        if src.a == 255 {
+            return Color::rgba(src.r, src.g, src.b, 255);
+        }
+        let inv = (255 - src.a) as u32;
+        Color::rgba(
+            blend_premul_channel(bg.r, src.r, inv),
+            blend_premul_channel(bg.g, src.g, inv),
+            blend_premul_channel(bg.b, src.b, inv),
+            255,
+        )
+    }
+}
+
+#[inline]
+const fn unpremul_channel(c: u8, a: u32, half: u32) -> u8 {
+    let v = (c as u32 * 255 + half) / a;
+    if v > 255 { 255 } else { v as u8 }
+}
+
+#[inline]
+const fn blend_premul_channel(bg_c: u8, src_c: u8, inv: u32) -> u8 {
+    let v = src_c as u32 + (bg_c as u32 * inv + 127) / 255;
+    if v > 255 { 255 } else { v as u8 }
 }
 
 /// 1-bit monochrome pixel for u8g2-class OLED/LCD panels.
@@ -465,4 +639,136 @@ mod tests {
         let strip_b = (0..128u16).map(|x| trans_red.lerp_premul_linear_q8(solid_blue, x));
         assert!(strip_a.eq(strip_b));
     }
+
+    #[test]
+    fn rgb565_dither_preserves_solid_endpoints() {
+        let endpoints = [
+            (Color::BLACK, Rgb565::BLACK),
+            (Color::WHITE, Rgb565::WHITE),
+            (Color::rgb(255, 0, 0), Color::rgb(255, 0, 0).to_rgb565()),
+            (Color::rgb(0, 255, 0), Color::rgb(0, 255, 0).to_rgb565()),
+            (Color::rgb(0, 0, 255), Color::rgb(0, 0, 255).to_rgb565()),
+        ];
+        for (color, expected) in endpoints {
+            for y in -4..8 {
+                for x in -4..8 {
+                    assert_eq!(color.to_rgb565_dithered(x, y), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rgb565_dither_reduces_dark_gradient_error_and_banding() {
+        // Dark grayscale ramp 0..=63 across 64 columns and 4 rows (one full Bayer tile).
+        let mut plain_err = 0i64;
+        let mut dither_err = 0i64;
+        for y in 0..4 {
+            for x in 0..64 {
+                let v = x as u8;
+                let c = Color::rgb(v, v, v);
+                let plain = c.to_rgb565().to_color();
+                let dither = c.to_rgb565_dithered(x, y).to_color();
+                plain_err += (plain.g as i64 - v as i64).abs();
+                dither_err += (dither.g as i64 - v as i64).abs();
+            }
+        }
+        assert!(
+            dither_err <= plain_err,
+            "expected dither error ({dither_err}) <= plain truncation error ({plain_err})"
+        );
+        // A single mid-quantization dark gray (e.g. 4) should dither between 0 and >=1 step in G.
+        let sample = Color::rgb(4, 2, 4);
+        let mut saw_zero = false;
+        let mut saw_nonzero = false;
+        for y in 0..4 {
+            for x in 0..4 {
+                if sample.to_rgb565_dithered(x, y) == Rgb565::BLACK {
+                    saw_zero = true;
+                } else {
+                    saw_nonzero = true;
+                }
+            }
+        }
+        assert!(saw_zero && saw_nonzero);
+    }
+
+    #[test]
+    fn rgb565_dither_is_strip_and_dirty_rect_consistent() {
+        let height = 24;
+        let strip_h = 7; // intentionally not a multiple of 4
+        let mut full = [[Rgb565::BLACK; 32]; 24];
+        for (y, row) in full.iter_mut().enumerate() {
+            for (x, px) in row.iter_mut().enumerate() {
+                let c = Color::rgb((x * 8) as u8, (y * 10) as u8, ((x + y) * 4) as u8);
+                *px = c.to_rgb565_dithered(x as i32, y as i32);
+            }
+        }
+        let mut strip_y = 0;
+        while strip_y < height {
+            let end_y = (strip_y + strip_h).min(height);
+            for (y, row) in full.iter().enumerate().take(end_y).skip(strip_y) {
+                for (x, &expected) in row.iter().enumerate() {
+                    let c = Color::rgb((x * 8) as u8, (y * 10) as u8, ((x + y) * 4) as u8);
+                    assert_eq!(c.to_rgb565_dithered(x as i32, y as i32), expected);
+                }
+            }
+            strip_y = end_y;
+        }
+        // Negative coordinates wrap identically modulo 4.
+        let c = Color::rgb(19, 23, 29);
+        assert_eq!(c.to_rgb565_dithered(-1, -1), c.to_rgb565_dithered(3, 3));
+        assert_eq!(c.to_rgb565_with_dither(1, 2, false), c.to_rgb565());
+    }
+
+    #[test]
+    fn premultiplied_contract_rejects_invalid_channels() {
+        assert_eq!(PremultipliedColor::new(0, 0, 0, 0), Some(PremultipliedColor::TRANSPARENT));
+        assert_eq!(PremultipliedColor::new(1, 0, 0, 0), None);
+        assert_eq!(PremultipliedColor::new(0, 129, 0, 128), None);
+        assert_eq!(PremultipliedColor::new(0, 0, 200, 199), None);
+        let p = PremultipliedColor::new(128, 64, 0, 128).unwrap();
+        assert_eq!((p.r(), p.g(), p.b(), p.a()), (128, 64, 0, 128));
+    }
+
+    #[test]
+    fn premultiplied_blend_matches_f64_reference() {
+        let bgs = [
+            Color::rgb(0, 0, 0),
+            Color::rgb(255, 255, 255),
+            Color::rgb(40, 120, 200),
+        ];
+        let alphas = [0u8, 1, 2, 3, 16, 64, 127, 128, 254, 255];
+        let fgs = [
+            (255u8, 0u8, 0u8),
+            (255, 255, 255),
+            (17, 240, 83),
+            (0, 0, 0),
+        ];
+
+        for &bg in &bgs {
+            for &(r, g, b) in &fgs {
+                for &a in &alphas {
+                    let src = PremultipliedColor::from_straight(Color::rgba(r, g, b, a));
+                    let got = PremultipliedColor::blend_over(bg, src);
+                    assert_eq!(got.a, 255);
+
+                    let af = a as f64 / 255.0;
+                    let ref_ch = |bc: u8, fc: u8| -> u8 {
+                        ((fc as f64 * af + bc as f64 * (1.0 - af)).round()).clamp(0.0, 255.0) as u8
+                    };
+                    let exp_r = ref_ch(bg.r, r);
+                    let exp_g = ref_ch(bg.g, g);
+                    let exp_b = ref_ch(bg.b, b);
+                    assert!(
+                        got.r.abs_diff(exp_r) <= 1
+                            && got.g.abs_diff(exp_g) <= 1
+                            && got.b.abs_diff(exp_b) <= 1,
+                        "mismatch for bg={bg:?} fg=({r},{g},{b},{a}): got={got:?} exp=({exp_r},{exp_g},{exp_b})"
+                    );
+                }
+            }
+        }
+    }
+
 }
