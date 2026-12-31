@@ -390,6 +390,47 @@ impl FixedTransition {
     }
 }
 
+/// Computes a bounded pure-integer animation duration (in milliseconds) from the travel distance
+/// `|to - from|` and a target **average** speed (`speed_per_sec`, in the same units as `from`/`to`
+/// per second).
+///
+/// This controls **average** speed (`|to - from| / duration`), not **instantaneous** speed:
+/// the instantaneous velocity at any moment depends on the chosen [`FixedEasing`] curve.
+///
+/// Edge cases:
+/// - Zero distance (`from == to`) or zero speed (`speed_per_sec == 0`) returns `0`.
+/// - Distance uses `from.abs_diff(to)` and `u64` intermediate math, so extreme inputs such as
+///   `i32::MIN..=i32::MAX` never overflow.
+/// - The result is clamped to `[min_ms.min(max_ms), min_ms.max(max_ms)]`.
+#[inline]
+#[must_use]
+pub const fn duration_ms_for_velocity(
+    from: i32,
+    to: i32,
+    speed_per_sec: u32,
+    min_ms: u16,
+    max_ms: u16,
+) -> u16 {
+    let distance = from.abs_diff(to);
+    if distance == 0 || speed_per_sec == 0 {
+        return 0;
+    }
+    let speed = speed_per_sec as u64;
+    let raw_ms = ((distance as u64) * 1000 + speed / 2) / speed;
+    let (lo, hi) = if min_ms <= max_ms {
+        (min_ms as u64, max_ms as u64)
+    } else {
+        (max_ms as u64, min_ms as u64)
+    };
+    if raw_ms < lo {
+        lo as u16
+    } else if raw_ms > hi {
+        hi as u16
+    } else {
+        raw_ms as u16
+    }
+}
+
 /// Caller-owned pure-integer scalar transition for arbitrary `i32` values (e.g. pixels or Q16).
 ///
 /// Supports overshoot curves such as [`FixedEasing::SPRING`] and mid-flight retargeting without
@@ -439,6 +480,33 @@ impl FixedScalarTransition {
         } else {
             self.sample(now)
         };
+        self.to = target;
+        self.start = now;
+        self.duration = duration_ms;
+        self.curve = curve;
+    }
+
+    /// Retargets smoothly toward `target` using a bounded duration computed from the travel
+    /// distance from the current sampled position and the target **average** `speed_per_sec`.
+    ///
+    /// When reversing or retargeting mid-flight, distance is measured from `self.sample(now)`
+    /// rather than the previous start point. `speed_per_sec` governs average speed; instantaneous
+    /// speed depends on `curve`.
+    pub fn set_with_velocity(
+        &mut self,
+        target: i32,
+        now: u32,
+        speed_per_sec: u32,
+        min_ms: u16,
+        max_ms: u16,
+        curve: FixedEasing,
+    ) {
+        if target == self.to && speed_per_sec != 0 {
+            return;
+        }
+        let current = self.sample(now);
+        let duration_ms = duration_ms_for_velocity(current, target, speed_per_sec, min_ms, max_ms);
+        self.from = if duration_ms == 0 { target } else { current };
         self.to = target;
         self.start = now;
         self.duration = duration_ms;
@@ -691,5 +759,73 @@ mod tests {
         assert!(fg.is_moving(100));
         assert_eq!(fg.sample(50 + FixedGlide::DEFAULT_MS as u32), 1000);
         assert!(!fg.is_moving(50 + FixedGlide::DEFAULT_MS as u32));
+    }
+
+    #[test]
+    fn velocity_duration_is_proportional_and_bounded() {
+        let d1 = duration_ms_for_velocity(0, 100, 500, 50, 1000);
+        let d2 = duration_ms_for_velocity(0, 200, 500, 50, 1000);
+        assert_eq!(d1, 200);
+        assert_eq!(d2, 400);
+        assert_eq!(d2, d1 * 2);
+
+        // Bounds clamping.
+        assert_eq!(duration_ms_for_velocity(0, 1, 1000, 80, 500), 80);
+        assert_eq!(duration_ms_for_velocity(0, 10_000, 100, 80, 500), 500);
+        // Inverted bounds do not panic.
+        assert_eq!(duration_ms_for_velocity(0, 1, 1000, 500, 80), 80);
+    }
+
+    #[test]
+    fn velocity_duration_edge_cases_and_sampling_rates() {
+        // Zero speed and zero distance.
+        assert_eq!(duration_ms_for_velocity(10, 100, 0, 50, 500), 0);
+        assert_eq!(duration_ms_for_velocity(42, 42, 500, 50, 500), 0);
+
+        // Reverse direction has the same duration.
+        assert_eq!(
+            duration_ms_for_velocity(0, 120, 400, 50, 1000),
+            duration_ms_for_velocity(120, 0, 400, 50, 1000)
+        );
+
+        // Extreme i32 inputs never overflow.
+        assert_eq!(
+            duration_ms_for_velocity(i32::MIN, i32::MAX, 1, 50, 2000),
+            2000
+        );
+        assert_eq!(
+            duration_ms_for_velocity(i32::MAX, i32::MIN, u32::MAX, 50, 2000),
+            1000
+        );
+
+        // Reversing mid-flight measures distance from current sampled position.
+        let mut tr = FixedScalarTransition::at(0);
+        tr.set_with_velocity(200, 0, 500, 50, 1000, FixedEasing::Linear);
+        let mid = tr.sample(200); // half-way -> 100
+        assert_eq!(mid, 100);
+        tr.set_with_velocity(0, 200, 500, 50, 1000, FixedEasing::Linear);
+        assert_eq!(tr.sample(200), mid);
+        assert_eq!(tr.sample(400), 0);
+        assert!(!tr.active());
+
+        // 30 Hz (33 ms step) and 60 Hz (16 ms step) sampling both settle on the exact same target.
+        let mut tr30 = FixedScalarTransition::at(0);
+        let mut tr60 = FixedScalarTransition::at(0);
+        tr30.set_with_velocity(300, 0, 600, 50, 1000, FixedEasing::EaseOut);
+        tr60.set_with_velocity(300, 0, 600, 50, 1000, FixedEasing::EaseOut);
+        let mut t30 = 0u32;
+        while t30 < 600 {
+            t30 += 33;
+            let _ = tr30.sample(t30);
+        }
+        let mut t60 = 0u32;
+        while t60 < 600 {
+            t60 += 16;
+            let _ = tr60.sample(t60);
+        }
+        assert_eq!(tr30.sample(t30), 300);
+        assert_eq!(tr60.sample(t60), 300);
+        assert!(!tr30.active());
+        assert!(!tr60.active());
     }
 }
