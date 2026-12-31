@@ -807,3 +807,6 @@ pub mod invalidation;
 pub use invalidation::{
     InvalidationPlan, NodeId, PropertyChangeSet, PropertyId, PropertyKind, ValueDigest,
 };
+
+pub mod nav;
+pub use nav::{BackOutcome, NavEntry, NavError, NavStack, PageState};
