@@ -21,6 +21,7 @@ pub mod render;
 pub mod surface;
 pub mod text;
 pub mod tier;
+pub mod typeahead;
 pub mod ui;
 
 pub use accel::{
@@ -61,6 +62,10 @@ pub use text::FixedText;
 pub use tier::{
     AccelDmaBackend, BudgetError, LowRamMonoPageBackend, LowRamStripBackend, RenderBackend,
     RenderProfile, RenderTier, TierFrameStats,
+};
+pub use typeahead::{
+    AsciiPrefixMatcher, DEFAULT_TYPEAHEAD_CAPACITY, DEFAULT_TYPEAHEAD_TIMEOUT_MS, Typeahead,
+    TypeaheadMatcher,
 };
 pub use ui::{App, Axis, ButtonVariant, DialogAction, Input, Response, StatusState, Style, Theme, Tone, Ui};
 
