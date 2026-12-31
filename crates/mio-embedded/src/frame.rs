@@ -59,6 +59,31 @@ impl<const N: usize, const B: usize> Frame<N, B> {
         Ok(frame)
     }
 
+    /// Update state once, then record pure drawing; replay on success or fall back to immediate
+    /// drawing on capacity overflow so `update` never runs twice.
+    ///
+    /// Returns `Ok(())` when the frame fit in `N` commands and `B` mask bytes, or `Err(error)`
+    /// after invoking `render` with an immediate redraw closure.
+    pub fn record_or_fallback<S>(
+        bounds: IRect,
+        state: &mut S,
+        update: impl FnOnce(&mut S),
+        draw: impl Fn(&S, &mut dyn Canvas),
+        render: impl FnOnce(&dyn Fn(&mut dyn Canvas)),
+    ) -> Result<(), CapacityError> {
+        update(state);
+        match Self::record(bounds, |canvas| draw(state, canvas)) {
+            Ok(frame) => {
+                render(&|canvas| frame.replay(canvas));
+                Ok(())
+            }
+            Err(error) => {
+                render(&|canvas| draw(state, canvas));
+                Err(error)
+            }
+        }
+    }
+
     /// Commands and mask bytes populated by this scene.
     pub fn usage(&self) -> (usize, usize) {
         (self.count, self.used)
@@ -193,5 +218,61 @@ mod tests {
             )),
             Err(CapacityError::MaskBytes)
         ));
+    }
+
+    #[test]
+    fn record_or_fallback_updates_once_and_matches_on_overflow() {
+        #[derive(Default)]
+        struct SwitchState {
+            on: bool,
+            updates: usize,
+        }
+
+        let bounds = IRect::new(0, 0, 8, 4);
+        let mask = [0xAAu8, 0x55];
+        let update = |s: &mut SwitchState| {
+            s.on = !s.on;
+            s.updates += 1;
+        };
+        let draw = |s: &SwitchState, c: &mut dyn Canvas| {
+            let bg = if s.on { Color::WHITE } else { Color::BLACK };
+            let fg = if s.on { Color::BLACK } else { Color::WHITE };
+            c.clear(bg);
+            c.blend_alpha_mask((1, 1), 2, 1, 8, &mask, fg);
+        };
+
+        let render_to = |buf: &mut [Rgb565; 32], paint: &dyn Fn(&mut dyn Canvas)| {
+            let mut strip = StripBuffer::new(bounds, buf).unwrap();
+            paint(&mut strip);
+        };
+
+        let mut ok_state = SwitchState::default();
+        let mut ok_buf = [Rgb565::BLACK; 32];
+        let res = Frame::<16, 16>::record_or_fallback(bounds, &mut ok_state, update, draw, |p| {
+            render_to(&mut ok_buf, p)
+        });
+        assert_eq!(res, Ok(()));
+        assert!(ok_state.on);
+        assert_eq!(ok_state.updates, 1);
+
+        let mut cmd_state = SwitchState::default();
+        let mut cmd_buf = [Rgb565::BLACK; 32];
+        let res = Frame::<0, 16>::record_or_fallback(bounds, &mut cmd_state, update, draw, |p| {
+            render_to(&mut cmd_buf, p)
+        });
+        assert_eq!(res, Err(CapacityError::Commands));
+        assert!(cmd_state.on);
+        assert_eq!(cmd_state.updates, 1);
+        assert_eq!(cmd_buf, ok_buf);
+
+        let mut mask_state = SwitchState::default();
+        let mut mask_buf = [Rgb565::BLACK; 32];
+        let res = Frame::<16, 0>::record_or_fallback(bounds, &mut mask_state, update, draw, |p| {
+            render_to(&mut mask_buf, p)
+        });
+        assert_eq!(res, Err(CapacityError::MaskBytes));
+        assert!(mask_state.on);
+        assert_eq!(mask_state.updates, 1);
+        assert_eq!(mask_buf, ok_buf);
     }
 }
