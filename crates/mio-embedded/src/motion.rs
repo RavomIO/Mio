@@ -12,6 +12,8 @@
 use crate::IRect;
 use crate::damage::DamageList;
 
+mod exit;
+pub use exit::{ExitPhase, ExitVisibility};
 mod fixed;
 pub use fixed::{
     FixedEasing, FixedGlide, FixedScalarTransition, FixedTransition, Q16_ONE, Q16_ONE_I32,
