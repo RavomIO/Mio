@@ -137,7 +137,7 @@ pub use tricolor::{
     planes_are_mutually_exclusive, render_tricolor_strips, row_stride_bytes,
 };
 pub use ui::{
-    App, Axis, ButtonVariant, DrySize, MeasureSpec, measure_with_font, TreeNav, TreeNavAction, TreeNavError, TreeNavKey, TreeRow, NumberInputDraft, NumberValidationError, DialogActionsLayout, layout_dialog_actions, TabActivation, TabsState, DescriptionItem, DescriptionListLayout, DescriptionListOptions, DescriptionOrientation, SelectMenuOp, SelectMenuOutcome, SelectMenuState, CheckItem, CheckState, DialogAction, Input, Response, ScrollbarMetrics, ScrollbarMode,
+    App, Axis, ButtonVariant, ListSection, StickyHeaderState, DrySize, MeasureSpec, measure_with_font, TreeNav, TreeNavAction, TreeNavError, TreeNavKey, TreeRow, NumberInputDraft, NumberValidationError, DialogActionsLayout, layout_dialog_actions, TabActivation, TabsState, DescriptionItem, DescriptionListLayout, DescriptionListOptions, DescriptionOrientation, SelectMenuOp, SelectMenuOutcome, SelectMenuState, CheckItem, CheckState, DialogAction, Input, Response, ScrollbarMetrics, ScrollbarMode,
     ScrollbarSpec, ScrollbarState, SortDirection, StatusState, Style, TableColumn, TableDataSource,
     TableOutput, TableSort, TableState, Theme, Tone, Ui,
 };
