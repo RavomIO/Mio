@@ -19,6 +19,7 @@ pub mod icon;
 pub mod linux_fb;
 pub mod marquee;
 pub mod motion;
+pub mod multithumb_a11y;
 #[cfg(feature = "os")]
 pub mod os;
 pub mod overlay;
