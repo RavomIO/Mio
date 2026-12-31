@@ -331,3 +331,11 @@ pub use text::{
 
 pub mod list_anchor;
 pub use list_anchor::{AnchoredListState, HeightCache, RowAnchor, RowKey};
+
+pub use motion::{
+    AnimContext, AnimKey, Animator, CircularReveal, CircularTransition, CurtainTransition,
+    DiffCrossfade, DirectionalWipe, Easing, FixedEasing, FixedGlide, FixedScalarTransition,
+    FixedTransition, Glide, IndicatorFrame, Motion, Q16_ONE, RasterFade, SelectionIndicator,
+    SelectionIndicatorTable, Transition, WipeDirection, WipeStep, apply_soft_leading_edge,
+    lerp_i32_q16, mix_rgb565, q16_mul,
+};
