@@ -4,6 +4,7 @@ pub mod a11y;
 pub mod nested_scroll;
 pub mod a11y_snapshot;
 pub mod accel;
+pub mod accel_error;
 pub mod animated;
 pub mod cjk_fonts;
 pub mod contacts;
