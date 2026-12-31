@@ -100,12 +100,47 @@ impl<const N: usize, const B: usize> Recorder<'_, N, B> {
             return;
         }
         let f = &mut self.frame;
+        if matches!(op, Op::Fill)
+            && color.a == 255
+            && let Some(last) = f.count.checked_sub(1).map(|i| &mut f.commands[i])
+            && matches!(last.op, Op::Fill)
+            && last.color == color
+            && let Some(merged) = try_merge_rect(last.rect, rect)
+        {
+            last.rect = merged;
+            return;
+        }
         if f.count == N {
             self.error = Some(CapacityError::Commands);
             return;
         }
         f.commands[f.count] = Command { rect, color, op };
         f.count += 1;
+    }
+}
+
+/// Returns the union of two non-empty rectangles if and only if it is strictly a rectangle.
+fn try_merge_rect(a: IRect, b: IRect) -> Option<IRect> {
+    if a.x0 == b.x0 && a.x1 == b.x1 && a.y0 <= b.y1 && b.y0 <= a.y1 {
+        Some(IRect {
+            x0: a.x0,
+            y0: a.y0.min(b.y0),
+            x1: a.x1,
+            y1: a.y1.max(b.y1),
+        })
+    } else if a.y0 == b.y0 && a.y1 == b.y1 && a.x0 <= b.x1 && b.x0 <= a.x1 {
+        Some(IRect {
+            x0: a.x0.min(b.x0),
+            y0: a.y0,
+            x1: a.x1.max(b.x1),
+            y1: a.y1,
+        })
+    } else if a.x0 <= b.x0 && b.x1 <= a.x1 && a.y0 <= b.y0 && b.y1 <= a.y1 {
+        Some(a)
+    } else if b.x0 <= a.x0 && a.x1 <= b.x1 && b.y0 <= a.y0 && a.y1 <= b.y1 {
+        Some(b)
+    } else {
+        None
     }
 }
 
@@ -193,5 +228,97 @@ mod tests {
             )),
             Err(CapacityError::MaskBytes)
         ));
+    }
+
+    #[test]
+    fn merges_adjacent_same_color_opaque_fills() {
+        let bounds = IRect::new(0, 0, 16, 12);
+        let draw_rows = |c: &mut dyn Canvas| {
+            for y in 0..12 {
+                c.fill_rect(IRect::new(0, y, 16, 1), Color::rgb(10, 20, 30));
+            }
+        };
+        let frame = Frame::<1, 0>::record(bounds, draw_rows).unwrap();
+        assert_eq!(frame.usage(), (1, 0));
+
+        let mut a = [Rgb565::BLACK; 16 * 12];
+        let mut b = a;
+        draw_rows(&mut StripBuffer::new(bounds, &mut a).unwrap());
+        frame.replay(&mut StripBuffer::new(bounds, &mut b).unwrap());
+        assert_eq!(a, b);
+
+        let draw_cols = |c: &mut dyn Canvas| {
+            for x in 0..16 {
+                c.fill_rect(IRect::new(x, 0, 1, 12), Color::WHITE);
+            }
+        };
+        let frame = Frame::<1, 0>::record(bounds, draw_cols).unwrap();
+        assert_eq!(frame.usage(), (1, 0));
+
+        // Containment merges into the larger rect.
+        let frame = Frame::<1, 0>::record(bounds, |c| {
+            c.fill_rect(IRect::new(2, 2, 10, 8), Color::WHITE);
+            c.fill_rect(IRect::new(4, 4, 4, 4), Color::WHITE);
+        })
+        .unwrap();
+        assert_eq!(frame.usage(), (1, 0));
+    }
+
+    #[test]
+    fn preserves_order_when_non_mergeable() {
+        let bounds = IRect::new(0, 0, 16, 16);
+
+        // L-shape is not strictly a rectangle.
+        let l_shape = Frame::<4, 0>::record(bounds, |c| {
+            c.fill_rect(IRect::new(0, 0, 10, 5), Color::WHITE);
+            c.fill_rect(IRect::new(0, 5, 5, 5), Color::WHITE);
+        })
+        .unwrap();
+        assert_eq!(l_shape.usage(), (2, 0));
+
+        // Different colors.
+        let diff_color = Frame::<4, 0>::record(bounds, |c| {
+            c.fill_rect(IRect::new(0, 0, 10, 5), Color::WHITE);
+            c.fill_rect(IRect::new(0, 5, 10, 5), Color::BLACK);
+        })
+        .unwrap();
+        assert_eq!(diff_color.usage(), (2, 0));
+
+        // Non-opaque fills.
+        let translucent = Frame::<4, 0>::record(bounds, |c| {
+            let c1 = Color::rgba(255, 0, 0, 128);
+            c.fill_rect(IRect::new(0, 0, 10, 5), c1);
+            c.fill_rect(IRect::new(0, 5, 10, 5), c1);
+        })
+        .unwrap();
+        assert_eq!(translucent.usage(), (2, 0));
+
+        // Blend between two same-color fills blocks merging and preserves order.
+        let draw_blend = |c: &mut dyn Canvas| {
+            c.fill_rect(IRect::new(0, 0, 8, 4), Color::WHITE);
+            c.blend_pixel(2, 2, Color::BLACK, 128);
+            c.fill_rect(IRect::new(0, 4, 8, 4), Color::WHITE);
+        };
+        let with_blend = Frame::<4, 0>::record(bounds, draw_blend).unwrap();
+        assert_eq!(with_blend.usage(), (3, 0));
+        let mut a = [Rgb565::BLACK; 16 * 16];
+        let mut b = a;
+        draw_blend(&mut StripBuffer::new(bounds, &mut a).unwrap());
+        with_blend.replay(&mut StripBuffer::new(bounds, &mut b).unwrap());
+        assert_eq!(a, b);
+
+        // Mask between two same-color fills blocks merging and preserves order.
+        let draw_mask = |c: &mut dyn Canvas| {
+            c.fill_rect(IRect::new(0, 0, 8, 4), Color::WHITE);
+            c.blend_alpha_mask((2, 2), 1, 1, 8, &[180], Color::BLACK);
+            c.fill_rect(IRect::new(0, 4, 8, 4), Color::WHITE);
+        };
+        let with_mask = Frame::<4, 16>::record(bounds, draw_mask).unwrap();
+        assert_eq!(with_mask.usage(), (3, 1));
+        let mut a = [Rgb565::BLACK; 16 * 16];
+        let mut b = a;
+        draw_mask(&mut StripBuffer::new(bounds, &mut a).unwrap());
+        with_mask.replay(&mut StripBuffer::new(bounds, &mut b).unwrap());
+        assert_eq!(a, b);
     }
 }
