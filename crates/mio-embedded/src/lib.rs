@@ -780,3 +780,5 @@ pub use ui::{
 
 pub mod layer;
 pub use layer::{LayerError, LayerSurface, composite_layer};
+
+pub use surface::{Canvas, ClippedCanvas, MonoDitherMode, MonoPageBuffer, StripBuffer, bayer4x4_threshold};
