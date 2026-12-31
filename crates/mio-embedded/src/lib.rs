@@ -451,3 +451,6 @@ pub use viewport::ContentTransform;
 
 pub mod bottom_sheet;
 pub use bottom_sheet::{BottomSheetConfig, BottomSheetState, SheetDetent};
+
+pub mod draft_history;
+pub use draft_history::{DraftDelta, DraftHistory};
