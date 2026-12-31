@@ -10,6 +10,7 @@ mod geometry;
 #[cfg(feature = "embedded")]
 pub mod hal;
 pub mod icon;
+pub mod interaction;
 #[cfg(all(feature = "linux-fb", target_os = "linux"))]
 pub mod linux_fb;
 pub mod motion;
@@ -43,6 +44,10 @@ pub use geometry::{Corners, Rect};
 pub use icon::{
     draw_icon, draw_icon_aa, draw_icon_rotated, draw_icon_rotated_aa, draw_shapes_rotated_aa,
     rasterize_icon_ssaa,
+};
+pub use interaction::{
+    CompositeButtonFeedback, InteractionEvent, InteractionId, InteractionSource, InteractionState,
+    MAX_ACTIVE_INTERACTIONS, StripEventGuard,
 };
 pub use motion::{
     AnimContext, AnimKey, Animator, CircularReveal, CircularTransition, CurtainTransition,
