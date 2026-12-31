@@ -5651,6 +5651,9 @@ mod tabs_layout_tests {
         // Empty or zero-width viewport is safe
         assert_eq!(compute_tab_layout(0, 0, 10, 40, 128), (0, 0, false));
         assert_eq!(compute_tab_layout(3, 1, 10, 40, 0), (0, 0, false));
+    }
+}
+
 /// Result of a side-effect-free dry layout measurement (inspired by Flutter's `getDryLayout`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -6876,6 +6879,10 @@ mod tree_nav_tests {
             }
         );
         assert!(TreeNav::extra_bytes_per_row() > 0);
+    }
+}
+
+#[cfg(test)]
 mod dry_layout_tests {
     use super::*;
 
