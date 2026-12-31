@@ -261,3 +261,11 @@ mod tests {
         assert_eq!(rect.bar_damage(252, u32::MAX), None);
     }
 }
+
+pub use motion::{
+    AnimContext, AnimKey, Animator, CircularReveal, CircularTransition, CurtainTransition,
+    DiffCrossfade, DirectionalWipe, Easing, FilterConfig, FilteredReading, FixedEasing,
+    FixedGlide, FixedLowPassFilter, FixedScalarTransition, FixedTransition, Glide, Motion,
+    Q16_ONE, RasterFade, Transition, WipeDirection, WipeStep, apply_soft_leading_edge,
+    lerp_i32_q16, mix_rgb565, q16_mul,
+};
