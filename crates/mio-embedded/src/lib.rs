@@ -304,3 +304,9 @@ pub use breadcrumb::{
 
 pub mod time_editor;
 pub use time_editor::{InvalidDigit, TimeBounds, TimeEditor, TimeSegment, TimeValue};
+
+pub mod color_picker;
+pub use color_picker::{
+    ColorComponent, ColorPickerDirty, ColorPickerLayout, ColorPickerState, HSV_MAX_PERMILLE,
+    HUE_MODULUS, HsvColor,
+};
