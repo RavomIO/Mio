@@ -1,4 +1,6 @@
 mod check;
+#[allow(dead_code)]
+mod dsl_diag;
 mod project;
 mod terminal;
 
