@@ -98,6 +98,42 @@ pub trait TextFont: Sync {
         (w, self.line_height())
     }
 
+    /// Actual ink bounding box of a single character drawn at `(x, y)` in physical pixels.
+    ///
+    /// Unlike [`Self::char_advance`], which is used for layout advancement, this includes
+    /// negative left bearings, right overhangs (e.g. italics), ascenders, and descenders.
+    /// Returns [`IRect::EMPTY`] for glyphs with no visible ink (such as spaces).
+    fn char_ink_bounds(&self, x: i32, y: i32, ch: char) -> IRect {
+        if ch == ' ' {
+            return IRect::EMPTY;
+        }
+        IRect::new(x, y, self.char_advance(ch), self.line_height())
+    }
+
+    /// Actual ink bounding box of a single line of UTF-8 text drawn at `(x, y)`.
+    ///
+    /// Unions each glyph's [`Self::char_ink_bounds`] while advancing the pen by
+    /// [`Self::char_advance`], leaving layout width untouched.
+    fn line_ink_bounds(&self, x: i32, y: i32, text: &str) -> IRect {
+        let mut cursor_x = x;
+        let mut bounds = IRect::EMPTY;
+        for ch in text.chars() {
+            if ch == '\n' {
+                break;
+            }
+            let glyph_bounds = self.char_ink_bounds(cursor_x, y, ch);
+            if !glyph_bounds.is_empty() {
+                bounds = if bounds.is_empty() {
+                    glyph_bounds
+                } else {
+                    bounds.union(glyph_bounds)
+                };
+            }
+            cursor_x += self.char_advance(ch);
+        }
+        bounds
+    }
+
     /// Draws a single line of UTF-8 text onto an object-safe [`Canvas`].
     fn draw_line_dyn(
         &self,
@@ -560,6 +596,26 @@ impl TextFont for PackedFont {
     #[inline]
     fn kern_pair(&self, left: char, right: char) -> i32 {
         PackedFont::kern_pair(self, left, right)
+    fn char_ink_bounds(&self, x: i32, y: i32, ch: char) -> IRect {
+        if let Some(g) = self.lookup(ch) {
+            if g.width == 0 || g.height == 0 {
+                return IRect::EMPTY;
+            }
+            IRect::new(
+                x + g.offset_x as i32,
+                y + g.offset_y as i32,
+                g.width as i32,
+                g.height as i32,
+            )
+        } else if ch.is_ascii() {
+            let lh = self.line_height as i32;
+            let y_off = y + (lh - FONT_5X7.glyph_height()).max(0) / 2;
+            FONT_5X7.char_ink_bounds(x, y_off, ch)
+        } else {
+            let lh = self.line_height as i32;
+            let box_sz = (lh - 2).max(6);
+            IRect::new(x + 1, y + 1, box_sz - 2, box_sz)
+        }
     }
 
     fn draw_line_dyn(
@@ -773,6 +829,14 @@ impl TextFont for Font5x7 {
     #[inline]
     fn measure_line(&self, text: &str) -> (i32, i32) {
         self.measure_str(text)
+    }
+
+    #[inline]
+    fn char_ink_bounds(&self, x: i32, y: i32, ch: char) -> IRect {
+        if ch == ' ' {
+            return IRect::EMPTY;
+        }
+        IRect::new(x, y, self.glyph_width(), self.glyph_height())
     }
 
     fn draw_line_dyn(
@@ -1207,5 +1271,111 @@ mod tests {
                 assert_eq!(drawn, IRect::new(1, 1, 10, 8));
             }
         }
+    fn line_ink_bounds_tracks_overhang_space_and_descender_without_changing_advance() {
+        // 1-bpp solid glyph bitmaps (sorted by Unicode scalar value for binary search).
+        // ' ' : empty 0x0 with advance 4
+        // 'L' : negative left bearing (offset_x = -2), width 6, advance 4 -> [-2, 4)
+        // 'g' : descender extending below line_height (10): offset_y = 6, height 7 -> [6, 13)
+        // 'f' : italic right overhang (offset_x = 1), width 8, advance 5 -> [1, 9)
+        static DATA: [u8; 32] = [0xFF; 32];
+        static GLYPHS: [PackedGlyph; 4] = [
+            PackedGlyph {
+                ch: ' ',
+                advance_x: 4,
+                offset_x: 0,
+                offset_y: 0,
+                width: 0,
+                height: 0,
+                data_offset: 0,
+            },
+            PackedGlyph {
+                ch: 'L',
+                advance_x: 4,
+                offset_x: -2,
+                offset_y: 1,
+                width: 6,
+                height: 8,
+                data_offset: 0,
+            },
+            PackedGlyph {
+                ch: 'f',
+                advance_x: 5,
+                offset_x: 1,
+                offset_y: 0,
+                width: 8,
+                height: 9,
+                data_offset: 0,
+            },
+            PackedGlyph {
+                ch: 'g',
+                advance_x: 5,
+                offset_x: 0,
+                offset_y: 6,
+                width: 5,
+                height: 7,
+                data_offset: 0,
+            },
+        ];
+        static TEST_FONT: PackedFont = PackedFont {
+            line_height: 10,
+            ascent: 8,
+            bpp: 1,
+            glyphs: &GLYPHS,
+            data: &DATA,
+        };
+
+        // Space has no ink bounds, but still advances layout width.
+        assert!(TEST_FONT.line_ink_bounds(10, 4, "   ").is_empty());
+        assert_eq!(TEST_FONT.measure_line("   "), (12, 10));
+
+        // Layout width is purely the sum of advances: 4 + 4 + 5 + 5 = 18.
+        assert_eq!(TEST_FONT.measure_line("L gf"), (18, 10));
+
+        // Ink bounds at (10, 4):
+        // 'L' at x=10: [8, 14) x [5, 13)
+        // ' ' at x=14: EMPTY
+        // 'g' at x=18: [18, 23) x [10, 17)
+        // 'f' at x=23: [24, 32) x [4, 13)
+        // Union: x=[8, 32), y=[4, 17) -> IRect::new(8, 4, 24, 13)
+        let ink = TEST_FONT.line_ink_bounds(10, 4, "L gf");
+        assert_eq!(ink, IRect::new(8, 4, 24, 13));
+
+        // Verify union of old & new ink bounds covers every pixel changed by moving/replacing text.
+        let rect = IRect::new(0, 0, 48, 28);
+        let bg = Rgb565(0x0000);
+        let fg = Color::rgb(0xFF, 0xFF, 0xFF);
+        let mut old_buf = [bg; 48 * 28];
+        let mut new_buf = [bg; 48 * 28];
+
+        let old_ink = TEST_FONT.line_ink_bounds(10, 4, "L gf");
+        let new_ink = TEST_FONT.line_ink_bounds(14, 6, "L f");
+        let erase_union = old_ink.union(new_ink);
+
+        {
+            let mut s = StripBuffer::new(rect, &mut old_buf).unwrap();
+            draw_text_line(&TEST_FONT, &mut s, 10, 4, "L gf", fg, None);
+        }
+        {
+            let mut s = StripBuffer::new(rect, &mut new_buf).unwrap();
+            draw_text_line(&TEST_FONT, &mut s, 14, 6, "L f", fg, None);
+        }
+
+        let mut changed = 0usize;
+        for y in 0..28i32 {
+            for x in 0..48i32 {
+                let idx = (y * 48 + x) as usize;
+                if old_buf[idx] != new_buf[idx] {
+                    changed += 1;
+                    assert!(
+                        x >= erase_union.x0
+                            && x < erase_union.x1
+                            && y >= erase_union.y0
+                            && y < erase_union.y1,
+                        "changed pixel ({x}, {y}) outside erase union {erase_union:?}"
+                    );
+                }
+            }
+        }
+        assert!(changed > 0);
     }
 }
