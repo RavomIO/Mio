@@ -22,6 +22,10 @@ pub use raster::{
     CircularReveal, CircularTransition, CurtainTransition, DiffCrossfade, DirectionalWipe,
     RasterFade, WipeDirection, WipeStep, apply_soft_leading_edge, mix_rgb565,
 };
+mod sprite;
+pub use sprite::{
+    SpriteDirection, SpriteError, SpriteFrame, SpriteLoop, SpritePlayer, SpriteStep,
+};
 
 /// How a value moves toward its target: duration across `0.0..=1.0` (or full move in length mode)
 /// and the [`Easing`] curve it follows (mirrors `cpui::Motion`).
