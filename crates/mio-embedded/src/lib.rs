@@ -529,3 +529,6 @@ pub use interaction::{
 
 pub mod carousel;
 pub use carousel::{CarouselController, CarouselPauseReason};
+
+pub mod grid_edit;
+pub use grid_edit::{GridEditor, GridEvent, GridMode, GridOutcome};
