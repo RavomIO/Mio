@@ -51,6 +51,7 @@ impl<const N: usize, const B: usize> Frame<N, B> {
         let mut recorder = Recorder {
             frame: &mut frame,
             error: None,
+            mask_index: [usize::MAX; MASK_INDEX_CAP],
         };
         draw(&mut recorder);
         if let Some(error) = recorder.error {
@@ -89,12 +90,54 @@ impl<const N: usize, const B: usize> Frame<N, B> {
     }
 }
 
+const MASK_INDEX_CAP: usize = 64;
+
+fn fnv1a_mask(bpp: u8, width: usize, height: usize, packed: &[u8]) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    for b in [bpp]
+        .into_iter()
+        .chain((width as u32).to_le_bytes())
+        .chain((height as u32).to_le_bytes())
+        .chain(packed.iter().copied())
+    {
+        h ^= b as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    h
+}
+
 struct Recorder<'a, const N: usize, const B: usize> {
     frame: &'a mut Frame<N, B>,
     error: Option<CapacityError>,
+    mask_index: [usize; MASK_INDEX_CAP],
 }
 
 impl<const N: usize, const B: usize> Recorder<'_, N, B> {
+    fn find_or_slot(&self, hash: u32, bpp: u8, width: usize, height: usize, packed: &[u8]) -> MaskLookup {
+        let base = hash as usize;
+        for step in 0..MASK_INDEX_CAP {
+            let slot = (base.wrapping_add(step)) & (MASK_INDEX_CAP - 1);
+            let cmd_idx = self.mask_index[slot];
+            if cmd_idx == usize::MAX {
+                return MaskLookup::Empty(slot);
+            }
+            let cmd = self.frame.commands[cmd_idx];
+            if let Op::Mask {
+                bpp: existing_bpp,
+                start,
+                end,
+            } = cmd.op
+                && existing_bpp == bpp
+                && cmd.rect.width() as usize == width
+                && cmd.rect.height() as usize == height
+                && &self.frame.masks[start..end] == packed
+            {
+                return MaskLookup::Hit { start, end };
+            }
+        }
+        MaskLookup::Full
+    }
+
     fn push(&mut self, rect: IRect, color: Color, op: Op) {
         if self.error.is_some() || rect.intersect(self.frame.bounds).is_empty() {
             return;
@@ -107,6 +150,12 @@ impl<const N: usize, const B: usize> Recorder<'_, N, B> {
         f.commands[f.count] = Command { rect, color, op };
         f.count += 1;
     }
+}
+
+enum MaskLookup {
+    Hit { start: usize, end: usize },
+    Empty(usize),
+    Full,
 }
 
 impl<const N: usize, const B: usize> Canvas for Recorder<'_, N, B> {
@@ -138,15 +187,29 @@ impl<const N: usize, const B: usize> Canvas for Recorder<'_, N, B> {
         if self.error.is_some() || rect.intersect(self.frame.bounds).is_empty() {
             return;
         }
-        let start = self.frame.used;
-        if packed.len() > B - start {
-            self.error = Some(CapacityError::MaskBytes);
-            return;
+        let hash = fnv1a_mask(bpp, width, height, packed);
+        match self.find_or_slot(hash, bpp, width, height, packed) {
+            MaskLookup::Hit { start, end } => {
+                self.push(rect, fg, Op::Mask { bpp, start, end });
+            }
+            lookup => {
+                let start = self.frame.used;
+                if packed.len() > B - start {
+                    self.error = Some(CapacityError::MaskBytes);
+                    return;
+                }
+                let end = start + packed.len();
+                self.frame.masks[start..end].copy_from_slice(packed);
+                self.frame.used = end;
+                let cmd_idx = self.frame.count;
+                self.push(rect, fg, Op::Mask { bpp, start, end });
+                if self.error.is_none()
+                    && let MaskLookup::Empty(slot) = lookup
+                {
+                    self.mask_index[slot] = cmd_idx;
+                }
+            }
         }
-        let end = start + packed.len();
-        self.frame.masks[start..end].copy_from_slice(packed);
-        self.frame.used = end;
-        self.push(rect, fg, Op::Mask { bpp, start, end });
     }
 }
 
@@ -193,5 +256,82 @@ mod tests {
             )),
             Err(CapacityError::MaskBytes)
         ));
+    }
+
+    #[test]
+    fn repeated_mask_100x_reuses_storage_and_matches_pixels() {
+        let bounds = IRect::new(0, 0, 100, 10);
+        // 4x4 4bpp mask = 8 bytes
+        let mask: [u8; 8] = [0xF0, 0x0F, 0xAA, 0x55, 0x12, 0x34, 0xCD, 0xEF];
+        let draw = |c: &mut dyn Canvas| {
+            c.clear(Color::BLACK);
+            for i in 0..100 {
+                let x = (i % 25) * 4;
+                let y = (i / 25) * 2;
+                let color = if i % 2 == 0 {
+                    Color::WHITE
+                } else {
+                    Color::rgb(255, 128, 0)
+                };
+                c.blend_alpha_mask((x, y), 4, 4, 4, &mask, color);
+            }
+        };
+        let frame = Frame::<101, 8>::record(bounds, draw).unwrap();
+        assert_eq!(frame.usage(), (101, 8));
+        assert_eq!(
+            core::mem::size_of::<[usize; MASK_INDEX_CAP]>(),
+            MASK_INDEX_CAP * core::mem::size_of::<usize>()
+        );
+        // One byte short must fail.
+        assert!(matches!(
+            Frame::<101, 7>::record(bounds, draw),
+            Err(CapacityError::MaskBytes)
+        ));
+        // Replay pixels must match immediate rendering.
+        let mut imm = [Rgb565::BLACK; 1000];
+        let mut rep = [Rgb565::BLACK; 1000];
+        draw(&mut StripBuffer::new(bounds, &mut imm).unwrap());
+        frame.replay(&mut StripBuffer::new(bounds, &mut rep).unwrap());
+        assert_eq!(imm, rep);
+    }
+
+    #[test]
+    fn different_bpp_and_non_byte_aligned_masks_do_not_collide() {
+        let bounds = IRect::new(0, 0, 20, 10);
+        let packed: [u8; 2] = [0b1010_1100, 0b0101_0011];
+        let draw = |c: &mut dyn Canvas| {
+            c.clear(Color::BLACK);
+            // Same bytes, different bpp & non-byte-aligned width (3x2 at 4bpp vs 5x2 at 1bpp).
+            c.blend_alpha_mask((0, 0), 3, 2, 4, &packed, Color::WHITE);
+            c.blend_alpha_mask((5, 0), 3, 2, 4, &packed, Color::rgb(0, 255, 0));
+            c.blend_alpha_mask((10, 0), 5, 2, 1, &packed, Color::WHITE);
+            c.blend_alpha_mask((10, 4), 5, 2, 1, &packed, Color::rgb(0, 0, 255));
+        };
+        // Only 2 unique masks => 4 bytes total.
+        let frame = Frame::<5, 4>::record(bounds, draw).unwrap();
+        assert_eq!(frame.usage(), (5, 4));
+        let mut imm = [Rgb565::BLACK; 200];
+        let mut rep = [Rgb565::BLACK; 200];
+        draw(&mut StripBuffer::new(bounds, &mut imm).unwrap());
+        frame.replay(&mut StripBuffer::new(bounds, &mut rep).unwrap());
+        assert_eq!(imm, rep);
+    }
+
+    #[test]
+    fn index_full_falls_back_to_copy() {
+        let bounds = IRect::new(0, 0, 16, 16);
+        let total = MASK_INDEX_CAP + 4;
+        let frame = Frame::<80, 80>::record(bounds, |c| {
+            for i in 0..total {
+                let b = [i as u8];
+                c.blend_alpha_mask(((i % 16) as i32, (i / 16) as i32), 1, 1, 8, &b, Color::WHITE);
+            }
+            // Repeat the very first mask (in index) and the very last (outside index).
+            c.blend_alpha_mask((0, 8), 1, 1, 8, &[0], Color::WHITE);
+            c.blend_alpha_mask((1, 8), 1, 1, 8, &[(total - 1) as u8], Color::WHITE);
+        })
+        .unwrap();
+        // First mask reused (0 extra bytes), last mask fell back to copy (+1 byte).
+        assert_eq!(frame.usage(), (total + 2, total + 1));
     }
 }
