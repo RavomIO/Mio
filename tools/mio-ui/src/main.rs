@@ -1,4 +1,5 @@
 mod check;
+mod deps;
 mod project;
 mod terminal;
 
