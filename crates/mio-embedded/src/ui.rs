@@ -4155,9 +4155,43 @@ impl<'a, C: Canvas + ?Sized> Ui<'a, C> {
         message: &str,
         screen: IRect,
     ) -> DialogAction {
+        self.dialog_with_labels(open, title, message, "NO", "OK", screen)
+    }
+
+    /// Centered modal confirmation dialog with customizable action labels.
+    ///
+    /// When the combined minimum width and gap of both buttons exceeds the
+    /// available action-row width, both actions switch together to a stacked
+    /// vertical layout (similar to Flutter's `OverflowBar`) while keeping the
+    /// cancel/confirm focus order and business identity stable.
+    pub fn dialog_with_labels(
+        &mut self,
+        open: &mut bool,
+        title: &str,
+        message: &str,
+        cancel_label: &str,
+        ok_label: &str,
+        screen: IRect,
+    ) -> DialogAction {
         let key = self.next_widget_key(b"dlg");
         let w = (screen.width() - 12).clamp(80, 210);
-        let h = if screen.height() <= 68 { 46 } else { 62 };
+        let fh = self.font.line_height();
+        let btn_h = (fh + 4).max(11);
+        let btn_gap = 4;
+        let side_pad = 4;
+        let bottom_pad = 3;
+        let btn_pad_x = 10;
+        let cancel_w = (self.font.measure_line(cancel_label).0 + btn_pad_x).max(30);
+        let ok_w = (self.font.measure_line(ok_label).0 + btn_pad_x).max(30);
+        let avail_w = (w - side_pad * 2).max(1);
+        let base_h = if screen.height() <= 68 { 46 } else { 62 };
+        let stacked = cancel_w.saturating_add(btn_gap).saturating_add(ok_w) > avail_w;
+        let min_stacked_h = fh + 8 + btn_h * 2 + btn_gap + bottom_pad;
+        let h = if stacked {
+            base_h.max(min_stacked_h).min(screen.height().max(base_h))
+        } else {
+            base_h
+        };
         let x0 = screen.x0 + (screen.width() - w) / 2;
         let rest_y = screen.y0 + (screen.height() - h) / 2;
         let dirty_zone = IRect::new(x0 - 2, rest_y - 2, w + 4, h + 10);
@@ -4186,7 +4220,6 @@ impl<'a, C: Canvas + ?Sized> Ui<'a, C> {
         );
         self.paint_box(rect, Some(self.theme.surface), Some(self.theme.accent), 1);
 
-        let fh = self.font.line_height();
         draw_text_line(
             self.font,
             self.canvas,
@@ -4209,19 +4242,21 @@ impl<'a, C: Canvas + ?Sized> Ui<'a, C> {
         );
 
         let mut action = DialogAction::None;
-        let btn_h = (fh + 4).max(11);
-        let btn_y = rect.y1 - btn_h - 3;
-        let btn_w = (self.font.measure_line("确认").0 + 10).max(30);
-        let cancel_r = IRect::new(rect.x1 - btn_w * 2 - 8, btn_y, btn_w, btn_h);
-        let ok_r = IRect::new(rect.x1 - btn_w - 4, btn_y, btn_w, btn_h);
+        let content_rect = IRect::new(
+            rect.x0 + side_pad,
+            rect.y0 + fh + 6,
+            (rect.width() - side_pad * 2).max(1),
+            (rect.height() - fh - 6 - bottom_pad).max(1),
+        );
+        let layout = layout_dialog_actions(content_rect, cancel_w, ok_w, btn_h, btn_gap);
 
         if *open {
-            let (c_foc, c_hov, c_clk) = self.next_focus_hit(cancel_r);
-            let (o_foc, o_hov, o_clk) = self.next_focus_hit(ok_r);
+            let (c_foc, c_hov, c_clk) = self.next_focus_hit(layout.cancel_rect);
+            let (o_foc, o_hov, o_clk) = self.next_focus_hit(layout.ok_rect);
 
             for (r, hot, primary, txt) in [
-                (cancel_r, c_foc || c_hov, false, "NO"),
-                (ok_r, o_foc || o_hov, true, "OK"),
+                (layout.cancel_rect, c_foc || c_hov, false, cancel_label),
+                (layout.ok_rect, o_foc || o_hov, true, ok_label),
             ] {
                 let (bg, fg) = if hot || primary {
                     (self.theme.accent, self.theme.accent_text)
@@ -4434,6 +4469,54 @@ fn gauge_needle_bounds(bounds: IRect, p0: (f32, f32), p1: (f32, f32)) -> IRect {
     let max_x = x0.max(x1).max(hub_x1) + 2;
     let max_y = y0.max(y1).max(hub_y1) + 2;
     IRect::new(min_x, min_y, (max_x - min_x).max(0), (max_y - min_y).max(0)).intersect(bounds)
+}
+
+/// Result of laying out dialog action buttons (cancel + confirm).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DialogActionsLayout {
+    /// True when both actions switched to a stacked vertical layout.
+    pub stacked: bool,
+    /// Bounding rect of the cancel action button.
+    pub cancel_rect: IRect,
+    /// Bounding rect of the confirm (primary) action button.
+    pub ok_rect: IRect,
+}
+
+/// Computes horizontal or vertically-stacked bounds for dialog action buttons.
+///
+/// Mirrors Flutter's `OverflowBar`: if both buttons plus `gap` do not fit within
+/// `content_rect.width()`, both switch together to a full-width vertical stack
+/// aligned to the bottom of `content_rect` (cancel above, confirm below).
+pub fn layout_dialog_actions(
+    content_rect: IRect,
+    cancel_w: i32,
+    ok_w: i32,
+    btn_h: i32,
+    gap: i32,
+) -> DialogActionsLayout {
+    let min_cancel_w = cancel_w.max(1);
+    let min_ok_w = ok_w.max(1);
+    let avail_w = content_rect.width().max(1);
+    let needed_row_w = min_cancel_w.saturating_add(gap).saturating_add(min_ok_w);
+
+    if needed_row_w <= avail_w {
+        let btn_y = content_rect.y1 - btn_h;
+        let ok_r = IRect::new(content_rect.x1 - min_ok_w, btn_y, min_ok_w, btn_h);
+        let cancel_r = IRect::new(ok_r.x0 - gap - min_cancel_w, btn_y, min_cancel_w, btn_h);
+        DialogActionsLayout {
+            stacked: false,
+            cancel_rect: cancel_r,
+            ok_rect: ok_r,
+        }
+    } else {
+        let ok_r = IRect::new(content_rect.x0, content_rect.y1 - btn_h, avail_w, btn_h);
+        let cancel_r = IRect::new(content_rect.x0, ok_r.y0 - gap - btn_h, avail_w, btn_h);
+        DialogActionsLayout {
+            stacked: true,
+            cancel_rect: cancel_r,
+            ok_rect: ok_r,
+        }
+    }
 }
 
 fn draw_gauge_line<C: Canvas + ?Sized>(
@@ -5785,5 +5868,91 @@ mod description_list_tests {
         assert_eq!(g1_a.rect, g1_b.rect);
         assert_eq!(g1_a.label_width, g1_b.label_width);
         assert_eq!(g2_a, g2_b);
+#[cfg(test)]
+mod dialog_layout_tests {
+    use super::*;
+
+    #[test]
+    fn short_labels_stay_horizontal_without_overlap() {
+        let content = IRect::new(10, 20, 120, 40);
+        let layout = layout_dialog_actions(content, 30, 30, 12, 4);
+        assert!(!layout.stacked);
+        assert_eq!(layout.cancel_rect.y0, layout.ok_rect.y0);
+        assert!(layout.cancel_rect.x1 + 4 <= layout.ok_rect.x0);
+        assert_eq!(layout.ok_rect.x1, content.x1);
+        assert_eq!(layout.ok_rect.y1, content.y1);
+    }
+
+    #[test]
+    fn threshold_boundary_switches_atomically_to_stack() {
+        // cancel_w=30, ok_w=40, gap=4 => exact threshold is 74.
+        let fit = IRect::new(0, 0, 74, 48);
+        let layout_fit = layout_dialog_actions(fit, 30, 40, 12, 4);
+        assert!(!layout_fit.stacked);
+        assert_eq!(layout_fit.cancel_rect.x0, 0);
+        assert_eq!(layout_fit.ok_rect.x1, 74);
+
+        let tight = IRect::new(0, 0, 73, 48);
+        let layout_tight = layout_dialog_actions(tight, 30, 40, 12, 4);
+        assert!(layout_tight.stacked);
+        assert_eq!(layout_tight.cancel_rect.width(), 73);
+        assert_eq!(layout_tight.ok_rect.width(), 73);
+        assert!(layout_tight.cancel_rect.y1 + 4 <= layout_tight.ok_rect.y0);
+    }
+
+    #[test]
+    fn long_translation_and_enlarged_font_stack_without_overlap() {
+        let content = IRect::new(4, 16, 96, 60);
+        let layout = layout_dialog_actions(content, 68, 72, 18, 4);
+        assert!(layout.stacked);
+        assert_eq!(layout.cancel_rect.x0, content.x0);
+        assert_eq!(layout.ok_rect.x0, content.x0);
+        assert_eq!(layout.cancel_rect.height(), 18);
+        assert_eq!(layout.ok_rect.height(), 18);
+        assert_eq!(layout.ok_rect.y1, content.y1);
+        assert!(layout.cancel_rect.intersect(layout.ok_rect).is_empty());
+    }
+
+    #[test]
+    fn dialog_keeps_focus_identity_when_returning_to_horizontal() {
+        use crate::pixel::Rgb565;
+        use crate::surface::StripBuffer;
+
+        let mut fb = [Rgb565(0); 160 * 100];
+        let mut open = true;
+        let narrow = IRect::new(0, 0, 96, 96);
+        let wide = IRect::new(0, 0, 160, 96);
+
+        // First render narrow (stacked) with confirm focus index 1 selected.
+        {
+            let mut canvas = StripBuffer::new(narrow, &mut fb).unwrap();
+            let mut ui = Ui::new(&mut canvas, narrow, Theme::DARK, Input::default()).with_focus(1);
+            let act = ui.dialog_with_labels(
+                &mut open,
+                "Confirm",
+                "Proceed?",
+                "Cancel Action",
+                "Confirm Action",
+                narrow,
+            );
+            assert_eq!(act, DialogAction::None);
+            assert_eq!(ui.focusable_count(), 2);
+        }
+        assert!(open);
+
+        // Return to wide horizontal layout with the same focus index (1) and confirm.
+        let confirm_input = Input {
+            confirm: true,
+            ..Input::default()
+        };
+        let act = {
+            let mut canvas = StripBuffer::new(wide, &mut fb).unwrap();
+            let mut ui = Ui::new(&mut canvas, wide, Theme::DARK, confirm_input).with_focus(1);
+            let a = ui.dialog_with_labels(&mut open, "Confirm", "Proceed?", "NO", "OK", wide);
+            assert_eq!(ui.focusable_count(), 2);
+            a
+        };
+        assert_eq!(act, DialogAction::Confirmed);
+        assert!(!open);
     }
 }
