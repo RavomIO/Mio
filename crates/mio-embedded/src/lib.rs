@@ -558,3 +558,6 @@ pub use live_region::{
 
 pub mod feed;
 pub use feed::{BoundaryState, FeedAction, FeedBoundary, FeedState};
+
+pub mod treegrid;
+pub use treegrid::{TreeGrid, TreeGridA11y, TreeGridKey, TreeGridRow};
