@@ -411,3 +411,6 @@ pub use frame::{
 
 pub mod model_diff;
 pub use model_diff::{DirtyRows, ModelChange, ModelTracker, VisibleRange};
+
+pub mod model;
+pub use model::{ModelProjection, ProjectionError};
