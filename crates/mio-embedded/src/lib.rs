@@ -6,6 +6,7 @@ pub mod cjk_fonts;
 pub mod contacts;
 pub mod damage;
 pub mod declarative;
+pub mod dnd;
 pub mod font;
 pub mod frame;
 mod geometry;
@@ -47,6 +48,7 @@ pub use declarative::{
     ResponsiveTokens, ScreenTier, SizeConstraint, SpecError, ThemeToken, UI_SPEC_VERSION,
     UiNode, UiSpec, VisibilityMask,
 };
+pub use dnd::{DEFAULT_DRAG_THRESHOLD, DragOutcome, DragSession, DragState, DropCommit};
 pub use font::{
     BitmapFont, FONT_5X7, Font5x7, KernPair, PackedFont, PackedGlyph, TextFont, WrappedLineIter,
     draw_text_line, draw_text_wrapped, is_cjk_breakable, measure_text_wrapped,
