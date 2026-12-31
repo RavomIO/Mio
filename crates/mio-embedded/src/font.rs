@@ -435,6 +435,36 @@ pub struct KernPair {
 }
 
 /// `#![no_std]` zero-heap `1 / 2 / 4 / 8 bpp` anti-aliased proportional & CJK subset font.
+/// Explicit display-scene policy for choosing font alpha-coverage bit depth (`1/2/4/8 bpp`).
+///
+/// Only the selected font instance adopts the returned depth; the engine never implicitly
+/// downgrades all fonts globally.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FontUsage {
+    /// Crisp 1-bpp monochrome text (OLED / tiny icons / fixed status labels).
+    Monochrome,
+    /// Fixed large headings where 2-bpp edges keep Flash usage low.
+    Heading,
+    /// Standard UI body text (4-bpp anti-aliasing).
+    Body,
+    /// Small body text or high-contrast captions where smooth edges matter most (8-bpp).
+    SmallBody,
+}
+
+impl FontUsage {
+    /// Returns the explicit alpha-coverage bit depth (`1`, `2`, `4`, or `8`) for this usage.
+    #[inline]
+    pub const fn coverage_bpp(self) -> u8 {
+        match self {
+            Self::Monochrome => 1,
+            Self::Heading => 2,
+            Self::Body => 4,
+            Self::SmallBody => 8,
+        }
+    }
+}
+
+/// Compact `#![no_std]` anti-aliased & CJK-capable font stored in Flash `.rodata`.
 ///
 /// Generated offline by `tools/cpui-fontconv` from any `.ttf` / `.otf` font (such as Fusion Pixel
 /// Font, HarmonyOS Sans SC, or Noto Sans CJK) and stored purely in Flash `.rodata` (`0` RAM / `0` Heap).
@@ -477,6 +507,29 @@ impl PackedFont {
             .ok()
             .map(|idx| self.kern_pairs[idx].dx as i32)
             .unwrap_or(0)
+    /// Total `.rodata` payload bytes for the glyph table and packed bitmap data.
+    #[inline]
+    pub fn asset_bytes(&self) -> usize {
+        core::mem::size_of_val(self.glyphs) + self.data.len()
+    }
+
+    /// Returns `true` if `self` and `other` share identical line height, baseline ascent, and
+    /// per-glyph layout metrics (advance, bounding box, offsets), regardless of `bpp`.
+    pub fn matches_metrics(&self, other: &Self) -> bool {
+        if self.line_height != other.line_height
+            || self.ascent != other.ascent
+            || self.glyphs.len() != other.glyphs.len()
+        {
+            return false;
+        }
+        self.glyphs.iter().zip(other.glyphs.iter()).all(|(a, b)| {
+            a.ch == b.ch
+                && a.width == b.width
+                && a.height == b.height
+                && a.offset_x == b.offset_x
+                && a.offset_y == b.offset_y
+                && a.advance_x == b.advance_x
+        })
     }
 }
 
@@ -1073,5 +1126,77 @@ mod tests {
         let lines: Vec<&str> = WrappedLineIter::new(&FONT_KERNED, "A\nV", 32).collect();
         assert_eq!(lines, vec!["A", "V"]);
         assert_eq!(FONT_KERNED.measure_line("A\nV").0, 6);
+    fn font_usage_coverage_bpp_and_metrics_invariance() {
+        assert_eq!(FontUsage::Monochrome.coverage_bpp(), 1);
+        assert_eq!(FontUsage::Heading.coverage_bpp(), 2);
+        assert_eq!(FontUsage::Body.coverage_bpp(), 4);
+        assert_eq!(FontUsage::SmallBody.coverage_bpp(), 8);
+
+        static GLYPHS: [PackedGlyph; 1] = [PackedGlyph {
+            ch: 'A',
+            width: 4,
+            height: 4,
+            offset_x: 0,
+            offset_y: 1,
+            advance_x: 5,
+            data_offset: 0,
+        }];
+        // 4x4 = 16 pixels: 1bpp=2B, 2bpp=4B, 4bpp=8B, 8bpp=16B
+        static DATA_1BPP: [u8; 2] = [0xFF; 2];
+        static DATA_2BPP: [u8; 4] = [0xAA; 4];
+        static DATA_4BPP: [u8; 8] = [0xF0; 8];
+        static DATA_8BPP: [u8; 16] = [0x80; 16];
+
+        let fonts = [
+            PackedFont {
+                line_height: 8,
+                ascent: 6,
+                bpp: FontUsage::Monochrome.coverage_bpp(),
+                glyphs: &GLYPHS,
+                data: &DATA_1BPP,
+            },
+            PackedFont {
+                line_height: 8,
+                ascent: 6,
+                bpp: FontUsage::Heading.coverage_bpp(),
+                glyphs: &GLYPHS,
+                data: &DATA_2BPP,
+            },
+            PackedFont {
+                line_height: 8,
+                ascent: 6,
+                bpp: FontUsage::Body.coverage_bpp(),
+                glyphs: &GLYPHS,
+                data: &DATA_4BPP,
+            },
+            PackedFont {
+                line_height: 8,
+                ascent: 6,
+                bpp: FontUsage::SmallBody.coverage_bpp(),
+                glyphs: &GLYPHS,
+                data: &DATA_8BPP,
+            },
+        ];
+
+        for pair in fonts.windows(2) {
+            assert!(pair[0].matches_metrics(&pair[1]));
+            assert_eq!(pair[0].measure_line("AA"), pair[1].measure_line("AA"));
+            assert_eq!(pair[0].ascent(), pair[1].ascent());
+            assert!(pair[0].asset_bytes() < pair[1].asset_bytes());
+        }
+
+        // Render on both dark and light backgrounds for every bit depth.
+        let strip_rect = IRect::new(0, 0, 16, 12);
+        for (bg, fg) in [
+            (Rgb565(0x0000), Color::rgb(0xFF, 0xFF, 0xFF)),
+            (Rgb565(0xFFFF), Color::rgb(0x00, 0x00, 0x00)),
+        ] {
+            for f in &fonts {
+                let mut buf = [bg; 16 * 12];
+                let mut strip = StripBuffer::new(strip_rect, &mut buf).unwrap();
+                let drawn = draw_text_line(f, &mut strip, 1, 1, "AA", fg, None);
+                assert_eq!(drawn, IRect::new(1, 1, 10, 8));
+            }
+        }
     }
 }
