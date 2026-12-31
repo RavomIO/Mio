@@ -393,6 +393,9 @@ impl Glide {
 pub struct AnimKey(pub u64);
 
 impl AnimKey {
+    /// Root scope key (`0`) used when no explicit parent scope is active.
+    pub const ROOT: Self = Self(0);
+
     const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
     const FNV_PRIME: u64 = 0x0100_0000_01b3;
 
@@ -414,6 +417,24 @@ impl AnimKey {
     pub const fn with_index(self, idx: usize) -> Self {
         let bytes = (idx as u64).to_le_bytes();
         let mut h = self.0;
+        let mut i = 0;
+        while i < 8 {
+            h ^= bytes[i] as u64;
+            h = h.wrapping_mul(Self::FNV_PRIME);
+            i += 1;
+        }
+        Self(h)
+    }
+
+    /// Combines a parent scope key with a child business key using FNV-1a mixing.
+    #[inline]
+    pub const fn combine(self, child: AnimKey) -> Self {
+        let bytes = child.0.to_le_bytes();
+        let mut h = if self.0 == 0 {
+            Self::FNV_OFFSET
+        } else {
+            self.0
+        };
         let mut i = 0;
         while i < 8 {
             h ^= bytes[i] as u64;
