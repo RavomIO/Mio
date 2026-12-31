@@ -507,6 +507,8 @@ impl PackedFont {
             .ok()
             .map(|idx| self.kern_pairs[idx].dx as i32)
             .unwrap_or(0)
+    }
+
     /// Total `.rodata` payload bytes for the glyph table and packed bitmap data.
     #[inline]
     pub fn asset_bytes(&self) -> usize {
@@ -1126,6 +1128,9 @@ mod tests {
         let lines: Vec<&str> = WrappedLineIter::new(&FONT_KERNED, "A\nV", 32).collect();
         assert_eq!(lines, vec!["A", "V"]);
         assert_eq!(FONT_KERNED.measure_line("A\nV").0, 6);
+    }
+
+    #[test]
     fn font_usage_coverage_bpp_and_metrics_invariance() {
         assert_eq!(FontUsage::Monochrome.coverage_bpp(), 1);
         assert_eq!(FontUsage::Heading.coverage_bpp(), 2);
@@ -1154,6 +1159,7 @@ mod tests {
                 bpp: FontUsage::Monochrome.coverage_bpp(),
                 glyphs: &GLYPHS,
                 data: &DATA_1BPP,
+                kern_pairs: &[],
             },
             PackedFont {
                 line_height: 8,
@@ -1161,6 +1167,7 @@ mod tests {
                 bpp: FontUsage::Heading.coverage_bpp(),
                 glyphs: &GLYPHS,
                 data: &DATA_2BPP,
+                kern_pairs: &[],
             },
             PackedFont {
                 line_height: 8,
@@ -1168,6 +1175,7 @@ mod tests {
                 bpp: FontUsage::Body.coverage_bpp(),
                 glyphs: &GLYPHS,
                 data: &DATA_4BPP,
+                kern_pairs: &[],
             },
             PackedFont {
                 line_height: 8,
@@ -1175,6 +1183,7 @@ mod tests {
                 bpp: FontUsage::SmallBody.coverage_bpp(),
                 glyphs: &GLYPHS,
                 data: &DATA_8BPP,
+                kern_pairs: &[],
             },
         ];
 
