@@ -221,6 +221,72 @@ impl Corners {
             self.bottom_left,
         ]
     }
+
+    /// Normalizes corner radii to fit within `width × height` by scaling all four corners
+    /// uniformly when any adjacent pair exceeds its shared edge length.
+    ///
+    /// Negative and non-finite radii are treated as `0.0`. When `width <= 0.0` or
+    /// `height <= 0.0` (or non-finite), all returned radii are `0.0`.
+    ///
+    /// This shared step matches CSS/Godot `StyleBoxFlat` corner clamping so fill, stroke,
+    /// hit-testing, and rounded clipping agree without seams.
+    pub fn normalized(self, width: f32, height: f32) -> Corners {
+        if !(width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0) {
+            return Corners::all(0.0);
+        }
+
+        let sanitize = |r: f32| {
+            if r.is_finite() && r > 0.0 { r } else { 0.0 }
+        };
+
+        let tl = sanitize(self.top_left);
+        let tr = sanitize(self.top_right);
+        let br = sanitize(self.bottom_right);
+        let bl = sanitize(self.bottom_left);
+
+        let mut scale = 1.0_f32;
+        for (sum, len) in [
+            (tl + tr, width),
+            (bl + br, width),
+            (tl + bl, height),
+            (tr + br, height),
+        ] {
+            if sum > len && sum > 0.0 {
+                scale = scale.min(len / sum);
+            }
+        }
+
+        let scaled = |s: f32| Corners {
+            top_left: tl * s,
+            top_right: tr * s,
+            bottom_right: br * s,
+            bottom_left: bl * s,
+        };
+
+        let mut out = scaled(scale);
+        // Guard against 1-ULP overshoot from IEEE-754 rounding while preserving proportion.
+        for _ in 0..4 {
+            let fits = out.top_left + out.top_right <= width
+                && out.bottom_left + out.bottom_right <= width
+                && out.top_left + out.bottom_left <= height
+                && out.top_right + out.bottom_right <= height;
+            if fits || scale <= 0.0 {
+                break;
+            }
+            scale = f32::from_bits(scale.to_bits() - 1);
+            out = scaled(scale);
+        }
+        out
+    }
+
+    /// Shrinks every corner radius by `amount`, clamping each to `0.0`.
+    pub fn inset(self, amount: f32) -> Corners {
+        let d = if amount.is_finite() { amount } else { 0.0 };
+        self.map(|r| {
+            let v = if r.is_finite() { r - d } else { 0.0 };
+            v.max(0.0)
+        })
+    }
 }
 
 impl From<f32> for Corners {
@@ -375,6 +441,61 @@ mod tests {
         }
     }
 
+    fn assert_pairs_fit(c: Corners, w: f32, h: f32) {
+        assert!(c.top_left >= 0.0 && c.top_right >= 0.0);
+        assert!(c.bottom_right >= 0.0 && c.bottom_left >= 0.0);
+        assert!(c.top_left + c.top_right <= w);
+        assert!(c.bottom_left + c.bottom_right <= w);
+        assert!(c.top_left + c.bottom_left <= h);
+        assert!(c.top_right + c.bottom_right <= h);
+    }
+
+    #[test]
+    fn normalized_preserves_fitting_and_sanitizes_invalid() {
+        let c = Corners::from([4.0, 6.0, 8.0, 2.0]);
+        assert_eq!(c.normalized(40.0, 20.0), c);
+
+        let dirty = Corners::from([-3.0, f32::NAN, f32::INFINITY, 5.0]);
+        assert_eq!(
+            dirty.normalized(20.0, 20.0),
+            Corners::from([0.0, 0.0, 0.0, 5.0])
+        );
+    }
+
+    #[test]
+    fn normalized_scales_unequal_corners_proportionally() {
+        let c = Corners::from([10.0, 30.0, 20.0, 0.0]);
+        let n = c.normalized(20.0, 100.0);
+        // Top edge sum is 40.0 > 20.0 => scale = 0.5
+        assert_pairs_fit(n, 20.0, 100.0);
+        assert!((n.top_left - 5.0).abs() < 1e-5);
+        assert!((n.top_right - 15.0).abs() < 1e-5);
+        assert!((n.bottom_right - 10.0).abs() < 1e-5);
+        assert_eq!(n.bottom_left, 0.0);
+    }
+
+    #[test]
+    fn normalized_zero_or_invalid_dimensions() {
+        let c = Corners::all(12.0);
+        assert_eq!(c.normalized(0.0, 20.0), Corners::all(0.0));
+        assert_eq!(c.normalized(20.0, 0.0), Corners::all(0.0));
+        assert_eq!(c.normalized(-5.0, 10.0), Corners::all(0.0));
+        assert_eq!(c.normalized(f32::NAN, 10.0), Corners::all(0.0));
+    }
+
+    #[test]
+    fn normalized_thick_border_inner_contour_never_crosses() {
+        let rect = Rect::new(0.0, 0.0, 30.0, 20.0);
+        let outer = Corners::from([16.0, 10.0, 14.0, 4.0]).normalized(rect.w, rect.h);
+        assert_pairs_fit(outer, rect.w, rect.h);
+
+        for border in [0.0, 2.0, 5.0, 10.0, 15.0, 30.0] {
+            let inner_rect = rect.inset(border, border);
+            let inner = outer.inset(border).normalized(inner_rect.w, inner_rect.h);
+            assert_pairs_fit(inner, inner_rect.w, inner_rect.h);
+        }
+    }
+
     #[test]
     fn round_safe_area_top_center_bottom_and_outside() {
         // 240x240 round watch face, center (120, 120), radius 120, padding 10 -> eff r = 110.
@@ -414,5 +535,21 @@ mod tests {
         assert_eq!(empty.effective_radius(), 0);
         assert_eq!(empty.span_at_y(120), None);
         assert_eq!(empty.rect_for_band(110, 130), IRect::EMPTY);
+    }
+
+    #[test]
+    fn normalized_continuous_shrink_stays_valid_and_monotone() {
+        let base = Corners::from([18.0, 6.0, 12.0, 24.0]);
+        let mut prev = base.normalized(100.0, 100.0);
+        for size in (0..=100).rev() {
+            let s = size as f32;
+            let cur = base.normalized(s, s);
+            assert_pairs_fit(cur, s, s);
+            assert!(cur.top_left <= prev.top_left + 1e-6);
+            assert!(cur.top_right <= prev.top_right + 1e-6);
+            assert!(cur.bottom_right <= prev.bottom_right + 1e-6);
+            assert!(cur.bottom_left <= prev.bottom_left + 1e-6);
+            prev = cur;
+        }
     }
 }
