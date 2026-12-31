@@ -538,3 +538,6 @@ pub use typeahead::{
     AsciiPrefixMatcher, DEFAULT_TYPEAHEAD_CAPACITY, DEFAULT_TYPEAHEAD_TIMEOUT_MS, Typeahead,
     TypeaheadMatcher,
 };
+
+pub mod meter;
+pub use meter::{MeterSpec, MeterStatus, RangeRole, RangeSemantics};
