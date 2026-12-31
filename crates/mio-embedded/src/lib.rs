@@ -436,3 +436,6 @@ pub use event::{
 
 pub mod subview_cache;
 pub use subview_cache::{DepKey, SubviewCache};
+
+pub mod flow;
+pub use flow::{FlowWrap, OversizePolicy, PlacedItem, WrapAlign, WrapConfig, WrapDirection, WrapItem};
