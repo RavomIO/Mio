@@ -22,6 +22,7 @@ pub mod motion;
 pub mod os;
 pub mod overlay;
 pub mod pal;
+pub mod phase;
 pub mod pixel;
 pub mod popup;
 pub mod render;
@@ -77,6 +78,7 @@ pub use pal::{
     AgentContext, AgentState, Clock, EmbeddedPal, FrameInput, GestureDirection, GestureKind,
     InputSource, InputTracker, MergedInput, NullInput, Pal, PalError, PalEvent, VoiceIntent,
 };
+pub use phase::{MeasureConstraints, MeasuredSize, PhaseDamage, PhaseFlags, PhaseNode, PhaseStats};
 pub use pixel::{Color, Mono1, Pixel, Rgb565, Xrgb8888};
 pub use popup::{AnchoredPopup, PopupConfig, PopupPlacement, PopupSide, place_popup};
 pub use render::{DisplaySink, FrameStats, MonoPageSink, render_mono_pages, render_strips};
