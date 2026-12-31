@@ -836,3 +836,8 @@ pub use toast::{
 
 pub mod telemetry;
 pub use telemetry::{TelemetrySlot, TelemetryState, TelemetryStatus};
+
+pub mod range_slider;
+pub use range_slider::{
+    RangeSliderConfig, RangeSliderState, RangeThumb, px_to_value, value_to_px,
+};
