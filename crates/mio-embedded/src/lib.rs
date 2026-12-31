@@ -475,3 +475,6 @@ pub use curve::{CurveError, CurveErrorReport, CurveLut, Monotonicity, OutOfBound
 
 pub mod texture_progress;
 pub use texture_progress::{FillDirection, TextureLayer, TextureMask, TextureProgress};
+
+pub mod aspect;
+pub use aspect::{AspectAlign, AspectBox, AspectFitMode, AspectLayout};
