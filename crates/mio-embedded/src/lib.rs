@@ -428,3 +428,8 @@ pub use relayout::{
     DEFAULT_MAX_RELAYOUT_PASSES, DiscardReason, RelayoutDiagnostic, RelayoutPass, RelayoutStatus,
     render_mono_pages_bounded, render_strips_bounded, run_bounded_relayout,
 };
+
+pub mod event;
+pub use event::{
+    EventDispatchResult, EventNode, EventStatus, EventTree, NavDirection, NodeId, UiEvent,
+};
