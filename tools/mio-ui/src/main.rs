@@ -1,3 +1,4 @@
+mod format_glyphs;
 mod anim;
 mod atlas;
 mod svg_import;
