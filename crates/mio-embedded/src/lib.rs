@@ -19,6 +19,7 @@ pub mod pal;
 pub mod pixel;
 pub mod render;
 pub mod surface;
+pub mod term_cell;
 pub mod text;
 pub mod tier;
 pub mod ui;
