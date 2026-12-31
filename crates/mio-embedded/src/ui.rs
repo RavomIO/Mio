@@ -4935,6 +4935,9 @@ mod tests {
         assert!(unchecked_px > 0);
         assert!(mixed_px > unchecked_px);
         assert!(checked_px > mixed_px);
+    }
+}
+
 /// Ordered input operation for [`SelectMenuState::apply_ops`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SelectMenuOp {
