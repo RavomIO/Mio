@@ -323,3 +323,8 @@ pub use timeline::{
 
 pub mod form;
 pub use form::{FieldSemanticSnapshot, FormError, FormFieldId, FormFieldMeta, FormState};
+
+pub use text::{
+    FixedText, STYLE_SPAN_FORMAT_VERSION, StyleSpan, StyleSpanError, StyleSpanTable,
+    align_style_spans, align_to_cluster_start, collect_cluster_starts, is_cluster_continuation,
+};
