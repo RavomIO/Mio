@@ -522,6 +522,9 @@ fn virtual_list_fetches_only_visible_rows_and_clamps_on_shrink() {
         });
     }
     assert!(shrink_fetched <= 3, "expected at most 3 fetches after shrink, got {shrink_fetched}");
+}
+
+#[test]
 fn tabs_manual_activation_builds_once_after_focus_sweep_cancel_and_fallback() {
     use mio_embedded::{TabActivation, TabsState};
 
