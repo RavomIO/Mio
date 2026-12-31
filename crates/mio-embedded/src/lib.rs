@@ -16,6 +16,7 @@ pub mod motion;
 #[cfg(feature = "os")]
 pub mod os;
 pub mod pal;
+pub mod phase;
 pub mod pixel;
 pub mod render;
 pub mod surface;
@@ -54,6 +55,7 @@ pub use pal::{
     AgentContext, AgentState, Clock, EmbeddedPal, FrameInput, GestureDirection, GestureKind,
     InputSource, InputTracker, MergedInput, NullInput, Pal, PalError, PalEvent, VoiceIntent,
 };
+pub use phase::{MeasureConstraints, MeasuredSize, PhaseDamage, PhaseFlags, PhaseNode, PhaseStats};
 pub use pixel::{Color, Mono1, Pixel, Rgb565, Xrgb8888};
 pub use render::{DisplaySink, FrameStats, MonoPageSink, render_mono_pages, render_strips};
 pub use surface::{Canvas, ClippedCanvas, MonoPageBuffer, StripBuffer};
