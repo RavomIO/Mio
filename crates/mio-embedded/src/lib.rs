@@ -13,6 +13,7 @@ pub mod icon;
 #[cfg(all(feature = "linux-fb", target_os = "linux"))]
 pub mod linux_fb;
 pub mod motion;
+pub mod model_diff;
 #[cfg(feature = "os")]
 pub mod os;
 pub mod pal;
@@ -44,6 +45,7 @@ pub use icon::{
     draw_icon, draw_icon_aa, draw_icon_rotated, draw_icon_rotated_aa, draw_shapes_rotated_aa,
     rasterize_icon_ssaa,
 };
+pub use model_diff::{DirtyRows, ModelChange, ModelTracker, VisibleRange};
 pub use motion::{
     AnimContext, AnimKey, Animator, CircularReveal, CircularTransition, CurtainTransition,
     DiffCrossfade, DirectionalWipe, Easing, FixedEasing, FixedGlide, FixedScalarTransition,
