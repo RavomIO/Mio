@@ -433,6 +433,9 @@ fn log_follow_state_tracks_tail_protects_history_and_handles_eviction() {
     assert!(state.following());
     assert_eq!(state.scroll_offset(), 0);
     assert_eq!(state.unread_count(), 0);
+}
+
+#[test]
 fn virtual_list_fetches_only_visible_rows_and_clamps_on_shrink() {
     let screen = IRect::new(0, 0, 128, 64);
     let mut px = [Rgb565::BLACK; 128 * 64];
