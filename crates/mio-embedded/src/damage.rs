@@ -115,6 +115,85 @@ impl<const N: usize> DamageList<N> {
             self.len = 1;
         }
     }
+
+    /// Records dirty rectangles for an appearing, moving, resizing, or disappearing
+    /// hollow marquee stroke.
+    ///
+    /// Conservatively falls back to invalidating the full `old_outer` and/or `new_outer`
+    /// rectangles whenever `fill_changed`, `has_shadow`, or `ambiguous_outset` is set.
+    pub fn push_stroke_damage(&mut self, spec: StrokeDamageSpec) {
+        let fallback = spec.fill_changed
+            || spec.has_shadow
+            || spec.ambiguous_outset
+            || spec.stroke_px <= 0;
+        for outer in [spec.old_outer, spec.new_outer].into_iter().flatten() {
+            if fallback {
+                self.push(outer);
+            } else {
+                for edge in hollow_rect_edges(outer, spec.stroke_px) {
+                    self.push(edge);
+                }
+            }
+        }
+    }
+}
+
+/// Parameters describing a hollow marquee stroke transition for damage tracking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StrokeDamageSpec {
+    /// Previous outer bounds (`None` when first appearing).
+    pub old_outer: Option<IRect>,
+    /// New outer bounds (`None` when disappearing).
+    pub new_outer: Option<IRect>,
+    /// Inward stroke width in physical pixels.
+    pub stroke_px: i32,
+    /// If `true`, fall back to full rectangle invalidation.
+    pub fill_changed: bool,
+    /// If `true`, fall back to full rectangle invalidation.
+    pub has_shadow: bool,
+    /// If `true` (e.g. unknown outset/AA bleed), fall back to full rectangle invalidation.
+    pub ambiguous_outset: bool,
+}
+
+/// Decomposes a hollow rectangle with an inward stroke of `stroke_px` into up to
+/// four non-overlapping edge bands (`[top, bottom, left, right]`).
+///
+/// - If `outer` is empty or `stroke_px <= 0`, returns four empty rectangles.
+/// - If the stroke covers the entire box (`stroke_px * 2 >= min(w, h)`), returns
+///   `[outer, EMPTY, EMPTY, EMPTY]`.
+pub fn hollow_rect_edges(outer: IRect, stroke_px: i32) -> [IRect; 4] {
+    if outer.is_empty() || stroke_px <= 0 {
+        return [IRect::EMPTY; 4];
+    }
+    let s = stroke_px;
+    if s.saturating_mul(2) >= outer.width() || s.saturating_mul(2) >= outer.height() {
+        return [outer, IRect::EMPTY, IRect::EMPTY, IRect::EMPTY];
+    }
+    let top = IRect {
+        x0: outer.x0,
+        y0: outer.y0,
+        x1: outer.x1,
+        y1: outer.y0 + s,
+    };
+    let bottom = IRect {
+        x0: outer.x0,
+        y0: outer.y1 - s,
+        x1: outer.x1,
+        y1: outer.y1,
+    };
+    let left = IRect {
+        x0: outer.x0,
+        y0: outer.y0 + s,
+        x1: outer.x0 + s,
+        y1: outer.y1 - s,
+    };
+    let right = IRect {
+        x0: outer.x1 - s,
+        y0: outer.y0 + s,
+        x1: outer.x1,
+        y1: outer.y1 - s,
+    };
+    [top, bottom, left, right]
 }
 
 /// Splits an `IRect` into horizontal strips that fit inside a fixed pixel buffer.
@@ -254,5 +333,125 @@ impl Iterator for PageIter {
                 y1,
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect_area(r: IRect) -> i64 {
+        i64::from(r.width()) * i64::from(r.height())
+    }
+
+    #[test]
+    fn hollow_rect_first_paint_200x100_stroke_2() {
+        let outer = IRect::new(10, 20, 200, 100);
+        let edges = hollow_rect_edges(outer, 2);
+        let ideal_area: i64 = edges.iter().copied().map(rect_area).sum();
+        let inner = IRect::new(12, 22, 196, 96);
+        assert_eq!(ideal_area, rect_area(outer) - rect_area(inner));
+        assert_eq!(ideal_area, 1184);
+
+        // Verify the four bands are pairwise disjoint.
+        for i in 0..4 {
+            for j in (i + 1)..4 {
+                assert!(edges[i].intersect(edges[j]).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn stroke_damage_move_resize_tiny_and_clip() {
+        // 1px move
+        let old_r = IRect::new(10, 20, 200, 100);
+        let new_r = IRect::new(11, 20, 200, 100);
+        let mut dl_move = DamageList::<8>::new();
+        dl_move.push_stroke_damage(StrokeDamageSpec {
+            old_outer: Some(old_r),
+            new_outer: Some(new_r),
+            stroke_px: 2,
+            fill_changed: false,
+            has_shadow: false,
+            ambiguous_outset: false,
+        });
+        let moved_merged: i64 = dl_move.as_slice().iter().copied().map(rect_area).sum();
+        let moved_windows = dl_move.len();
+        assert!(moved_windows >= 1);
+        assert_eq!(moved_merged, rect_area(old_r.union(new_r)));
+
+        // Resize
+        let resized = IRect::new(10, 20, 220, 110);
+        let mut dl_resize = DamageList::<8>::new();
+        dl_resize.push_stroke_damage(StrokeDamageSpec {
+            old_outer: Some(old_r),
+            new_outer: Some(resized),
+            stroke_px: 2,
+            fill_changed: false,
+            has_shadow: false,
+            ambiguous_outset: false,
+        });
+        let resize_merged: i64 = dl_resize.as_slice().iter().copied().map(rect_area).sum();
+        assert!(!dl_resize.is_empty());
+        assert_eq!(resize_merged, rect_area(old_r.union(resized)));
+
+        // Tiny box: stroke covers entire box
+        let tiny = IRect::new(5, 5, 3, 3);
+        let tiny_edges = hollow_rect_edges(tiny, 2);
+        assert_eq!(tiny_edges, [tiny, IRect::EMPTY, IRect::EMPTY, IRect::EMPTY]);
+        assert_eq!(rect_area(tiny_edges[0]), 9);
+
+        // Off-screen clipping
+        let screen = IRect::new(0, 0, 100, 60);
+        let partial = IRect::new(-10, -10, 60, 40);
+        let mut dl_clip = DamageList::<8>::with_bounds(screen);
+        dl_clip.push_stroke_damage(StrokeDamageSpec {
+            old_outer: None,
+            new_outer: Some(partial),
+            stroke_px: 2,
+            fill_changed: false,
+            has_shadow: false,
+            ambiguous_outset: false,
+        });
+        for r in dl_clip.as_slice() {
+            assert!(r.x0 >= 0 && r.y0 >= 0 && r.x1 <= 100 && r.y1 <= 60);
+        }
+        let clip_area: i64 = dl_clip.as_slice().iter().copied().map(rect_area).sum();
+        assert!(clip_area > 0 && clip_area <= rect_area(partial.intersect(screen)));
+    }
+
+    #[test]
+    fn stroke_damage_conservative_fallback() {
+        let outer = IRect::new(10, 20, 200, 100);
+        for spec in [
+            StrokeDamageSpec {
+                old_outer: None,
+                new_outer: Some(outer),
+                stroke_px: 2,
+                fill_changed: true,
+                has_shadow: false,
+                ambiguous_outset: false,
+            },
+            StrokeDamageSpec {
+                old_outer: None,
+                new_outer: Some(outer),
+                stroke_px: 2,
+                fill_changed: false,
+                has_shadow: true,
+                ambiguous_outset: false,
+            },
+            StrokeDamageSpec {
+                old_outer: None,
+                new_outer: Some(outer),
+                stroke_px: 2,
+                fill_changed: false,
+                has_shadow: false,
+                ambiguous_outset: true,
+            },
+        ] {
+            let mut dl = DamageList::<8>::new();
+            dl.push_stroke_damage(spec);
+            assert_eq!(dl.as_slice(), &[outer]);
+        }
     }
 }
