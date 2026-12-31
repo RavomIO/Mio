@@ -81,6 +81,12 @@ pub trait TextFont: Sync {
         0
     }
 
+    /// Returns the ellipsis string to use when truncating text.
+    #[inline]
+    fn ellipsis_str(&self) -> &'static str {
+        "..."
+    }
+
     /// Returns `true` if this font provides an explicit glyph for `ch`.
     fn has_glyph(&self, ch: char) -> bool {
         let _ = ch;
@@ -2716,5 +2722,390 @@ mod tests {
             BaselineLineMetrics::from_slice(&[]),
             BaselineLineMetrics::default()
         );
+    }
+}
+
+/// Truncation strategy for single-line text exceeding a pixel width budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EllipsisMode {
+    /// Keep the leading characters and append an ellipsis (`"Hello Wo..."`).
+    #[default]
+    End,
+    /// Prepend an ellipsis and keep the trailing characters (`"...llo World"`).
+    Start,
+    /// Keep both leading and trailing characters around an ellipsis (`"Hel...rld"`).
+    Middle,
+}
+
+/// Zero-heap layout result produced by [`layout_text_ellipsis`].
+///
+/// All string slices are guaranteed to lie on valid UTF-8 codepoint boundaries and to avoid
+/// splitting common Unicode combining marks from their base character. The rendered pixel width
+/// satisfies `self.width <= max_width` whenever `max_width >= 0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EllipsisLayout<'a> {
+    /// Leading slice of the original text.
+    pub prefix: &'a str,
+    /// Ellipsis marker (`"…"`, `"..."`, or `""` when untruncated or too narrow to fit).
+    pub ellipsis: &'a str,
+    /// Trailing slice of the original text (non-empty only for [`EllipsisMode::Start`] /
+    /// [`EllipsisMode::Middle`]).
+    pub suffix: &'a str,
+    /// Total measured advance width in physical pixels.
+    pub width: i32,
+    /// Whether the input text was truncated (including stopping at `'\n'`).
+    pub truncated: bool,
+}
+
+impl<'a> EllipsisLayout<'a> {
+    /// Writes `prefix + ellipsis + suffix` into a stack [`crate::text::FixedText`] buffer.
+    pub fn write_to<const N: usize>(&self, out: &mut crate::text::FixedText<N>) {
+        out.push_str(self.prefix);
+        out.push_str(self.ellipsis);
+        out.push_str(self.suffix);
+    }
+
+    /// Draws the laid-out slices sequentially at `(x, y)` and returns the bounding rectangle.
+    pub fn draw<C: Canvas + ?Sized>(
+        &self,
+        font: &dyn TextFont,
+        canvas: &mut C,
+        x: i32,
+        y: i32,
+        fg: Color,
+        bg: Option<Color>,
+    ) -> IRect {
+        let lh = font.line_height();
+        let mut cursor_x = x;
+        let mut wrap = DynCanvasWrap(canvas);
+        if !self.prefix.is_empty() {
+            let r = font.draw_line_dyn(&mut wrap, cursor_x, y, self.prefix, fg, bg);
+            cursor_x += r.width();
+        }
+        if !self.ellipsis.is_empty() {
+            let r = font.draw_line_dyn(&mut wrap, cursor_x, y, self.ellipsis, fg, bg);
+            cursor_x += r.width();
+        }
+        if !self.suffix.is_empty() {
+            let r = font.draw_line_dyn(&mut wrap, cursor_x, y, self.suffix, fg, bg);
+            cursor_x += r.width();
+        }
+        IRect::new(x, y, (cursor_x - x).max(0), lh)
+    }
+}
+
+/// Returns `true` for common Unicode combining diacritical marks so truncation does not leave a
+/// dangling mark detached from its base character.
+#[inline]
+pub const fn is_combining_mark(ch: char) -> bool {
+    let u = ch as u32;
+    (u >= 0x0300 && u <= 0x036F)
+        || (u >= 0x1AB0 && u <= 0x1AFF)
+        || (u >= 0x1DC0 && u <= 0x1DFF)
+        || (u >= 0x20D0 && u <= 0x20FF)
+        || (u >= 0xFE20 && u <= 0xFE2F)
+}
+
+/// Computes a zero-heap single-line truncation layout fitting within `max_width` pixels.
+///
+/// Scope:
+/// - Single-line: stops at the first `'\n'`.
+/// - UTF-8 safe: only cuts on valid `char` boundaries and keeps common combining marks attached
+///   to their base character.
+/// - Ellipsis glyph fallback: uses `font.ellipsis_str()` (`"\u{2026}"` when present in a
+///   [`PackedFont`], otherwise ASCII `"..."`). If even the ellipsis exceeds `max_width`, falls
+///   back to hard truncation with `ellipsis: ""`.
+pub fn layout_text_ellipsis<'a>(
+    font: &dyn TextFont,
+    text: &'a str,
+    max_width: i32,
+    mode: EllipsisMode,
+) -> EllipsisLayout<'a> {
+    if text.is_empty() {
+        return EllipsisLayout {
+            prefix: "",
+            ellipsis: "",
+            suffix: "",
+            width: 0,
+            truncated: false,
+        };
+    }
+    if max_width <= 0 {
+        return EllipsisLayout {
+            prefix: "",
+            ellipsis: "",
+            suffix: "",
+            width: 0,
+            truncated: true,
+        };
+    }
+
+    let (line, has_newline) = match text.find('\n') {
+        Some(idx) => (&text[..idx], true),
+        None => (text, false),
+    };
+
+    let (full_w, _) = font.measure_line(line);
+    if full_w <= max_width {
+        return EllipsisLayout {
+            prefix: line,
+            ellipsis: "",
+            suffix: "",
+            width: full_w,
+            truncated: has_newline,
+        };
+    }
+
+    let ellipsis = font.ellipsis_str();
+    let (ell_w, _) = font.measure_line(ellipsis);
+
+    // If even the ellipsis does not fit, hard-truncate without an ellipsis marker.
+    if ell_w > max_width {
+        let (end, w) = fit_prefix_width(font, line, max_width);
+        return EllipsisLayout {
+            prefix: &line[..end],
+            ellipsis: "",
+            suffix: "",
+            width: w,
+            truncated: true,
+        };
+    }
+
+    let avail = max_width - ell_w;
+    match mode {
+        EllipsisMode::End => {
+            let (end, pw) = fit_prefix_width(font, line, avail);
+            EllipsisLayout {
+                prefix: &line[..end],
+                ellipsis,
+                suffix: "",
+                width: pw + ell_w,
+                truncated: true,
+            }
+        }
+        EllipsisMode::Start => {
+            let (start, sw) = fit_suffix_width(font, line, avail);
+            EllipsisLayout {
+                prefix: "",
+                ellipsis,
+                suffix: &line[start..],
+                width: ell_w + sw,
+                truncated: true,
+            }
+        }
+        EllipsisMode::Middle => {
+            let half = avail / 2;
+            let (mut end, mut pw) = fit_prefix_width(font, line, half);
+            let (mut start, mut sw) = fit_suffix_width(font, line, avail - pw);
+
+            // Prevent overlap if prefix and suffix meet.
+            if end > start {
+                start = end;
+                sw = font.measure_line(&line[start..]).0;
+            }
+
+            // If suffix left room unused, try extending prefix into the remaining budget.
+            let rem = avail - pw - sw;
+            if rem > 0 && end < start {
+                let (ext_end, ext_pw) = fit_prefix_width(font, &line[..start], pw + rem);
+                if ext_end > end {
+                    end = ext_end;
+                    pw = ext_pw;
+                }
+            }
+
+            EllipsisLayout {
+                prefix: &line[..end],
+                ellipsis,
+                suffix: &line[start..],
+                width: pw + ell_w + sw,
+                truncated: true,
+            }
+        }
+    }
+}
+
+/// Returns `(byte_end, width)` of the longest prefix of `s` (avoiding dangling combining marks)
+/// whose measured width is `<= max_width`.
+fn fit_prefix_width(font: &dyn TextFont, s: &str, max_width: i32) -> (usize, i32) {
+    if max_width <= 0 || s.is_empty() {
+        return (0, 0);
+    }
+    let mut best_end = 0usize;
+    let mut best_w = 0i32;
+    let mut cur_w = 0i32;
+    let mut iter = s.char_indices().peekable();
+    while let Some((idx, ch)) = iter.next() {
+        let adv = font.char_advance(ch);
+        if cur_w + adv > max_width {
+            break;
+        }
+        cur_w += adv;
+        let next_idx = idx + ch.len_utf8();
+        let next_is_combining = iter.peek().is_some_and(|&(_, next_ch)| is_combining_mark(next_ch));
+        if !next_is_combining {
+            best_end = next_idx;
+            best_w = cur_w;
+        }
+    }
+    (best_end, best_w)
+}
+
+/// Returns `(byte_start, width)` of the longest suffix of `s` (avoiding leading combining marks)
+/// whose measured width is `<= max_width`.
+fn fit_suffix_width(font: &dyn TextFont, s: &str, max_width: i32) -> (usize, i32) {
+    if max_width <= 0 || s.is_empty() {
+        return (s.len(), 0);
+    }
+    let mut best_start = s.len();
+    let mut best_w = 0i32;
+    let mut cur_w = 0i32;
+    for (idx, ch) in s.char_indices().rev() {
+        let adv = font.char_advance(ch);
+        if cur_w + adv > max_width {
+            break;
+        }
+        cur_w += adv;
+        if !is_combining_mark(ch) {
+            best_start = idx;
+            best_w = cur_w;
+        }
+    }
+    (best_start, best_w)
+}
+
+/// Draws a single line of text truncated with [`layout_text_ellipsis`] within `max_width` pixels.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_text_ellipsis<C: Canvas + ?Sized>(
+    font: &dyn TextFont,
+    canvas: &mut C,
+    x: i32,
+    y: i32,
+    max_width: i32,
+    text: &str,
+    mode: EllipsisMode,
+    fg: Color,
+    bg: Option<Color>,
+) -> IRect {
+    let layout = layout_text_ellipsis(font, text, max_width, mode);
+    layout.draw(font, canvas, x, y, fg, bg)
+}
+
+
+#[cfg(test)]
+mod ellipsis_tests {
+    use super::*;
+    use crate::FONT_CJK_15_4BPP;
+    use crate::pixel::Rgb565;
+    use crate::surface::StripBuffer;
+
+    #[test]
+    fn ellipsis_fits_and_truncates_modes() {
+        // 1. Full text fits without truncation.
+        let full = "Hello";
+        let (full_w, _) = FONT_5X7.measure_line(full);
+        for mode in [EllipsisMode::End, EllipsisMode::Start, EllipsisMode::Middle] {
+            let layout = layout_text_ellipsis(&FONT_5X7, full, full_w, mode);
+            assert_eq!(layout.prefix, full);
+            assert_eq!(layout.ellipsis, "");
+            assert_eq!(layout.suffix, "");
+            assert_eq!(layout.width, full_w);
+            assert!(!layout.truncated);
+        }
+
+        // 2. Truncation with Font5x7 falls back to ASCII "...".
+        let text = "ABCDEFGHIJ";
+        let max_w = 6 * 6; // 36 px -> 6 ASCII chars
+        let end = layout_text_ellipsis(&FONT_5X7, text, max_w, EllipsisMode::End);
+        assert!(end.truncated);
+        assert_eq!(end.ellipsis, "...");
+        assert_eq!(end.prefix, "ABC");
+        assert_eq!(end.suffix, "");
+        assert!(end.width <= max_w);
+
+        let start = layout_text_ellipsis(&FONT_5X7, text, max_w, EllipsisMode::Start);
+        assert!(start.truncated);
+        assert_eq!(start.ellipsis, "...");
+        assert_eq!(start.prefix, "");
+        assert_eq!(start.suffix, "HIJ");
+        assert!(start.width <= max_w);
+
+        let mid = layout_text_ellipsis(&FONT_5X7, text, max_w, EllipsisMode::Middle);
+        assert!(mid.truncated);
+        assert_eq!(mid.ellipsis, "...");
+        assert_eq!(mid.prefix, "A");
+        assert_eq!(mid.suffix, "IJ");
+        assert!(mid.width <= max_w);
+    }
+
+    #[test]
+    fn ellipsis_cjk_mixed_path_and_narrow_widths() {
+        let mixed = "设置 Wi-Fi 网络连接";
+        let max_w = 96;
+        for mode in [EllipsisMode::End, EllipsisMode::Start, EllipsisMode::Middle] {
+            let layout = layout_text_ellipsis(&FONT_CJK_15_4BPP, mixed, max_w, mode);
+            assert!(layout.truncated);
+            assert!(layout.width <= max_w, "mode={mode:?} width={} > {max_w}", layout.width);
+            assert!(mixed.starts_with(layout.prefix));
+            assert!(mixed.ends_with(layout.suffix));
+        }
+
+        // Path tail preserved in Start and Middle modes.
+        let path = "/home/user/projects/mio/main.rs";
+        let path_w = 18 * 6;
+        let start = layout_text_ellipsis(&FONT_5X7, path, path_w, EllipsisMode::Start);
+        assert!(start.truncated);
+        assert!(start.suffix.ends_with("main.rs"));
+        assert!(start.width <= path_w);
+
+        let mid = layout_text_ellipsis(&FONT_5X7, path, path_w, EllipsisMode::Middle);
+        assert!(mid.truncated);
+        assert!(mid.prefix.starts_with("/home"));
+        assert!(mid.suffix.ends_with("main.rs"));
+        assert!(mid.width <= path_w);
+
+        // Extreme narrow widths never panic or exceed max_width.
+        for narrow in [-5, 0, 1, 5, 12, 17] {
+            let l = layout_text_ellipsis(&FONT_5X7, "Hello", narrow, EllipsisMode::End);
+            assert!(l.width <= narrow.max(0));
+            assert!(l.truncated);
+        }
+
+        // Empty text.
+        let empty = layout_text_ellipsis(&FONT_5X7, "", 0, EllipsisMode::End);
+        assert_eq!(empty.width, 0);
+        assert!(!empty.truncated);
+    }
+
+    #[test]
+    fn ellipsis_combining_marks_and_draw_bounds() {
+        let combined = "e\u{0301}x\u{0301}yz";
+        let (char_w, _) = FONT_5X7.measure_line("a");
+        // Allow enough room for "..." + 2 advances: must not leave a dangling combining mark.
+        let end = layout_text_ellipsis(&FONT_5X7, combined, char_w * 5, EllipsisMode::End);
+        assert!(end.width <= char_w * 5);
+        assert!(!end.prefix.ends_with('\u{0301}') || end.prefix.is_empty());
+
+        let start = layout_text_ellipsis(&FONT_5X7, combined, char_w * 5, EllipsisMode::Start);
+        assert!(start.width <= char_w * 5);
+        if let Some(first) = start.suffix.chars().next() {
+            assert!(!is_combining_mark(first));
+        }
+
+        // Verify draw_text_ellipsis never reports width > max_width.
+        let mut buf = [Rgb565(0); 80 * 24];
+        let mut strip = StripBuffer::new(IRect::new(0, 0, 80, 24), &mut buf).unwrap();
+        let rect = draw_text_ellipsis(
+            &FONT_CJK_15_4BPP,
+            &mut strip,
+            0,
+            0,
+            60,
+            "设置 Wi-Fi 网络连接",
+            EllipsisMode::Middle,
+            Color::rgb(255, 255, 255),
+            None,
+        );
+        assert!(rect.width() <= 60, "drawn width {} > 60", rect.width());
     }
 }
