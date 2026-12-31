@@ -301,3 +301,6 @@ pub mod breadcrumb;
 pub use breadcrumb::{
     BreadcrumbNav, BreadcrumbView, ConfirmChoice, CrumbItem, LeaveGuard, NavOutcome,
 };
+
+pub mod time_editor;
+pub use time_editor::{InvalidDigit, TimeBounds, TimeEditor, TimeSegment, TimeValue};
