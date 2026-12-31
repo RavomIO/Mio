@@ -660,6 +660,189 @@ impl Canvas for MonoPageBuffer<'_> {
 ///
 /// Used by animated reveals (`collapsible`, `accordion`) and pixel-gliding viewports (`list_smooth`)
 /// so partially revealed children never bleed outside their animated clip box.
+/// Pixel outset (expansion) applied to a widget's bounds for decorative layers
+/// such as focus rings, shadows, or calibration ticks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct DrawOutset {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl DrawOutset {
+    /// Zero outset on all four sides.
+    pub const ZERO: Self = Self {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+
+    /// Uniform outset on all four sides (negative values clamped to `0`).
+    #[inline]
+    pub const fn uniform(px: i32) -> Self {
+        let px = if px < 0 { 0 } else { px };
+        Self {
+            left: px,
+            top: px,
+            right: px,
+            bottom: px,
+        }
+    }
+
+    /// Expands `rect` outward by this outset using saturating arithmetic.
+    /// Empty rectangles remain empty.
+    #[inline]
+    pub const fn expand(self, rect: IRect) -> IRect {
+        if rect.is_empty() {
+            return rect;
+        }
+        let left = if self.left < 0 { 0 } else { self.left };
+        let top = if self.top < 0 { 0 } else { self.top };
+        let right = if self.right < 0 { 0 } else { self.right };
+        let bottom = if self.bottom < 0 { 0 } else { self.bottom };
+        IRect {
+            x0: rect.x0.saturating_sub(left),
+            y0: rect.y0.saturating_sub(top),
+            x1: rect.x1.saturating_add(right),
+            y1: rect.y1.saturating_add(bottom),
+        }
+    }
+}
+
+/// Configuration for layered decorative drawing around a widget's content bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct DrawLayerConfig {
+    /// Whether the widget (and its decorations) are visible.
+    pub visible: bool,
+    /// Whether background/foreground decorations are enabled.
+    pub decorate: bool,
+    /// Outset applied to `bounds` for decoration clipping and damage calculation.
+    pub outset: DrawOutset,
+}
+
+impl Default for DrawLayerConfig {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            visible: true,
+            decorate: true,
+            outset: DrawOutset::ZERO,
+        }
+    }
+}
+
+impl DrawLayerConfig {
+    /// Creates a new layered draw configuration.
+    #[inline]
+    pub const fn new(visible: bool, decorate: bool, outset: DrawOutset) -> Self {
+        Self {
+            visible,
+            decorate,
+            outset,
+        }
+    }
+
+    /// Effective visual and damage bounds for this configuration.
+    ///
+    /// Returns [`IRect::EMPTY`] when hidden or `bounds` is empty, `bounds` when
+    /// decorations are disabled, and `outset.expand(bounds)` when both visible
+    /// and decorated.
+    #[inline]
+    pub const fn damage_bounds(self, bounds: IRect) -> IRect {
+        if !self.visible || bounds.is_empty() {
+            IRect::EMPTY
+        } else if self.decorate {
+            self.outset.expand(bounds)
+        } else {
+            bounds
+        }
+    }
+}
+
+/// Draws `behind`, then `content` (exactly once), then `foreground` around `bounds`.
+///
+/// - `behind` and `foreground` are clipped to `config.outset.expand(bounds)` intersected
+///   with `canvas.clip_rect()`.
+/// - `content` is clipped to `bounds` intersected with `canvas.clip_rect()`.
+/// - Decoration closures only receive a [`ClippedCanvas`] and the clip rect, so they
+///   cannot re-consume input events.
+/// - Returns the effective damage bounds ([`DrawLayerConfig::damage_bounds`]).
+pub fn draw_with_layers<C, B, F, G>(
+    canvas: &mut C,
+    bounds: IRect,
+    config: DrawLayerConfig,
+    behind: B,
+    content: F,
+    foreground: G,
+) -> IRect
+where
+    C: Canvas + ?Sized,
+    B: FnOnce(&mut ClippedCanvas<'_, C>, IRect),
+    F: FnOnce(&mut ClippedCanvas<'_, C>, IRect),
+    G: FnOnce(&mut ClippedCanvas<'_, C>, IRect),
+{
+    if !config.visible || bounds.is_empty() {
+        return IRect::EMPTY;
+    }
+
+    let decor_bounds = config.damage_bounds(bounds);
+    if config.decorate {
+        let mut bg_canvas = ClippedCanvas::new(canvas, decor_bounds);
+        behind(&mut bg_canvas, decor_bounds);
+    }
+
+    {
+        let mut content_canvas = ClippedCanvas::new(canvas, bounds);
+        content(&mut content_canvas, bounds);
+    }
+
+    if config.decorate {
+        let mut fg_canvas = ClippedCanvas::new(canvas, decor_bounds);
+        foreground(&mut fg_canvas, decor_bounds);
+    }
+
+    decor_bounds
+}
+
+/// Draws `behind` before `content` (exactly once), with `behind` clipped to the
+/// outset bounds and `content` clipped to `bounds`.
+#[inline]
+pub fn draw_behind<C, B, F>(
+    canvas: &mut C,
+    bounds: IRect,
+    config: DrawLayerConfig,
+    behind: B,
+    content: F,
+) -> IRect
+where
+    C: Canvas + ?Sized,
+    B: FnOnce(&mut ClippedCanvas<'_, C>, IRect),
+    F: FnOnce(&mut ClippedCanvas<'_, C>, IRect),
+{
+    draw_with_layers(canvas, bounds, config, behind, content, |_, _| {})
+}
+
+/// Draws `content` (exactly once), then `foreground` clipped to the outset bounds.
+#[inline]
+pub fn draw_foreground<C, F, G>(
+    canvas: &mut C,
+    bounds: IRect,
+    config: DrawLayerConfig,
+    content: F,
+    foreground: G,
+) -> IRect
+where
+    C: Canvas + ?Sized,
+    F: FnOnce(&mut ClippedCanvas<'_, C>, IRect),
+    G: FnOnce(&mut ClippedCanvas<'_, C>, IRect),
+{
+    draw_with_layers(canvas, bounds, config, |_, _| {}, content, foreground)
+}
+
 pub struct ClippedCanvas<'a, C: Canvas + ?Sized> {
     inner: &'a mut C,
     clip: IRect,
@@ -1279,5 +1462,190 @@ mod mask_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn draw_layers_strip_matches_full_frame() {
+        const W: usize = 32;
+        const H: usize = 24;
+        let full_rect = IRect::new(0, 0, W as i32, H as i32);
+        let btn_bounds = IRect::new(8, 6, 16, 10);
+        let config = DrawLayerConfig::new(true, true, DrawOutset::uniform(3));
+
+        let bg_color = Color::rgb(0x10, 0x18, 0x20);
+        let hatch_color = Color::rgb(0x40, 0x60, 0x80);
+        let btn_fill = Color::rgb(0x30, 0x90, 0xE0);
+        let tick_color = Color::rgb(0xFF, 0xD0, 0x00);
+
+        let draw_button = |canvas: &mut StripBuffer<'_, crate::Rgb565>| {
+            canvas.clear(bg_color);
+            let dmg = draw_with_layers(
+                canvas,
+                btn_bounds,
+                config,
+                |c, r| {
+                    // Background hatch pattern inside expanded outset bounds.
+                    for y in r.y0..r.y1 {
+                        for x in r.x0..r.x1 {
+                            if (x + y) % 2 == 0 {
+                                c.set_pixel(x, y, hatch_color);
+                            }
+                        }
+                    }
+                },
+                |c, r| {
+                    // Button body clipped strictly to btn_bounds.
+                    c.fill_rect(r, btn_fill);
+                    // Intentional out-of-bounds attempt must be clipped away.
+                    c.set_pixel(r.x0 - 1, r.y0, tick_color);
+                },
+                |c, r| {
+                    // Foreground calibration ticks extending into outset margin.
+                    c.draw_vline(btn_bounds.x0 + 4, r.y0, 3, tick_color);
+                    c.draw_vline(btn_bounds.x0 + 12, r.y1 - 3, 3, tick_color);
+                },
+            );
+            assert_eq!(dmg, config.damage_bounds(btn_bounds));
+        };
+
+        let mut full_buf = [crate::Rgb565(0); W * H];
+        let mut full_surface = StripBuffer::new(full_rect, &mut full_buf).unwrap();
+        draw_button(&mut full_surface);
+
+        // Render into horizontal strips of height 5 and compare pixel-for-pixel.
+        let mut strip_composite = [crate::Rgb565(0); W * H];
+        let mut strip_y = 0i32;
+        while strip_y < H as i32 {
+            let strip_h = (H as i32 - strip_y).min(5);
+            let strip_rect = IRect::new(0, strip_y, W as i32, strip_h);
+            let mut strip_buf = [crate::Rgb565(0); W * 5];
+            let mut strip = StripBuffer::new(strip_rect, &mut strip_buf[..W * strip_h as usize])
+                .unwrap();
+            draw_button(&mut strip);
+            let dst_start = strip_y as usize * W;
+            let len = strip_h as usize * W;
+            strip_composite[dst_start..dst_start + len].copy_from_slice(&strip_buf[..len]);
+            strip_y += strip_h;
+        }
+
+        assert_eq!(strip_composite, full_buf);
+        // Verify content out-of-bounds pixel was clipped by btn_bounds.
+        let leaked = full_buf[(btn_bounds.y0 as usize) * W + (btn_bounds.x0 as usize - 1)];
+        assert_ne!(leaked, crate::Rgb565::from_color(tick_color));
+    }
+
+    #[test]
+    fn draw_layers_order_visibility_disable_and_erase() {
+        use core::cell::RefCell;
+
+        const W: usize = 24;
+        const H: usize = 24;
+        let full_rect = IRect::new(0, 0, W as i32, H as i32);
+        let bounds = IRect::new(6, 6, 12, 12);
+        let bg = Color::rgb(0, 0, 0);
+        let outer_cfg = DrawLayerConfig::new(true, true, DrawOutset::uniform(4));
+        let inner_cfg = DrawLayerConfig::new(true, true, DrawOutset::uniform(2));
+
+        // 1. Nested order + content executed exactly once.
+        let trace = RefCell::new(([0u8; 5], 0usize));
+        let push = |v: u8| {
+            let mut t = trace.borrow_mut();
+            let idx = t.1;
+            t.0[idx] = v;
+            t.1 += 1;
+        };
+        let mut content_calls = 0usize;
+        let mut buf = [crate::Rgb565(0); W * H];
+        let outer_ring_px = (outer_cfg.damage_bounds(bounds).y0 as usize) * W
+            + (outer_cfg.damage_bounds(bounds).x0 as usize);
+
+        {
+            let mut surface = StripBuffer::new(full_rect, &mut buf).unwrap();
+            surface.clear(bg);
+
+            draw_with_layers(
+                &mut surface,
+                bounds,
+                outer_cfg,
+                |_c, _r| push(1),
+                |c, r| {
+                    draw_with_layers(
+                        c,
+                        r,
+                        inner_cfg,
+                        |_c2, _r2| push(2),
+                        |c2, r2| {
+                            push(3);
+                            content_calls += 1;
+                            c2.fill_rect(r2, Color::rgb(0xFF, 0xFF, 0xFF));
+                        },
+                        |_c2, _r2| push(4),
+                    );
+                },
+                |c, r| {
+                    push(5);
+                    // Outer foreground ring outside `bounds`.
+                    c.stroke_rect(r, 1, Color::rgb(0xFF, 0x00, 0x00));
+                },
+            );
+        }
+        assert_eq!(trace.into_inner().0, [1, 2, 3, 4, 5]);
+        assert_eq!(content_calls, 1);
+        assert_eq!(
+            buf[outer_ring_px],
+            crate::Rgb565::from_color(Color::rgb(0xFF, 0x00, 0x00))
+        );
+
+        // 2. Hidden draws nothing and returns EMPTY.
+        let hidden_cfg = DrawLayerConfig::new(false, true, DrawOutset::uniform(4));
+        let mut hidden_behind = false;
+        let mut hidden_content = false;
+        let mut hidden_fg = false;
+        let hidden_dmg = {
+            let mut surface = StripBuffer::new(full_rect, &mut buf).unwrap();
+            draw_with_layers(
+                &mut surface,
+                bounds,
+                hidden_cfg,
+                |_, _| hidden_behind = true,
+                |_, _| hidden_content = true,
+                |_, _| hidden_fg = true,
+            )
+        };
+        assert_eq!(hidden_dmg, IRect::EMPTY);
+        assert!(!hidden_behind && !hidden_content && !hidden_fg);
+
+        // 3. Disabled decoration skips behind/foreground and returns unexpanded bounds.
+        let disabled_cfg = DrawLayerConfig::new(true, false, DrawOutset::uniform(4));
+        let mut disabled_behind = false;
+        let mut disabled_fg = false;
+        let mut disabled_content_calls = 0usize;
+        let prev_dmg = outer_cfg.damage_bounds(bounds);
+        let next_dmg = disabled_cfg.damage_bounds(bounds);
+        let erase_dmg = prev_dmg.union(next_dmg);
+        assert_eq!(erase_dmg, prev_dmg);
+
+        // Redraw the union damage region to erase previous outset decoration.
+        let returned_dmg = {
+            let mut surface = StripBuffer::new(full_rect, &mut buf).unwrap();
+            let mut erase_canvas = ClippedCanvas::new(&mut surface, erase_dmg);
+            erase_canvas.clear(bg);
+            draw_with_layers(
+                &mut erase_canvas,
+                bounds,
+                disabled_cfg,
+                |_, _| disabled_behind = true,
+                |c, r| {
+                    disabled_content_calls += 1;
+                    c.fill_rect(r, Color::rgb(0x00, 0xFF, 0x00));
+                },
+                |_, _| disabled_fg = true,
+            )
+        };
+        assert_eq!(returned_dmg, bounds);
+        assert!(!disabled_behind && !disabled_fg);
+        assert_eq!(disabled_content_calls, 1);
+        // Outset ring must now be erased back to background.
+        assert_eq!(buf[outer_ring_px], crate::Rgb565::from_color(bg));
     }
 }
