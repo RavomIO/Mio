@@ -21,6 +21,7 @@ pub mod render;
 pub mod surface;
 pub mod text;
 pub mod tier;
+pub mod time_editor;
 pub mod ui;
 
 pub use accel::{
@@ -62,6 +63,7 @@ pub use tier::{
     AccelDmaBackend, BudgetError, LowRamMonoPageBackend, LowRamStripBackend, RenderBackend,
     RenderProfile, RenderTier, TierFrameStats,
 };
+pub use time_editor::{InvalidDigit, TimeBounds, TimeEditor, TimeSegment, TimeValue};
 pub use ui::{App, Axis, ButtonVariant, DialogAction, Input, Response, StatusState, Style, Theme, Tone, Ui};
 
 /// Physical pixel bounds, exclusive right and bottom.
