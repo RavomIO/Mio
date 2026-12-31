@@ -378,3 +378,59 @@ fn raster_fade_strip_pipeline_reverses_and_settles_cleanly() {
     fade.line(0, 0, &mut settled);
     assert_eq!(settled, [color_a; 8]);
 }
+
+#[test]
+fn log_follow_state_tracks_tail_protects_history_and_handles_eviction() {
+    use mio_embedded::LogFollowState;
+
+    let mut state = LogFollowState::new(5);
+    assert!(state.following());
+    assert_eq!(state.scroll_offset(), 0);
+    assert_eq!(state.unread_count(), 0);
+
+    // Continuous append while following stays anchored to the tail.
+    state.sync(3, 0);
+    assert_eq!(state.scroll_offset(), 0);
+    assert_eq!(state.unread_count(), 0);
+
+    state.sync(10, 0);
+    assert!(state.following());
+    assert_eq!(state.scroll_offset(), 5);
+    assert_eq!(state.unread_count(), 0);
+
+    // Scrolling up immediately pauses following.
+    state.scroll_by(-2);
+    assert!(!state.following());
+    assert_eq!(state.scroll_offset(), 3);
+    assert_eq!(state.unread_count(), 0);
+
+    // Appending while browsing history preserves viewport and counts unread rows.
+    state.sync(13, 0);
+    assert!(!state.following());
+    assert_eq!(state.scroll_offset(), 3);
+    assert_eq!(state.unread_count(), 3);
+
+    // Ring-buffer eviction keeps viewport anchored to the same rows when possible.
+    state.sync(13, 2);
+    assert!(!state.following());
+    assert_eq!(state.scroll_offset(), 1);
+    assert_eq!(state.unread_count(), 5);
+
+    // Evicting past the top row clamps safely to 0 without losing validity.
+    state.sync(13, 5);
+    assert!(!state.following());
+    assert_eq!(state.scroll_offset(), 0);
+    assert_eq!(state.unread_count(), 8);
+
+    // Explicit jump to bottom resumes following and clears unread count.
+    state.jump_to_bottom();
+    assert!(state.following());
+    assert_eq!(state.scroll_offset(), 8);
+    assert_eq!(state.unread_count(), 0);
+
+    // Shrinking buffer clamps scroll_offset cleanly.
+    state.sync(4, 9);
+    assert!(state.following());
+    assert_eq!(state.scroll_offset(), 0);
+    assert_eq!(state.unread_count(), 0);
+}

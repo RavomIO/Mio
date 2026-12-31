@@ -344,3 +344,8 @@ pub use ui::{
     App, Axis, ButtonVariant, DialogAction, Input, Response, SortDirection, StatusState, Style,
     TableColumn, TableDataSource, TableOutput, TableSort, TableState, Theme, Tone, Ui,
 };
+
+pub use ui::{
+    App, Axis, ButtonVariant, DialogAction, Input, LogFollowState, Response, StatusState, Style,
+    Theme, Tone, Ui,
+};
