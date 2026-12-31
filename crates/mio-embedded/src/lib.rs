@@ -18,6 +18,7 @@ pub mod os;
 pub mod pal;
 pub mod pixel;
 pub mod render;
+pub mod scroll;
 pub mod surface;
 pub mod text;
 pub mod tier;
@@ -56,6 +57,7 @@ pub use pal::{
 };
 pub use pixel::{Color, Mono1, Pixel, Rgb565, Xrgb8888};
 pub use render::{DisplaySink, FrameStats, MonoPageSink, render_mono_pages, render_strips};
+pub use scroll::{ScrollViewport, scroll_into_view_offset};
 pub use surface::{Canvas, ClippedCanvas, MonoPageBuffer, StripBuffer};
 pub use text::FixedText;
 pub use tier::{
