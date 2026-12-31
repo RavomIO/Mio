@@ -554,6 +554,33 @@ impl<P: Pixel> Canvas for StripBuffer<'_, P> {
     }
 }
 
+/// Quantization mode for 1-bit [`MonoPageBuffer`] surfaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum MonoDitherMode {
+    /// Legacy hard threshold: `color.luma() >= 128` and `alpha >= 112`.
+    #[default]
+    Threshold,
+    /// Stable screen-space 4×4 Bayer ordered dithering keyed by absolute `(x, y)`.
+    Bayer4x4,
+}
+
+const BAYER_4X4: [[u8; 4]; 4] = [
+    [0, 8, 2, 10],
+    [12, 4, 14, 6],
+    [3, 11, 1, 9],
+    [15, 7, 13, 5],
+];
+
+/// Returns the 8-bit threshold (`8, 24, ..., 248`) for absolute screen coordinate `(x, y)`.
+///
+/// Using `x & 3` / `y & 3` wraps consistently across negative coordinates in two's complement
+/// and ensures `0` is always off and `255` is always on.
+#[inline]
+pub const fn bayer4x4_threshold(x: i32, y: i32) -> u8 {
+    (BAYER_4X4[(y & 3) as usize][(x & 3) as usize] << 4) + 8
+}
+
 /// u8g2 / SSD1306-compatible 1-bit vertical-byte page buffer.
 ///
 /// Each byte encodes 8 vertical pixels (`bit 0` = `y0`, `bit 7` = `y0 + 7`).
@@ -562,6 +589,7 @@ pub struct MonoPageBuffer<'a> {
     page: u8,
     rect: IRect,
     bytes: &'a mut [u8],
+    dither: MonoDitherMode,
 }
 
 impl<'a> MonoPageBuffer<'a> {
@@ -580,7 +608,27 @@ impl<'a> MonoPageBuffer<'a> {
             page,
             rect,
             bytes: &mut buf[..w],
+            dither: MonoDitherMode::Threshold,
         })
+    }
+
+    /// Returns a builder-configured buffer using the given quantization mode.
+    #[inline]
+    pub fn with_dither(mut self, mode: MonoDitherMode) -> Self {
+        self.dither = mode;
+        self
+    }
+
+    /// Updates the quantization mode for subsequent draw calls.
+    #[inline]
+    pub fn set_dither(&mut self, mode: MonoDitherMode) {
+        self.dither = mode;
+    }
+
+    /// Current quantization mode.
+    #[inline]
+    pub fn dither(&self) -> MonoDitherMode {
+        self.dither
     }
 
     /// Page index (`0..=7` for 64px tall OLEDs).
@@ -600,6 +648,14 @@ impl<'a> MonoPageBuffer<'a> {
     pub fn bytes(&self) -> &[u8] {
         self.bytes
     }
+
+    #[inline]
+    fn pixel_on(&self, x: i32, y: i32, luma: u8) -> bool {
+        match self.dither {
+            MonoDitherMode::Threshold => luma >= 128,
+            MonoDitherMode::Bayer4x4 => luma >= bayer4x4_threshold(x, y),
+        }
+    }
 }
 
 impl Canvas for MonoPageBuffer<'_> {
@@ -610,14 +666,21 @@ impl Canvas for MonoPageBuffer<'_> {
 
     #[inline]
     fn clear(&mut self, color: Color) {
-        let on = color.to_mono1().0;
-        let fill_byte = if on {
-            let h = self.rect.height() as u32;
-            if h >= 8 { 0xFF } else { ((1u16 << h) - 1) as u8 }
-        } else {
-            0x00
-        };
-        self.bytes.fill(fill_byte);
+        match self.dither {
+            MonoDitherMode::Threshold => {
+                let on = color.to_mono1().0;
+                let fill_byte = if on {
+                    let h = self.rect.height() as u32;
+                    if h >= 8 { 0xFF } else { ((1u16 << h) - 1) as u8 }
+                } else {
+                    0x00
+                };
+                self.bytes.fill(fill_byte);
+            }
+            MonoDitherMode::Bayer4x4 => {
+                self.fill_rect(self.rect, color);
+            }
+        }
     }
 
     #[inline]
@@ -627,10 +690,21 @@ impl Canvas for MonoPageBuffer<'_> {
         }
         let col = (x - self.rect.x0) as usize;
         let bit = 1u8 << ((y - self.rect.y0) as u8);
-        if color.to_mono1().0 {
+        if self.pixel_on(x, y, color.luma()) {
             self.bytes[col] |= bit;
         } else {
             self.bytes[col] &= !bit;
+        }
+    }
+
+    #[inline]
+    fn blend_pixel(&mut self, x: i32, y: i32, fg: Color, alpha: u8) {
+        let pass = match self.dither {
+            MonoDitherMode::Threshold => alpha >= 112,
+            MonoDitherMode::Bayer4x4 => alpha >= bayer4x4_threshold(x, y),
+        };
+        if pass {
+            self.set_pixel(x, y, fg);
         }
     }
 
@@ -639,18 +713,36 @@ impl Canvas for MonoPageBuffer<'_> {
         if clipped.is_empty() {
             return;
         }
-        let y_start = (clipped.y0 - self.rect.y0) as u32;
-        let y_len = clipped.height() as u32;
-        let mask = (((1u16 << y_len) - 1) << y_start) as u8;
-        let x_start = (clipped.x0 - self.rect.x0) as usize;
-        let x_end = (clipped.x1 - self.rect.x0) as usize;
-        if color.to_mono1().0 {
-            for b in &mut self.bytes[x_start..x_end] {
-                *b |= mask;
+        match self.dither {
+            MonoDitherMode::Threshold => {
+                let y_start = (clipped.y0 - self.rect.y0) as u32;
+                let y_len = clipped.height() as u32;
+                let mask = (((1u16 << y_len) - 1) << y_start) as u8;
+                let x_start = (clipped.x0 - self.rect.x0) as usize;
+                let x_end = (clipped.x1 - self.rect.x0) as usize;
+                if color.to_mono1().0 {
+                    for b in &mut self.bytes[x_start..x_end] {
+                        *b |= mask;
+                    }
+                } else {
+                    for b in &mut self.bytes[x_start..x_end] {
+                        *b &= !mask;
+                    }
+                }
             }
-        } else {
-            for b in &mut self.bytes[x_start..x_end] {
-                *b &= !mask;
+            MonoDitherMode::Bayer4x4 => {
+                let luma = color.luma();
+                for x in clipped.x0..clipped.x1 {
+                    let col = (x - self.rect.x0) as usize;
+                    for y in clipped.y0..clipped.y1 {
+                        let bit = 1u8 << ((y - self.rect.y0) as u8);
+                        if luma >= bayer4x4_threshold(x, y) {
+                            self.bytes[col] |= bit;
+                        } else {
+                            self.bytes[col] &= !bit;
+                        }
+                    }
+                }
             }
         }
     }
@@ -1277,6 +1369,104 @@ mod mask_tests {
                     &ref_buf[..count],
                     "blit_2x trunc/oversize mismatch: origin=({ox},{oy}) len={len}"
                 );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod mono_dither_tests {
+    use super::*;
+
+    fn count_lit_4x4(buf: &[u8]) -> u32 {
+        buf[..4].iter().map(|b| (b & 0x0F).count_ones()).sum()
+    }
+
+    #[test]
+    fn bayer4x4_coverage_is_monotonic_across_gray_ramp() {
+        let mut prev = 0u32;
+        for gray in 0u8..=255 {
+            let mut raw = [0u8; 8];
+            let mut page = MonoPageBuffer::new(0, IRect::new(0, 0, 4, 4), &mut raw)
+                .unwrap()
+                .with_dither(MonoDitherMode::Bayer4x4);
+            page.clear(Color::rgb(gray, gray, gray));
+            let lit = count_lit_4x4(page.bytes());
+            assert!(
+                lit >= prev,
+                "coverage decreased at gray={gray}: {lit} < {prev}"
+            );
+            if gray == 0 {
+                assert_eq!(lit, 0);
+            }
+            if gray == 255 {
+                assert_eq!(lit, 16);
+            }
+            prev = lit;
+        }
+    }
+
+    #[test]
+    fn bayer4x4_tiled_matches_fullscreen_and_is_stable() {
+        let color = Color::rgb(96, 96, 96);
+        let mut full_raw = [0u8; 16];
+        {
+            let mut full = MonoPageBuffer::new(0, IRect::new(0, 0, 16, 8), &mut full_raw)
+                .unwrap()
+                .with_dither(MonoDitherMode::Bayer4x4);
+            full.fill_rect(IRect::new(0, 0, 16, 8), color);
+        }
+
+        // Render in odd-width tiles to prove screen-absolute coordinates are invariant.
+        let mut tiled_raw = [0u8; 16];
+        let tile_ranges = [(0, 5), (5, 11), (11, 16)];
+        for &(x0, x1) in &tile_ranges {
+            let mut tile_buf = [0u8; 8];
+            let mut tile =
+                MonoPageBuffer::new(0, IRect::new(x0, 0, x1 - x0, 8), &mut tile_buf)
+                    .unwrap()
+                    .with_dither(MonoDitherMode::Bayer4x4);
+            tile.fill_rect(IRect::new(0, 0, 16, 8), color);
+            tiled_raw[x0 as usize..x1 as usize].copy_from_slice(tile.bytes());
+        }
+        assert_eq!(tiled_raw, full_raw);
+
+        // Repeat draw produces identical output (no frame-index flicker).
+        let mut second_raw = [0u8; 16];
+        {
+            let mut second = MonoPageBuffer::new(0, IRect::new(0, 0, 16, 8), &mut second_raw)
+                .unwrap()
+                .with_dither(MonoDitherMode::Bayer4x4);
+            second.fill_rect(IRect::new(0, 0, 16, 8), color);
+        }
+        assert_eq!(second_raw, full_raw);
+    }
+
+    #[test]
+    fn default_threshold_mode_preserved_and_blend_dithers() {
+        let mut raw = [0u8; 4];
+        let mut page = MonoPageBuffer::new(0, IRect::new(0, 0, 4, 4), &mut raw).unwrap();
+        assert_eq!(page.dither(), MonoDitherMode::Threshold);
+        page.clear(Color::rgb(127, 127, 127));
+        assert_eq!(page.bytes(), &[0, 0, 0, 0]);
+        page.clear(Color::rgb(128, 128, 128));
+        assert_eq!(page.bytes(), &[0x0F, 0x0F, 0x0F, 0x0F]);
+
+        page.set_dither(MonoDitherMode::Bayer4x4);
+        page.clear(Color::BLACK);
+        for y in 0..4 {
+            for x in 0..4 {
+                page.blend_pixel(x, y, Color::WHITE, 128);
+            }
+        }
+        assert_eq!(count_lit_4x4(page.bytes()), 8);
+    }
+
+    #[test]
+    fn bayer4x4_threshold_wraps_negative_coordinates() {
+        for y in -8..0 {
+            for x in -8..0 {
+                assert_eq!(bayer4x4_threshold(x, y), bayer4x4_threshold(x + 8, y + 8));
             }
         }
     }
