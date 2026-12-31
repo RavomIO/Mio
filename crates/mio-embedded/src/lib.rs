@@ -21,6 +21,7 @@ pub mod render;
 pub mod surface;
 pub mod text;
 pub mod tier;
+pub mod touch_select;
 pub mod ui;
 
 pub use accel::{
@@ -61,6 +62,10 @@ pub use text::FixedText;
 pub use tier::{
     AccelDmaBackend, BudgetError, LowRamMonoPageBackend, LowRamStripBackend, RenderBackend,
     RenderProfile, RenderTier, TierFrameStats,
+};
+pub use touch_select::{
+    ActiveHandle, EditAction, EditMenuCaps, HandleGeometry, MAX_EDIT_ACTIONS, SelectionRange,
+    TouchSelectConfig, TouchSelectEvent, TouchSelectionState, snap_to_char_boundary,
 };
 pub use ui::{App, Axis, ButtonVariant, DialogAction, Input, Response, StatusState, Style, Theme, Tone, Ui};
 
