@@ -73,6 +73,73 @@ pub enum StatusState {
     Offline,
 }
 
+/// A single read-only key/value pair for [`Ui::description_list`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DescriptionItem<'a> {
+    pub label: &'a str,
+    pub value: &'a str,
+}
+
+impl<'a> DescriptionItem<'a> {
+    /// Creates a new key/value item.
+    #[inline]
+    pub const fn new(label: &'a str, value: &'a str) -> Self {
+        Self { label, value }
+    }
+}
+
+/// Layout orientation selected for a [`Ui::description_list`] group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum DescriptionOrientation {
+    /// Label and value side-by-side sharing a capped label column width.
+    Horizontal,
+    /// Label stacked above value when remaining width is insufficient.
+    Stacked,
+}
+
+/// Configuration for [`Ui::description_list`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DescriptionListOptions {
+    /// Maximum width (px) allocated to the shared label column in horizontal mode.
+    pub max_label_width: i32,
+    /// Minimum remaining width (px) required for the value column to stay horizontal.
+    /// If `available_width - label_width - column_gap < min_value_width`, the whole
+    /// group switches to [`DescriptionOrientation::Stacked`].
+    pub min_value_width: i32,
+    /// Horizontal gap (px) between label and value columns in horizontal mode.
+    pub column_gap: i32,
+    /// Vertical gap (px) between consecutive items.
+    pub row_gap: i32,
+    /// Vertical gap (px) between label and value when stacked.
+    pub stack_gap: i32,
+    /// Placeholder text rendered when an item's `value` is empty.
+    pub empty_placeholder: &'static str,
+}
+
+impl Default for DescriptionListOptions {
+    fn default() -> Self {
+        Self {
+            max_label_width: 96,
+            min_value_width: 48,
+            column_gap: 8,
+            row_gap: 4,
+            stack_gap: 2,
+            empty_placeholder: "-",
+        }
+    }
+}
+
+/// Layout result returned by [`Ui::description_list`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DescriptionListLayout {
+    pub rect: IRect,
+    pub orientation: DescriptionOrientation,
+    pub label_width: i32,
+    pub value_width: i32,
+    pub item_count: usize,
+}
+
 /// Result returned by [`Ui::dialog`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -751,6 +818,149 @@ impl<'a, C: Canvas + ?Sized> Ui<'a, C> {
         Response {
             rect,
             ..Response::default()
+        }
+    }
+
+    /// Renders a read-only adaptive key/value description list.
+    ///
+    /// Short labels in the same group share a capped width (`options.max_label_width`).
+    /// When the remaining width for values falls below `options.min_value_width`, the
+    /// entire group switches to [`DescriptionOrientation::Stacked`]. Read-only values
+    /// never allocate or consume input focus.
+    pub fn description_list(
+        &mut self,
+        items: &[DescriptionItem<'_>],
+        options: DescriptionListOptions,
+    ) -> DescriptionListLayout {
+        let avail_w = self.available_rect().width().max(0);
+        if items.is_empty() {
+            let rect = self.alloc_rect(avail_w, 0);
+            return DescriptionListLayout {
+                rect,
+                orientation: DescriptionOrientation::Stacked,
+                label_width: 0,
+                value_width: avail_w,
+                item_count: 0,
+            };
+        }
+
+        let max_label_cap = options.max_label_width.max(0);
+        let col_gap = options.column_gap.max(0);
+        let row_gap = options.row_gap.max(0);
+        let stack_gap = options.stack_gap.max(0);
+
+        let mut shared_label_w = 0i32;
+        for item in items {
+            let (lw, _) = self.font.measure_line(item.label);
+            if lw > shared_label_w {
+                shared_label_w = lw;
+            }
+        }
+        if shared_label_w > max_label_cap {
+            shared_label_w = max_label_cap;
+        }
+
+        let remaining_w = avail_w.saturating_sub(shared_label_w).saturating_sub(col_gap);
+        let (orientation, label_w, value_w) =
+            if avail_w > 0 && remaining_w >= options.min_value_width.max(0) {
+                (DescriptionOrientation::Horizontal, shared_label_w, remaining_w)
+            } else {
+                (DescriptionOrientation::Stacked, avail_w, avail_w)
+            };
+
+        let mut total_h = 0i32;
+        for (idx, item) in items.iter().enumerate() {
+            if idx > 0 {
+                total_h = total_h.saturating_add(row_gap);
+            }
+            let val_text = if item.value.is_empty() {
+                options.empty_placeholder
+            } else {
+                item.value
+            };
+            let (_, lh) = measure_text_wrapped(self.font, item.label, label_w.max(1));
+            let (_, vh) = measure_text_wrapped(self.font, val_text, value_w.max(1));
+            let item_h = match orientation {
+                DescriptionOrientation::Horizontal => lh.max(vh),
+                DescriptionOrientation::Stacked => lh.saturating_add(stack_gap).saturating_add(vh),
+            };
+            total_h = total_h.saturating_add(item_h);
+        }
+
+        let rect = self.alloc_rect(avail_w, total_h);
+        if !rect.intersect(self.canvas.clip_rect()).is_empty() {
+            let mut y = rect.y0;
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    y = y.saturating_add(row_gap);
+                }
+                let is_empty = item.value.is_empty();
+                let val_text = if is_empty {
+                    options.empty_placeholder
+                } else {
+                    item.value
+                };
+                let val_color = if is_empty {
+                    self.theme.muted_text
+                } else {
+                    self.theme.text
+                };
+                let (_, lh) = measure_text_wrapped(self.font, item.label, label_w.max(1));
+                let (_, vh) = measure_text_wrapped(self.font, val_text, value_w.max(1));
+                match orientation {
+                    DescriptionOrientation::Horizontal => {
+                        draw_text_wrapped(
+                            self.font,
+                            self.canvas,
+                            rect.x0,
+                            y,
+                            label_w.max(1),
+                            item.label,
+                            self.theme.muted_text,
+                        );
+                        draw_text_wrapped(
+                            self.font,
+                            self.canvas,
+                            rect.x0.saturating_add(label_w).saturating_add(col_gap),
+                            y,
+                            value_w.max(1),
+                            val_text,
+                            val_color,
+                        );
+                        y = y.saturating_add(lh.max(vh));
+                    }
+                    DescriptionOrientation::Stacked => {
+                        draw_text_wrapped(
+                            self.font,
+                            self.canvas,
+                            rect.x0,
+                            y,
+                            label_w.max(1),
+                            item.label,
+                            self.theme.muted_text,
+                        );
+                        let vy = y.saturating_add(lh).saturating_add(stack_gap);
+                        draw_text_wrapped(
+                            self.font,
+                            self.canvas,
+                            rect.x0,
+                            vy,
+                            value_w.max(1),
+                            val_text,
+                            val_color,
+                        );
+                        y = vy.saturating_add(vh);
+                    }
+                }
+            }
+        }
+
+        DescriptionListLayout {
+            rect,
+            orientation,
+            label_width: label_w,
+            value_width: value_w,
+            item_count: items.len(),
         }
     }
 
@@ -2837,4 +3047,87 @@ fn clip_text_px<'a>(font: &dyn TextFont, s: &'a str, max_px: i32) -> &'a str {
         w += adv;
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pixel::Rgb565;
+    use crate::surface::StripBuffer;
+
+    #[test]
+    fn description_list_horizontal_and_no_focus() {
+        let mut pixels = [Rgb565::BLACK; 240 * 80];
+        let screen = IRect::new(0, 0, 240, 80);
+        let mut strip = StripBuffer::new(screen, &mut pixels).unwrap();
+        let mut ui = Ui::new(&mut strip, screen, Theme::DARK, Input::default());
+        let opts = DescriptionListOptions::default();
+
+        let items = [
+            DescriptionItem::new("Name", "Arcraven Sensor Pro Max X1000"),
+            DescriptionItem::new("SN", ""),
+            DescriptionItem::new("FW", "v2.4.1\nbuild 2026-12-31"),
+        ];
+
+        let layout = ui.description_list(&items, opts);
+        assert_eq!(layout.orientation, DescriptionOrientation::Horizontal);
+        assert_eq!(layout.item_count, 3);
+        assert!(layout.label_width > 0 && layout.label_width <= opts.max_label_width);
+        assert_eq!(layout.label_width + opts.column_gap + layout.value_width, 240);
+        assert!(layout.rect.height() > 0);
+        assert_eq!(ui.focusable_count(), 0);
+    }
+
+    #[test]
+    fn description_list_stacks_on_narrow_screen() {
+        let mut pixels = [Rgb565::BLACK; 96 * 120];
+        let screen = IRect::new(0, 0, 96, 120);
+        let mut strip = StripBuffer::new(screen, &mut pixels).unwrap();
+        let mut ui = Ui::new(&mut strip, screen, Theme::DARK, Input::default());
+        let opts = DescriptionListOptions {
+            max_label_width: 60,
+            min_value_width: 48,
+            column_gap: 8,
+            ..DescriptionListOptions::default()
+        };
+
+        let items = [
+            DescriptionItem::new("Device Name", "LongSensorNode-A01"),
+            DescriptionItem::new("Note", ""),
+        ];
+
+        let layout = ui.description_list(&items, opts);
+        assert_eq!(layout.orientation, DescriptionOrientation::Stacked);
+        assert_eq!(layout.label_width, 96);
+        assert_eq!(layout.value_width, 96);
+        assert!(layout.rect.height() > 0);
+        assert_eq!(ui.focusable_count(), 0);
+    }
+
+    #[test]
+    fn description_list_short_value_update_does_not_reflow_other_group() {
+        let run = |val: &str| {
+            let mut pixels = [Rgb565::BLACK; 200 * 120];
+            let screen = IRect::new(0, 0, 200, 120);
+            let mut strip = StripBuffer::new(screen, &mut pixels).unwrap();
+            let mut ui = Ui::new(&mut strip, screen, Theme::DARK, Input::default());
+            let opts = DescriptionListOptions::default();
+
+            let g1 = ui.description_list(
+                &[DescriptionItem::new("Temp", val)],
+                opts,
+            );
+            let g2 = ui.description_list(
+                &[DescriptionItem::new("Model", "Mio-Node"), DescriptionItem::new("FW", "1.0")],
+                opts,
+            );
+            (g1, g2)
+        };
+
+        let (g1_a, g2_a) = run("22C");
+        let (g1_b, g2_b) = run("25C");
+        assert_eq!(g1_a.rect, g1_b.rect);
+        assert_eq!(g1_a.label_width, g1_b.label_width);
+        assert_eq!(g2_a, g2_b);
+    }
 }
