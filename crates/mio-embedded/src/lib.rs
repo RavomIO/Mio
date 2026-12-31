@@ -12,6 +12,7 @@ pub mod hal;
 pub mod icon;
 #[cfg(all(feature = "linux-fb", target_os = "linux"))]
 pub mod linux_fb;
+pub mod modifier;
 pub mod motion;
 #[cfg(feature = "os")]
 pub mod os;
@@ -43,6 +44,10 @@ pub use geometry::{Corners, Rect};
 pub use icon::{
     draw_icon, draw_icon_aa, draw_icon_rotated, draw_icon_rotated_aa, draw_shapes_rotated_aa,
     rasterize_icon_ssaa,
+};
+pub use modifier::{
+    Modifier, ModifierConstraints, ModifierError, ModifierLayout, expand_modifiers,
+    resolve_modifiers,
 };
 pub use motion::{
     AnimContext, AnimKey, Animator, CircularReveal, CircularTransition, CurtainTransition,
