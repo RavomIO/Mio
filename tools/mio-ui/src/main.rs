@@ -1,3 +1,4 @@
+mod atlas;
 mod check;
 mod project;
 mod terminal;
@@ -27,6 +28,7 @@ const AFTER_HELP: &str = "\
 
   资源烘焙
     mio-ui bake-icons --out <dir> <Icon:Size>...  使用 SSAA 预烘焙 8-bpp 图标掩码
+    mio-ui pack-atlas --manifest <file> --out <dir> [--json]  按引用组打包共享精灵图集与稳定清单
 
   桌面交互
     mio-ui preview               打开桌面模拟器窗口（需要图形会话，无需连接开发板）
@@ -91,6 +93,18 @@ enum Action {
         /// 图标规格列表，格式 `<IconName>:<Size>`（例如 `Bluetooth:18 ChevronUp:16`）
         #[arg(required = true)]
         specs: Vec<String>,
+    },
+    /// 按显式引用组将小图打包为确定性共享精灵图集与稳定清单
+    PackAtlas {
+        /// 输入清单 JSON 文件路径
+        #[arg(long)]
+        manifest: PathBuf,
+        /// 输出目录（不存在时自动创建）
+        #[arg(long)]
+        out: PathBuf,
+        /// 以 JSON 格式打印生成的图集清单
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -828,6 +842,11 @@ fn run_cli() -> Result<()> {
             gamma,
             specs,
         } => run_bake_icons(out, ss, gamma, specs),
+        Action::PackAtlas {
+            manifest,
+            out,
+            json,
+        } => atlas::run_pack_atlas(&manifest, &out, json),
     }
 }
 
