@@ -1,3 +1,4 @@
+mod codegen;
 mod contrast;
 mod angle_atlas;
 mod check;
