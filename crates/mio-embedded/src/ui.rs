@@ -4828,6 +4828,9 @@ mod tabs_layout_tests {
         // Empty or zero-width viewport is safe
         assert_eq!(compute_tab_layout(0, 0, 10, 40, 128), (0, 0, false));
         assert_eq!(compute_tab_layout(3, 1, 10, 40, 0), (0, 0, false));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
