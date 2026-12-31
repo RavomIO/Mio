@@ -3,8 +3,8 @@ use core::convert::Infallible;
 use mio_embedded::{
     AgentContext, AgentState, ButtonVariant, Canvas, Clock, Color, DamageList, EmbeddedPal,
     FixedText, GestureDirection, GestureKind, IRect, InputSource, InputTracker, MergedInput,
-    MonoPageSink, Pal, PalError, PalEvent, Rgb565, StripBuffer, Style, Theme, Tone, Ui,
-    VoiceIntent, render_mono_pages,
+    MergedInputPolicy, MonoPageSink, Pal, PalError, PalEvent, Rgb565, StripBuffer, Style, Theme,
+    Tone, Ui, VoiceIntent, render_mono_pages,
 };
 
 struct VecEvents {
@@ -686,4 +686,172 @@ fn os_pal_virtual_clock_drives_deterministic_multimodal_replay() {
             (1_032, 2, 0, true, AgentState::Speaking, None),
         ]
     );
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DummyInputError(&'static str);
+
+struct AlwaysOrErrInput {
+    event: Option<PalEvent>,
+    err: Option<DummyInputError>,
+}
+
+impl InputSource for AlwaysOrErrInput {
+    type Error = DummyInputError;
+
+    fn poll_event(&mut self) -> Result<Option<PalEvent>, Self::Error> {
+        if let Some(e) = self.err.take() {
+            return Err(e);
+        }
+        Ok(self.event)
+    }
+}
+
+#[test]
+fn merged_input_round_robin_and_quota_prevent_starvation() {
+    let p_ev = PalEvent::Adjust(1);
+    let s_ev = PalEvent::VoiceIntent {
+        intent: VoiceIntent::Confirm,
+        confidence: 99,
+    };
+
+    // RoundRobin: max wait rounds for either source is 1 when both are continuously ready.
+    let mut rr = MergedInput::with_policy(
+        AlwaysOrErrInput {
+            event: Some(p_ev),
+            err: None,
+        },
+        AlwaysOrErrInput {
+            event: Some(s_ev),
+            err: None,
+        },
+        MergedInputPolicy::RoundRobin,
+    );
+    assert_eq!(rr.policy(), MergedInputPolicy::RoundRobin);
+    let rr_seq: Vec<PalEvent> = (0..6).map(|_| rr.poll_event().unwrap().unwrap()).collect();
+    assert_eq!(rr_seq, vec![p_ev, s_ev, p_ev, s_ev, p_ev, s_ev]);
+
+    // PrimaryQuota(2): secondary waits at most 2 consecutive primary events.
+    let mut q2 = MergedInput::with_policy(
+        AlwaysOrErrInput {
+            event: Some(p_ev),
+            err: None,
+        },
+        AlwaysOrErrInput {
+            event: Some(s_ev),
+            err: None,
+        },
+        MergedInputPolicy::PrimaryQuota(2),
+    );
+    assert_eq!(q2.policy(), MergedInputPolicy::PrimaryQuota(2));
+    let q2_seq: Vec<PalEvent> = (0..6).map(|_| q2.poll_event().unwrap().unwrap()).collect();
+    assert_eq!(q2_seq, vec![p_ev, p_ev, s_ev, p_ev, p_ev, s_ev]);
+
+    // PrimaryQuota(0) is treated as PrimaryQuota(1).
+    let mut q0 = MergedInput::with_policy(
+        AlwaysOrErrInput {
+            event: Some(p_ev),
+            err: None,
+        },
+        AlwaysOrErrInput {
+            event: Some(s_ev),
+            err: None,
+        },
+        MergedInputPolicy::PrimaryQuota(0),
+    );
+    let q0_seq: Vec<PalEvent> = (0..4).map(|_| q0.poll_event().unwrap().unwrap()).collect();
+    assert_eq!(q0_seq, vec![p_ev, s_ev, p_ev, s_ev]);
+
+    // Default PrimaryFirst stays backward-compatible.
+    let mut pf = MergedInput::new(
+        AlwaysOrErrInput {
+            event: Some(p_ev),
+            err: None,
+        },
+        AlwaysOrErrInput {
+            event: Some(s_ev),
+            err: None,
+        },
+    );
+    assert_eq!(pf.policy(), MergedInputPolicy::PrimaryFirst);
+    let pf_seq: Vec<PalEvent> = (0..4).map(|_| pf.poll_event().unwrap().unwrap()).collect();
+    assert_eq!(pf_seq, vec![p_ev, p_ev, p_ev, p_ev]);
+}
+
+#[test]
+fn merged_input_handles_empty_sources_and_errors() {
+    let p_ev = PalEvent::Adjust(1);
+    let s_ev = PalEvent::Confirm;
+
+    // Both empty under RoundRobin and PrimaryQuota.
+    let mut empty_rr = MergedInput::with_policy(
+        AlwaysOrErrInput {
+            event: None,
+            err: None,
+        },
+        AlwaysOrErrInput {
+            event: None,
+            err: None,
+        },
+        MergedInputPolicy::RoundRobin,
+    );
+    assert_eq!(empty_rr.poll_event().unwrap(), None);
+
+    // Primary empty, secondary ready.
+    let mut only_sec = MergedInput::with_policy(
+        AlwaysOrErrInput {
+            event: None,
+            err: None,
+        },
+        AlwaysOrErrInput {
+            event: Some(s_ev),
+            err: None,
+        },
+        MergedInputPolicy::PrimaryQuota(2),
+    );
+    assert_eq!(only_sec.poll_event().unwrap(), Some(s_ev));
+
+    // Secondary empty, primary keeps delivering even after quota reached.
+    let mut only_pri = MergedInput::with_policy(
+        AlwaysOrErrInput {
+            event: Some(p_ev),
+            err: None,
+        },
+        AlwaysOrErrInput {
+            event: None,
+            err: None,
+        },
+        MergedInputPolicy::PrimaryQuota(1),
+    );
+    assert_eq!(only_pri.poll_event().unwrap(), Some(p_ev));
+    assert_eq!(only_pri.poll_event().unwrap(), Some(p_ev));
+
+    // Primary error propagates immediately.
+    let mut pri_err = MergedInput::with_policy(
+        AlwaysOrErrInput {
+            event: None,
+            err: Some(DummyInputError("pri")),
+        },
+        AlwaysOrErrInput {
+            event: Some(s_ev),
+            err: None,
+        },
+        MergedInputPolicy::RoundRobin,
+    );
+    assert_eq!(pri_err.poll_event(), Err(DummyInputError("pri")));
+
+    // Secondary error propagates when secondary is polled.
+    let mut sec_err = MergedInput::with_policy(
+        AlwaysOrErrInput {
+            event: Some(p_ev),
+            err: None,
+        },
+        AlwaysOrErrInput {
+            event: None,
+            err: Some(DummyInputError("sec")),
+        },
+        MergedInputPolicy::RoundRobin,
+    );
+    assert_eq!(sec_err.poll_event(), Ok(Some(p_ev)));
+    assert_eq!(sec_err.poll_event(), Err(DummyInputError("sec")));
 }

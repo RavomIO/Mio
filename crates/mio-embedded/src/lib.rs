@@ -82,7 +82,8 @@ pub use motion::{
 pub use overlay::{BackRequest, MAX_OVERLAYS, OverlayId, OverlayStack};
 pub use pal::{
     AgentContext, AgentState, Clock, EmbeddedPal, FrameInput, GestureDirection, GestureKind,
-    InputSource, InputTracker, MergedInput, NullInput, Pal, PalError, PalEvent, VoiceIntent,
+    InputSource, InputTracker, MergedInput, MergedInputPolicy, NullInput, Pal, PalError, PalEvent,
+    VoiceIntent,
 };
 pub use phase::{MeasureConstraints, MeasuredSize, PhaseDamage, PhaseFlags, PhaseNode, PhaseStats};
 pub use pixel::{Color, Mono1, Pixel, Rgb565, Xrgb8888};
