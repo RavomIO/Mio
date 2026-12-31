@@ -9,6 +9,15 @@
 //!   their bounding [`IRect`] to [`Animator::collect_damage`], and once [`Animator::is_animating`]
 //!   becomes `false`, bus traffic drops back to `0` bytes/frame.
 
+pub mod arclen;
+pub mod scroll;
+pub mod timeline;
+pub mod exit;
+pub mod vector;
+pub mod fsm;
+pub mod hero;
+pub mod snap;
+
 use crate::IRect;
 use crate::damage::DamageList;
 
