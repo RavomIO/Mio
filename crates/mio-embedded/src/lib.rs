@@ -36,8 +36,8 @@ pub use declarative::{
     UiNode, UiSpec, VisibilityMask,
 };
 pub use font::{
-    BitmapFont, FONT_5X7, Font5x7, PackedFont, PackedGlyph, TextFont, WrappedLineIter,
-    draw_text_line, draw_text_wrapped, is_cjk_breakable, measure_text_wrapped,
+    BitmapFont, FONT_5X7, Font5x7, GlyphCache, GlyphCacheStats, PackedFont, PackedGlyph, TextFont,
+    WrappedLineIter, draw_text_line, draw_text_wrapped, is_cjk_breakable, measure_text_wrapped,
 };
 pub use geometry::{Corners, Rect};
 pub use icon::{

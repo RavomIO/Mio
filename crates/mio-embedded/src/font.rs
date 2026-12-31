@@ -304,6 +304,142 @@ pub struct PackedFont {
     pub data: &'static [u8],
 }
 
+/// Hit/miss counters recorded by a caller-owned [`GlyphCache`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GlyphCacheStats {
+    /// Total number of lookup requests processed.
+    pub lookups: u32,
+    /// Number of lookups served from the cache without binary search.
+    pub hits: u32,
+    /// Number of lookups that fell through to binary search.
+    pub misses: u32,
+}
+
+impl GlyphCacheStats {
+    /// Returns the hit rate as an integer percentage (`0..=100`).
+    #[inline]
+    pub const fn hit_rate_pct(&self) -> u32 {
+        if self.lookups == 0 {
+            0
+        } else {
+            ((self.hits as u64 * 100) / self.lookups as u64) as u32
+        }
+    }
+}
+
+const GLYPH_CACHE_EMPTY_CH: u32 = u32::MAX;
+const GLYPH_CACHE_MISSING_IDX: u32 = u32::MAX;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GlyphCacheEntry {
+    font_ptr: usize,
+    ch: u32,
+    glyph_idx: u32,
+}
+
+impl GlyphCacheEntry {
+    const EMPTY: Self = Self {
+        font_ptr: 0,
+        ch: GLYPH_CACHE_EMPTY_CH,
+        glyph_idx: GLYPH_CACHE_MISSING_IDX,
+    };
+}
+
+/// Caller-owned, fixed-capacity, `#![no_std]` zero-heap direct-mapped cache for [`PackedFont::lookup`].
+///
+/// Entries are keyed by `(font.glyphs.as_ptr(), ch)`, so multiple [`PackedFont`] instances and
+/// missing-glyph fallbacks (negative cache entries) are strictly isolated with zero global state.
+#[derive(Debug, Clone, Copy)]
+pub struct GlyphCache<const N: usize> {
+    entries: [GlyphCacheEntry; N],
+    stats: GlyphCacheStats,
+}
+
+impl<const N: usize> GlyphCache<N> {
+    /// Creates an empty fixed-capacity glyph lookup cache.
+    pub const fn new() -> Self {
+        Self {
+            entries: [GlyphCacheEntry::EMPTY; N],
+            stats: GlyphCacheStats {
+                lookups: 0,
+                hits: 0,
+                misses: 0,
+            },
+        }
+    }
+
+    /// Clears all cached entries while preserving statistics.
+    pub fn clear(&mut self) {
+        self.entries = [GlyphCacheEntry::EMPTY; N];
+    }
+
+    /// Resets hit/miss/lookup counters to zero.
+    pub fn reset_stats(&mut self) {
+        self.stats = GlyphCacheStats::default();
+    }
+
+    /// Returns the accumulated lookup statistics.
+    #[inline]
+    pub const fn stats(&self) -> GlyphCacheStats {
+        self.stats
+    }
+
+    /// Returns the fixed slot capacity `N`.
+    #[inline]
+    pub const fn capacity(&self) -> usize {
+        N
+    }
+
+    /// Looks up `ch` in `font`, using the caller-owned cache when `N > 0`.
+    #[inline]
+    pub fn lookup(&mut self, font: &PackedFont, ch: char) -> Option<&'static PackedGlyph> {
+        let ch_u32 = ch as u32;
+        self.stats.lookups = self.stats.lookups.saturating_add(1);
+
+        if N == 0 {
+            self.stats.misses = self.stats.misses.saturating_add(1);
+            return font.lookup(ch);
+        }
+
+        let font_ptr = font.glyphs.as_ptr() as usize;
+        let slot = (ch_u32 as usize)
+            .wrapping_mul(31)
+            .wrapping_add(font_ptr >> 2)
+            % N;
+        let entry = self.entries[slot];
+        if entry.ch == ch_u32 && entry.font_ptr == font_ptr {
+            self.stats.hits = self.stats.hits.saturating_add(1);
+            return if entry.glyph_idx == GLYPH_CACHE_MISSING_IDX {
+                None
+            } else {
+                font.glyphs.get(entry.glyph_idx as usize)
+            };
+        }
+
+        self.stats.misses = self.stats.misses.saturating_add(1);
+        let idx = font
+            .glyphs
+            .binary_search_by_key(&ch_u32, |g| g.ch as u32)
+            .ok();
+        let glyph_idx = match idx {
+            Some(i) if i < GLYPH_CACHE_MISSING_IDX as usize => i as u32,
+            _ => GLYPH_CACHE_MISSING_IDX,
+        };
+        self.entries[slot] = GlyphCacheEntry {
+            font_ptr,
+            ch: ch_u32,
+            glyph_idx,
+        };
+        idx.map(|i| &font.glyphs[i])
+    }
+}
+
+impl<const N: usize> Default for GlyphCache<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl PackedFont {
     /// Looks up `ch` via `O(log N)` binary search.
     #[inline]
@@ -312,6 +448,16 @@ impl PackedFont {
             .binary_search_by_key(&(ch as u32), |g| g.ch as u32)
             .ok()
             .map(|idx| &self.glyphs[idx])
+    }
+
+    /// Looks up `ch` using a caller-owned fixed-capacity [`GlyphCache`].
+    #[inline]
+    pub fn lookup_cached<const N: usize>(
+        &self,
+        cache: &mut GlyphCache<N>,
+        ch: char,
+    ) -> Option<&'static PackedGlyph> {
+        cache.lookup(self, ch)
     }
 }
 
@@ -838,5 +984,89 @@ mod tests {
             }
             assert_eq!(wrapped_fast, wrapped_ref);
         }
+    }
+
+    #[test]
+    fn glyph_cache_isolates_fonts_and_missing_glyphs() {
+        use crate::cjk_fonts::{FONT_CJK_12_1BPP, FONT_CJK_15_4BPP, FONT_CJK_20_4BPP};
+
+        let mut cache = GlyphCache::<8>::new();
+        let samples = ['0', '9', ':', '中', '文', '控', '制', '面', '板', '龘', '🚀'];
+
+        for &ch in &samples {
+            let direct_12 = FONT_CJK_12_1BPP.lookup(ch);
+            let cached_12 = FONT_CJK_12_1BPP.lookup_cached(&mut cache, ch);
+            assert_eq!(cached_12, direct_12);
+
+            let direct_15 = FONT_CJK_15_4BPP.lookup(ch);
+            let cached_15 = FONT_CJK_15_4BPP.lookup_cached(&mut cache, ch);
+            assert_eq!(cached_15, direct_15);
+
+            let direct_20 = FONT_CJK_20_4BPP.lookup(ch);
+            let cached_20 = FONT_CJK_20_4BPP.lookup_cached(&mut cache, ch);
+            assert_eq!(cached_20, direct_20);
+        }
+
+        // Negative cache for missing glyph must hit on second lookup in same font
+        // and stay isolated from other fonts.
+        cache.clear();
+        cache.reset_stats();
+        assert!(FONT_CJK_15_4BPP.lookup_cached(&mut cache, '龘').is_none());
+        assert_eq!(cache.stats().misses, 1);
+        assert_eq!(cache.stats().hits, 0);
+        assert!(FONT_CJK_15_4BPP.lookup_cached(&mut cache, '龘').is_none());
+        assert_eq!(cache.stats().misses, 1);
+        assert_eq!(cache.stats().hits, 1);
+
+        // Switching fonts must not reuse the previous font's cached glyph pointer/advance.
+        let mut cache_switch = GlyphCache::<8>::new();
+        let a_12 = FONT_CJK_12_1BPP.lookup_cached(&mut cache_switch, '控');
+        let a_20 = FONT_CJK_20_4BPP.lookup_cached(&mut cache_switch, '控');
+        assert_eq!(a_12, FONT_CJK_12_1BPP.lookup('控'));
+        assert_eq!(a_20, FONT_CJK_20_4BPP.lookup('控'));
+    }
+
+    #[test]
+    fn glyph_cache_0_8_32_hit_rates_and_consistency() {
+        use crate::cjk_fonts::FONT_CJK_15_4BPP;
+
+        let clock = "12:34:56";
+        let repeated_cjk = "控制面板温度状态";
+        let cold = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz控制面板温度";
+
+        fn run_workload<const N: usize>(text: &str, rounds: usize) -> GlyphCacheStats {
+            let mut cache = GlyphCache::<N>::new();
+            for _ in 0..rounds {
+                for ch in text.chars() {
+                    let got = FONT_CJK_15_4BPP.lookup_cached(&mut cache, ch);
+                    assert_eq!(got, FONT_CJK_15_4BPP.lookup(ch));
+                }
+            }
+            cache.stats()
+        }
+
+        // Clock digits: 0 slots -> 0% hit, 8/32 slots -> high hit rate after warmup.
+        let c0 = run_workload::<0>(clock, 20);
+        let c8 = run_workload::<8>(clock, 20);
+        let c32 = run_workload::<32>(clock, 20);
+        assert_eq!(c0.hits, 0);
+        assert_eq!(c0.misses, c0.lookups);
+        assert!(c8.hits > 0);
+        assert!(c32.hits >= c8.hits);
+
+        // Repeated CJK: 32 slots should capture the working set better than or equal to 8.
+        let k0 = run_workload::<0>(repeated_cjk, 20);
+        let k8 = run_workload::<8>(repeated_cjk, 20);
+        let k32 = run_workload::<32>(repeated_cjk, 20);
+        assert_eq!(k0.hits, 0);
+        assert!(k32.hits >= k8.hits);
+
+        // Cold workload: 0 slots still 0 hits, larger cache >= smaller cache.
+        let w0 = run_workload::<0>(cold, 1);
+        let w8 = run_workload::<8>(cold, 1);
+        let w32 = run_workload::<32>(cold, 1);
+        assert_eq!(w0.hits, 0);
+        assert_eq!(w8.lookups, w0.lookups);
+        assert_eq!(w32.lookups, w0.lookups);
     }
 }
