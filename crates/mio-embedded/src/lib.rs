@@ -466,3 +466,6 @@ pub use theme_variant::{
 
 pub mod hit_mask;
 pub use hit_mask::{HitMask, HitPolicy, hit_test_button, mask_bytes_for};
+
+pub mod range;
+pub use range::RangeModel;
