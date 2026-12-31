@@ -4594,6 +4594,9 @@ mod scrollbar_tests {
         assert!(!state.needs_wake);
         let w_hidden = ScrollbarState::content_width(128, reserved);
         assert_eq!(w_visible, w_hidden);
+    }
+}
+
 /// Computes `(tab_width, clamped_scroll_x, overflowing)` for a tab bar viewport.
 ///
 /// When `min_tab_width <= 0` or all tabs fit at least `min_tab_width` pixels wide inside `width`,
