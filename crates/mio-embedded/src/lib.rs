@@ -404,3 +404,7 @@ pub use chart::{
 
 pub mod spinbox;
 pub use spinbox::{MAX_SPINBOX_DIGITS, Spinbox};
+
+pub use frame::{
+    CapacityError, Frame, NodeId, SnapshotError, SnapshotInfo, SnapshotOptions, SubtreeRecorder,
+};
