@@ -1,6 +1,8 @@
 #![cfg_attr(not(feature = "std"), no_std)]
 
 pub mod a11y;
+pub mod nested_scroll;
+pub mod a11y_snapshot;
 pub mod accel;
 pub mod animated;
 pub mod cjk_fonts;
