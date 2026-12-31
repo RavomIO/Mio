@@ -841,3 +841,9 @@ pub mod range_slider;
 pub use range_slider::{
     RangeSliderConfig, RangeSliderState, RangeThumb, px_to_value, value_to_px,
 };
+
+pub mod calendar;
+pub use calendar::{
+    CALENDAR_CELLS, CALENDAR_COLS, CALENDAR_ROWS, CalendarCell, CalendarDate, CalendarGrid,
+    CalendarKey, CalendarState, DateRange, Weekday,
+};
