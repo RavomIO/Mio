@@ -256,3 +256,189 @@ impl Iterator for PageIter {
         })
     }
 }
+
+/// Inverse-transforms the visible portion of `clip_rect` into `canvas_rect`'s local coordinates.
+///
+/// Returns [`IRect::EMPTY`] when `canvas_rect` and `clip_rect` do not overlap.
+#[inline]
+pub const fn canvas_local_clip(canvas_rect: IRect, clip_rect: IRect) -> IRect {
+    let visible = canvas_rect.intersect(clip_rect);
+    if visible.is_empty() {
+        IRect::EMPTY
+    } else {
+        IRect {
+            x0: visible.x0 - canvas_rect.x0,
+            y0: visible.y0 - canvas_rect.y0,
+            x1: visible.x1 - canvas_rect.x0,
+            y1: visible.y1 - canvas_rect.y0,
+        }
+    }
+}
+
+/// Fixed-capacity local-coordinate damage tracker for custom `canvas_area` regions.
+///
+/// Records dirty rectangles in local `(0..w, 0..h)` coordinates and tracks a monotonic
+/// content `version` plus the previous screen-space rectangle so layout moves and parent
+/// scrolling automatically invalidate both the old and new bounds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CanvasDamage<const N: usize> {
+    local_rects: DamageList<N>,
+    version: u64,
+    last_version: u64,
+    last_screen_rect: Option<IRect>,
+    overflowed: bool,
+    initialized: bool,
+}
+
+impl<const N: usize> Default for CanvasDamage<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const N: usize> CanvasDamage<N> {
+    /// Creates an empty local damage tracker at version `0`.
+    pub const fn new() -> Self {
+        Self {
+            local_rects: DamageList::new(),
+            version: 0,
+            last_version: 0,
+            last_screen_rect: None,
+            overflowed: false,
+            initialized: false,
+        }
+    }
+
+    /// Current content version.
+    #[inline]
+    pub const fn version(&self) -> u64 {
+        self.version
+    }
+
+    /// Last committed screen-space rectangle, if any.
+    #[inline]
+    pub const fn last_screen_rect(&self) -> Option<IRect> {
+        self.last_screen_rect
+    }
+
+    /// Returns `true` if no local dirty rectangles are currently queued.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.local_rects.is_empty()
+    }
+
+    /// Number of queued local dirty rectangles.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.local_rects.len()
+    }
+
+    /// Queued local dirty rectangles.
+    #[inline]
+    pub fn as_slice(&self) -> &[IRect] {
+        self.local_rects.as_slice()
+    }
+
+    /// Returns `true` if capacity `N` was exceeded since the last commit.
+    #[inline]
+    pub const fn is_overflowed(&self) -> bool {
+        self.overflowed
+    }
+
+    /// Updates the content version. A version change triggers a full region rebuild on commit.
+    #[inline]
+    pub fn set_version(&mut self, version: u64) {
+        self.version = version;
+    }
+
+    /// Increments the content version, triggering a full region rebuild on commit.
+    #[inline]
+    pub fn bump_version(&mut self) -> u64 {
+        self.version = self.version.wrapping_add(1);
+        self.version
+    }
+
+    /// Records a dirty rectangle in local coordinates `(0..w, 0..h)`.
+    ///
+    /// If adding the rectangle would overflow the fixed capacity `N`, marks the tracker
+    /// as overflowed so the next commit safely falls back to the full canvas bounds.
+    pub fn push_local(&mut self, rect: IRect) {
+        if rect.is_empty() {
+            return;
+        }
+        if N == 0 {
+            self.overflowed = true;
+            return;
+        }
+        if self.local_rects.len() >= N
+            && !self
+                .local_rects
+                .as_slice()
+                .iter()
+                .any(|existing| existing.intersects_or_touches(rect))
+        {
+            self.overflowed = true;
+        }
+        self.local_rects.push(rect);
+    }
+
+    /// Clears queued local dirty rectangles and the overflow flag without altering version or bounds.
+    #[inline]
+    pub fn clear_local(&mut self) {
+        self.local_rects.clear();
+        self.overflowed = false;
+    }
+
+    /// Transforms queued local damage into screen space for the final `screen_rect` and
+    /// pushes the resulting physical rectangles into `out`.
+    ///
+    /// Returns `true` if any screen-space damage was emitted:
+    /// - First commit or version change emits `screen_rect` (and the previous bounds if moved).
+    /// - Move or parent scroll (`last_screen_rect != Some(screen_rect)`) emits both old and new bounds.
+    /// - Capacity overflow emits `screen_rect` so no dirty pixel is dropped.
+    /// - Empty local list with unchanged version and position emits nothing and returns `false`.
+    pub fn take_screen_damage<const M: usize>(
+        &mut self,
+        screen_rect: IRect,
+        out: &mut DamageList<M>,
+    ) -> bool {
+        let prev_rect = self.last_screen_rect;
+        let version_changed = !self.initialized || self.version != self.last_version;
+        let moved = prev_rect != Some(screen_rect);
+
+        self.initialized = true;
+        self.last_version = self.version;
+        self.last_screen_rect = Some(screen_rect);
+
+        if version_changed || moved || self.overflowed {
+            if let Some(prev) = prev_rect {
+                out.push(prev);
+            }
+            out.push(screen_rect);
+            self.local_rects.clear();
+            self.overflowed = false;
+            return true;
+        }
+
+        if self.local_rects.is_empty() {
+            return false;
+        }
+
+        let mut emitted = false;
+        for local in self.local_rects.as_slice() {
+            let screen = IRect {
+                x0: screen_rect.x0.saturating_add(local.x0),
+                y0: screen_rect.y0.saturating_add(local.y0),
+                x1: screen_rect.x0.saturating_add(local.x1),
+                y1: screen_rect.y0.saturating_add(local.y1),
+            }
+            .intersect(screen_rect);
+            if !screen.is_empty() {
+                out.push(screen);
+                emitted = true;
+            }
+        }
+        self.local_rects.clear();
+        emitted
+    }
+}

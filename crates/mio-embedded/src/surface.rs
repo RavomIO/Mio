@@ -554,6 +554,33 @@ impl<P: Pixel> Canvas for StripBuffer<'_, P> {
     }
 }
 
+/// Quantization mode for 1-bit [`MonoPageBuffer`] surfaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum MonoDitherMode {
+    /// Legacy hard threshold: `color.luma() >= 128` and `alpha >= 112`.
+    #[default]
+    Threshold,
+    /// Stable screen-space 4×4 Bayer ordered dithering keyed by absolute `(x, y)`.
+    Bayer4x4,
+}
+
+const BAYER_4X4: [[u8; 4]; 4] = [
+    [0, 8, 2, 10],
+    [12, 4, 14, 6],
+    [3, 11, 1, 9],
+    [15, 7, 13, 5],
+];
+
+/// Returns the 8-bit threshold (`8, 24, ..., 248`) for absolute screen coordinate `(x, y)`.
+///
+/// Using `x & 3` / `y & 3` wraps consistently across negative coordinates in two's complement
+/// and ensures `0` is always off and `255` is always on.
+#[inline]
+pub const fn bayer4x4_threshold(x: i32, y: i32) -> u8 {
+    (BAYER_4X4[(y & 3) as usize][(x & 3) as usize] << 4) + 8
+}
+
 /// u8g2 / SSD1306-compatible 1-bit vertical-byte page buffer.
 ///
 /// Each byte encodes 8 vertical pixels (`bit 0` = `y0`, `bit 7` = `y0 + 7`).
@@ -562,6 +589,7 @@ pub struct MonoPageBuffer<'a> {
     page: u8,
     rect: IRect,
     bytes: &'a mut [u8],
+    dither: MonoDitherMode,
 }
 
 impl<'a> MonoPageBuffer<'a> {
@@ -580,7 +608,27 @@ impl<'a> MonoPageBuffer<'a> {
             page,
             rect,
             bytes: &mut buf[..w],
+            dither: MonoDitherMode::Threshold,
         })
+    }
+
+    /// Returns a builder-configured buffer using the given quantization mode.
+    #[inline]
+    pub fn with_dither(mut self, mode: MonoDitherMode) -> Self {
+        self.dither = mode;
+        self
+    }
+
+    /// Updates the quantization mode for subsequent draw calls.
+    #[inline]
+    pub fn set_dither(&mut self, mode: MonoDitherMode) {
+        self.dither = mode;
+    }
+
+    /// Current quantization mode.
+    #[inline]
+    pub fn dither(&self) -> MonoDitherMode {
+        self.dither
     }
 
     /// Page index (`0..=7` for 64px tall OLEDs).
@@ -600,6 +648,14 @@ impl<'a> MonoPageBuffer<'a> {
     pub fn bytes(&self) -> &[u8] {
         self.bytes
     }
+
+    #[inline]
+    fn pixel_on(&self, x: i32, y: i32, luma: u8) -> bool {
+        match self.dither {
+            MonoDitherMode::Threshold => luma >= 128,
+            MonoDitherMode::Bayer4x4 => luma >= bayer4x4_threshold(x, y),
+        }
+    }
 }
 
 impl Canvas for MonoPageBuffer<'_> {
@@ -610,14 +666,21 @@ impl Canvas for MonoPageBuffer<'_> {
 
     #[inline]
     fn clear(&mut self, color: Color) {
-        let on = color.to_mono1().0;
-        let fill_byte = if on {
-            let h = self.rect.height() as u32;
-            if h >= 8 { 0xFF } else { ((1u16 << h) - 1) as u8 }
-        } else {
-            0x00
-        };
-        self.bytes.fill(fill_byte);
+        match self.dither {
+            MonoDitherMode::Threshold => {
+                let on = color.to_mono1().0;
+                let fill_byte = if on {
+                    let h = self.rect.height() as u32;
+                    if h >= 8 { 0xFF } else { ((1u16 << h) - 1) as u8 }
+                } else {
+                    0x00
+                };
+                self.bytes.fill(fill_byte);
+            }
+            MonoDitherMode::Bayer4x4 => {
+                self.fill_rect(self.rect, color);
+            }
+        }
     }
 
     #[inline]
@@ -627,10 +690,21 @@ impl Canvas for MonoPageBuffer<'_> {
         }
         let col = (x - self.rect.x0) as usize;
         let bit = 1u8 << ((y - self.rect.y0) as u8);
-        if color.to_mono1().0 {
+        if self.pixel_on(x, y, color.luma()) {
             self.bytes[col] |= bit;
         } else {
             self.bytes[col] &= !bit;
+        }
+    }
+
+    #[inline]
+    fn blend_pixel(&mut self, x: i32, y: i32, fg: Color, alpha: u8) {
+        let pass = match self.dither {
+            MonoDitherMode::Threshold => alpha >= 112,
+            MonoDitherMode::Bayer4x4 => alpha >= bayer4x4_threshold(x, y),
+        };
+        if pass {
+            self.set_pixel(x, y, fg);
         }
     }
 
@@ -639,18 +713,275 @@ impl Canvas for MonoPageBuffer<'_> {
         if clipped.is_empty() {
             return;
         }
-        let y_start = (clipped.y0 - self.rect.y0) as u32;
-        let y_len = clipped.height() as u32;
-        let mask = (((1u16 << y_len) - 1) << y_start) as u8;
-        let x_start = (clipped.x0 - self.rect.x0) as usize;
-        let x_end = (clipped.x1 - self.rect.x0) as usize;
-        if color.to_mono1().0 {
-            for b in &mut self.bytes[x_start..x_end] {
-                *b |= mask;
+        match self.dither {
+            MonoDitherMode::Threshold => {
+                let y_start = (clipped.y0 - self.rect.y0) as u32;
+                let y_len = clipped.height() as u32;
+                let mask = (((1u16 << y_len) - 1) << y_start) as u8;
+                let x_start = (clipped.x0 - self.rect.x0) as usize;
+                let x_end = (clipped.x1 - self.rect.x0) as usize;
+                if color.to_mono1().0 {
+                    for b in &mut self.bytes[x_start..x_end] {
+                        *b |= mask;
+                    }
+                } else {
+                    for b in &mut self.bytes[x_start..x_end] {
+                        *b &= !mask;
+                    }
+                }
             }
+            MonoDitherMode::Bayer4x4 => {
+                let luma = color.luma();
+                for x in clipped.x0..clipped.x1 {
+                    let col = (x - self.rect.x0) as usize;
+                    for y in clipped.y0..clipped.y1 {
+                        let bit = 1u8 << ((y - self.rect.y0) as u8);
+                        if luma >= bayer4x4_threshold(x, y) {
+                            self.bytes[col] |= bit;
+                        } else {
+                            self.bytes[col] &= !bit;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Horizontal bit order inside each byte of a [`MonoRowBuffer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum MonoBitOrder {
+    /// Bit 7 is the leftmost pixel (`x & 7 == 0`), bit 0 is the rightmost (`x & 7 == 7`).
+    #[default]
+    MsbFirst,
+    /// Bit 0 is the leftmost pixel (`x & 7 == 0`), bit 7 is the rightmost (`x & 7 == 7`).
+    LsbFirst,
+}
+
+/// Electrical / logical polarity for a 1-bit [`MonoRowBuffer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum MonoPolarity {
+    /// Bit `1` represents white/on (`Color::to_mono1().0 == true`), bit `0` is black/off.
+    #[default]
+    HighIsWhite,
+    /// Bit `1` represents black/off (`Color::to_mono1().0 == false`), bit `0` is white/on.
+    HighIsBlack,
+}
+
+/// Row-packed 1-bit monochrome buffer for horizontal-byte displays such as e-paper panels.
+///
+/// Row stride (in bytes), bit order, and polarity are explicit so drivers can bind directly to
+/// hardware framebuffers with trailing row padding without copying or heap allocation.
+/// Operations never modify bits outside `rect`, including unused trailing padding bits.
+pub struct MonoRowBuffer<'a> {
+    rect: IRect,
+    stride: usize,
+    bit_order: MonoBitOrder,
+    polarity: MonoPolarity,
+    bytes: &'a mut [u8],
+}
+
+impl<'a> MonoRowBuffer<'a> {
+    /// Binds `rect` to `buf` using an explicit row `stride` (bytes), `bit_order`, and `polarity`.
+    ///
+    /// Returns `None` if `rect` is empty, `stride < ceil(rect.width() / 8)`, or `buf` is shorter
+    /// than `stride * rect.height()`.
+    pub fn new(
+        rect: IRect,
+        stride: usize,
+        bit_order: MonoBitOrder,
+        polarity: MonoPolarity,
+        buf: &'a mut [u8],
+    ) -> Option<Self> {
+        if rect.is_empty() {
+            return None;
+        }
+        let min_stride = (rect.width() as usize).div_ceil(8);
+        if stride < min_stride {
+            return None;
+        }
+        let needed = stride.checked_mul(rect.height() as usize)?;
+        if buf.len() < needed {
+            return None;
+        }
+        Some(Self {
+            rect,
+            stride,
+            bit_order,
+            polarity,
+            bytes: &mut buf[..needed],
+        })
+    }
+
+    /// Convenience constructor for tightly packed MSB-first, high-is-white rows.
+    #[inline]
+    pub fn packed(rect: IRect, buf: &'a mut [u8]) -> Option<Self> {
+        let stride = (rect.width() as usize).div_ceil(8);
+        Self::new(
+            rect,
+            stride,
+            MonoBitOrder::MsbFirst,
+            MonoPolarity::HighIsWhite,
+            buf,
+        )
+    }
+
+    /// Physical pixel bounds covered by this buffer.
+    #[inline]
+    pub fn rect(&self) -> IRect {
+        self.rect
+    }
+
+    /// Row stride in bytes.
+    #[inline]
+    pub fn stride(&self) -> usize {
+        self.stride
+    }
+
+    /// Horizontal bit ordering inside each byte.
+    #[inline]
+    pub fn bit_order(&self) -> MonoBitOrder {
+        self.bit_order
+    }
+
+    /// Polarity mapping between logical monochrome colors and raw bits.
+    #[inline]
+    pub fn polarity(&self) -> MonoPolarity {
+        self.polarity
+    }
+
+    /// Raw row-packed backing bytes (`stride * rect.height()`).
+    #[inline]
+    pub fn bytes(&self) -> &[u8] {
+        self.bytes
+    }
+
+    /// Mutable access to raw row-packed backing bytes.
+    #[inline]
+    pub fn bytes_mut(&mut self) -> &mut [u8] {
+        self.bytes
+    }
+
+    /// Reads the logical monochrome value (`true` = white/on) at physical `(x, y)`.
+    #[inline]
+    pub fn pixel_on(&self, x: i32, y: i32) -> Option<bool> {
+        if !self.rect.contains(x, y) {
+            return None;
+        }
+        let row = (y - self.rect.y0) as usize;
+        let col = (x - self.rect.x0) as usize;
+        let byte = self.bytes[row * self.stride + (col >> 3)];
+        let bit_pos = col & 7;
+        let raw_high = match self.bit_order {
+            MonoBitOrder::MsbFirst => ((byte >> (7 - bit_pos)) & 1) != 0,
+            MonoBitOrder::LsbFirst => ((byte >> bit_pos) & 1) != 0,
+        };
+        let on = match self.polarity {
+            MonoPolarity::HighIsWhite => raw_high,
+            MonoPolarity::HighIsBlack => !raw_high,
+        };
+        Some(on)
+    }
+
+    #[inline]
+    fn encode_bit(&self, color: Color) -> bool {
+        let on = color.to_mono1().0;
+        match self.polarity {
+            MonoPolarity::HighIsWhite => on,
+            MonoPolarity::HighIsBlack => !on,
+        }
+    }
+
+    #[inline]
+    fn apply_mask(byte: &mut u8, mask: u8, set_high: bool) {
+        if set_high {
+            *byte |= mask;
         } else {
-            for b in &mut self.bytes[x_start..x_end] {
-                *b &= !mask;
+            *byte &= !mask;
+        }
+    }
+
+    #[inline]
+    fn bit_mask(&self, bit_pos: usize) -> u8 {
+        match self.bit_order {
+            MonoBitOrder::MsbFirst => 1u8 << (7 - bit_pos),
+            MonoBitOrder::LsbFirst => 1u8 << bit_pos,
+        }
+    }
+
+    #[inline]
+    fn first_mask(&self, start_bit: usize) -> u8 {
+        match self.bit_order {
+            MonoBitOrder::MsbFirst => 0xFFu8 >> start_bit,
+            MonoBitOrder::LsbFirst => 0xFFu8 << start_bit,
+        }
+    }
+
+    #[inline]
+    fn last_mask(&self, end_bit: usize) -> u8 {
+        match self.bit_order {
+            MonoBitOrder::MsbFirst => 0xFFu8 << (7 - end_bit),
+            MonoBitOrder::LsbFirst => 0xFFu8 >> (7 - end_bit),
+        }
+    }
+}
+
+impl Canvas for MonoRowBuffer<'_> {
+    #[inline]
+    fn clip_rect(&self) -> IRect {
+        self.rect
+    }
+
+    #[inline]
+    fn clear(&mut self, color: Color) {
+        self.fill_rect(self.rect, color);
+    }
+
+    #[inline]
+    fn set_pixel(&mut self, x: i32, y: i32, color: Color) {
+        if !self.rect.contains(x, y) {
+            return;
+        }
+        let row = (y - self.rect.y0) as usize;
+        let col = (x - self.rect.x0) as usize;
+        let idx = row * self.stride + (col >> 3);
+        let mask = self.bit_mask(col & 7);
+        let set_high = self.encode_bit(color);
+        Self::apply_mask(&mut self.bytes[idx], mask, set_high);
+    }
+
+    fn fill_rect(&mut self, rect: IRect, color: Color) {
+        let clipped = rect.intersect(self.rect);
+        if clipped.is_empty() {
+            return;
+        }
+        let set_high = self.encode_bit(color);
+        let fill_byte = if set_high { 0xFF } else { 0x00 };
+        let col_start = (clipped.x0 - self.rect.x0) as usize;
+        let col_end_inclusive = (clipped.x1 - self.rect.x0 - 1) as usize;
+        let first_byte = col_start >> 3;
+        let last_byte = col_end_inclusive >> 3;
+        let first_mask = self.first_mask(col_start & 7);
+        let last_mask = self.last_mask(col_end_inclusive & 7);
+        let row_start = (clipped.y0 - self.rect.y0) as usize;
+        let row_end = (clipped.y1 - self.rect.y0) as usize;
+
+        for row in row_start..row_end {
+            let base = row * self.stride;
+            if first_byte == last_byte {
+                Self::apply_mask(
+                    &mut self.bytes[base + first_byte],
+                    first_mask & last_mask,
+                    set_high,
+                );
+            } else {
+                Self::apply_mask(&mut self.bytes[base + first_byte], first_mask, set_high);
+                if last_byte > first_byte + 1 {
+                    self.bytes[base + first_byte + 1..base + last_byte].fill(fill_byte);
+                }
+                Self::apply_mask(&mut self.bytes[base + last_byte], last_mask, set_high);
             }
         }
     }
@@ -735,6 +1066,166 @@ impl<C: Canvas + ?Sized> Canvas for ClippedCanvas<'_, C> {
 
     fn fill_rect(&mut self, rect: IRect, color: Color) {
         let clipped = rect.intersect(self.clip);
+        if !clipped.is_empty() {
+            self.inner.fill_rect(clipped, color);
+        }
+    }
+}
+
+#[inline]
+fn translate_rect(rect: IRect, dx: i32, dy: i32) -> IRect {
+    if rect.is_empty() {
+        return IRect::EMPTY;
+    }
+    IRect {
+        x0: rect.x0.saturating_add(dx),
+        y0: rect.y0.saturating_add(dy),
+        x1: rect.x1.saturating_add(dx),
+        y1: rect.y1.saturating_add(dy),
+    }
+}
+
+/// Origin-shifted sub-canvas view over any [`Canvas`].
+///
+/// Unlike [`ClippedCanvas`], which preserves parent coordinates, `TranslatedCanvas` maps local
+/// `(x, y)` to parent `(x + origin.0, y + origin.1)`. Use [`Self::new`] for pure translation
+/// (`DrawTargetExt::translated`) or [`Self::cropped`] to both clip to `area` and reset the local
+/// origin to `(area.x0, area.y0)` (`DrawTargetExt::cropped`).
+pub struct TranslatedCanvas<'a, C: Canvas + ?Sized> {
+    inner: &'a mut C,
+    origin: (i32, i32),
+    /// Effective clip rectangle in parent coordinates.
+    clip: IRect,
+}
+
+impl<'a, C: Canvas + ?Sized> TranslatedCanvas<'a, C> {
+    /// Creates a translated view where local `(0, 0)` maps to parent `origin`.
+    ///
+    /// Keeps `inner.clip_rect()` as the active clip region (expressed in local coordinates when
+    /// queried via [`Canvas::clip_rect`]).
+    #[inline]
+    pub fn new(inner: &'a mut C, origin: (i32, i32)) -> Self {
+        let clip = inner.clip_rect();
+        Self {
+            inner,
+            origin,
+            clip,
+        }
+    }
+
+    /// Creates a cropped view clipped to `area` with local `(0, 0)` reset to `(area.x0, area.y0)`.
+    #[inline]
+    pub fn cropped(inner: &'a mut C, area: IRect) -> Self {
+        let clip = inner.clip_rect().intersect(area);
+        Self {
+            inner,
+            origin: (area.x0, area.y0),
+            clip,
+        }
+    }
+
+    /// Returns the `(ox, oy)` origin offset in parent coordinates.
+    #[inline]
+    pub const fn origin(&self) -> (i32, i32) {
+        self.origin
+    }
+
+    #[inline]
+    fn to_parent(&self, x: i32, y: i32) -> Option<(i32, i32)> {
+        Some((x.checked_add(self.origin.0)?, y.checked_add(self.origin.1)?))
+    }
+}
+
+impl<C: Canvas + ?Sized> Canvas for TranslatedCanvas<'_, C> {
+    #[inline]
+    fn clip_rect(&self) -> IRect {
+        if self.clip.is_empty() {
+            return IRect::EMPTY;
+        }
+        IRect {
+            x0: self.clip.x0.saturating_sub(self.origin.0),
+            y0: self.clip.y0.saturating_sub(self.origin.1),
+            x1: self.clip.x1.saturating_sub(self.origin.0),
+            y1: self.clip.y1.saturating_sub(self.origin.1),
+        }
+    }
+
+    fn clear(&mut self, color: Color) {
+        if !self.clip.is_empty() {
+            self.inner.fill_rect(self.clip, color);
+        }
+    }
+
+    #[inline]
+    fn set_pixel(&mut self, x: i32, y: i32, color: Color) {
+        if let Some((px, py)) = self.to_parent(x, y)
+            && self.clip.contains(px, py)
+        {
+            self.inner.set_pixel(px, py, color);
+        }
+    }
+
+    #[inline]
+    fn blend_pixel(&mut self, x: i32, y: i32, fg: Color, alpha: u8) {
+        if let Some((px, py)) = self.to_parent(x, y)
+            && self.clip.contains(px, py)
+        {
+            self.inner.blend_pixel(px, py, fg, alpha);
+        }
+    }
+
+    fn blend_alpha_mask(
+        &mut self,
+        pos: (i32, i32),
+        width: usize,
+        height: usize,
+        bpp: u8,
+        packed: &[u8],
+        fg: Color,
+    ) {
+        if width == 0 || height == 0 || self.clip.is_empty() {
+            return;
+        }
+        let Some((px, py)) = self.to_parent(pos.0, pos.1) else {
+            return;
+        };
+        if self.clip == self.inner.clip_rect() {
+            self.inner
+                .blend_alpha_mask((px, py), width, height, bpp, packed, fg);
+        } else {
+            self.inner
+                .blend_alpha_mask_clipped((px, py), width, height, bpp, packed, fg, self.clip);
+        }
+    }
+
+    fn blend_alpha_mask_clipped(
+        &mut self,
+        pos: (i32, i32),
+        width: usize,
+        height: usize,
+        bpp: u8,
+        packed: &[u8],
+        fg: Color,
+        clip: IRect,
+    ) {
+        if width == 0 || height == 0 || self.clip.is_empty() {
+            return;
+        }
+        let Some((px, py)) = self.to_parent(pos.0, pos.1) else {
+            return;
+        };
+        let parent_clip = translate_rect(clip, self.origin.0, self.origin.1);
+        let effective = self.clip.intersect(parent_clip);
+        if effective.is_empty() {
+            return;
+        }
+        self.inner
+            .blend_alpha_mask_clipped((px, py), width, height, bpp, packed, fg, effective);
+    }
+
+    fn fill_rect(&mut self, rect: IRect, color: Color) {
+        let parent_rect = translate_rect(rect, self.origin.0, self.origin.1);
+        let clipped = parent_rect.intersect(self.clip);
         if !clipped.is_empty() {
             self.inner.fill_rect(clipped, color);
         }
@@ -1277,6 +1768,386 @@ mod mask_tests {
                     &ref_buf[..count],
                     "blit_2x trunc/oversize mismatch: origin=({ox},{oy}) len={len}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn mono_row_buffer_rejects_invalid_geometry_or_stride() {
+        let mut buf = [0u8; 8];
+        assert!(MonoRowBuffer::packed(IRect::EMPTY, &mut buf).is_none());
+        assert!(
+            MonoRowBuffer::new(
+                IRect::new(0, 0, 9, 2),
+                1,
+                MonoBitOrder::MsbFirst,
+                MonoPolarity::HighIsWhite,
+                &mut buf
+            )
+            .is_none()
+        );
+        assert!(
+            MonoRowBuffer::new(
+                IRect::new(0, 0, 9, 3),
+                3,
+                MonoBitOrder::MsbFirst,
+                MonoPolarity::HighIsWhite,
+                &mut buf
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn mono_row_buffer_matches_mono_page_and_preserves_padding() {
+        let rect = IRect::new(0, 0, 19, 8);
+        let stride = 4; // 3 packed bytes for 19 px + 1 explicit padding byte per row.
+        let sentinel = 0xA5u8;
+
+        for &bit_order in &[MonoBitOrder::MsbFirst, MonoBitOrder::LsbFirst] {
+            for &polarity in &[MonoPolarity::HighIsWhite, MonoPolarity::HighIsBlack] {
+                let mut page_raw = [0u8; 19];
+                let mut row_raw = [sentinel; 4 * 8];
+
+                {
+                    let mut page = MonoPageBuffer::new(0, rect, &mut page_raw).unwrap();
+                    let mut row =
+                        MonoRowBuffer::new(rect, stride, bit_order, polarity, &mut row_raw).unwrap();
+
+                    let draw_scene = |c: &mut dyn Canvas| {
+                        c.clear(Color::BLACK);
+                        // Partial single-byte fill inside byte 0 (x=2..=5)
+                        c.fill_rect(IRect::new(2, 1, 4, 2), Color::WHITE);
+                        // Multi-byte fill spanning partial first, full middle, partial last byte (x=6..18)
+                        c.fill_rect(IRect::new(6, 3, 12, 3), Color::WHITE);
+                        // Punch out a single-byte black hole inside the filled region
+                        c.fill_rect(IRect::new(9, 4, 3, 1), Color::BLACK);
+                        // Single pixels at boundaries (including non-multiple-of-8 last column x=18)
+                        c.set_pixel(0, 0, Color::WHITE);
+                        c.set_pixel(18, 7, Color::WHITE);
+                        // Outside-rect writes must be clipped
+                        c.set_pixel(19, 0, Color::WHITE);
+                        c.fill_rect(IRect::new(17, 6, 5, 4), Color::WHITE);
+                    };
+
+                    draw_scene(&mut page);
+                    draw_scene(&mut row);
+
+                    for y in 0..8 {
+                        for x in 0..19 {
+                            let page_on = ((page.bytes()[x as usize] >> y) & 1) != 0;
+                            assert_eq!(
+                                row.pixel_on(x, y),
+                                Some(page_on),
+                                "mismatch at ({x},{y}) bit_order={bit_order:?} polarity={polarity:?}"
+                            );
+                        }
+                        assert_eq!(row.pixel_on(19, y), None);
+                    }
+                }
+
+                // Bits outside width=19 (bits 19..23 of byte 2 and all of padding byte 3)
+                // must remain untouched (0xA5 sentinel).
+                let tail_mask = match bit_order {
+                    MonoBitOrder::MsbFirst => 0x1Fu8, // low 5 bits (columns 19..23)
+                    MonoBitOrder::LsbFirst => 0xF8u8, // high 5 bits (columns 19..23)
+                };
+                for y in 0..8 {
+                    let base = y * stride;
+                    assert_eq!(
+                        row_raw[base + 2] & tail_mask,
+                        sentinel & tail_mask,
+                        "partial last byte padding corrupted at row {y} ({bit_order:?}, {polarity:?})"
+                    );
+                    assert_eq!(
+                        row_raw[base + 3],
+                        sentinel,
+                        "row padding byte corrupted at row {y} ({bit_order:?}, {polarity:?})"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod translated_canvas_tests {
+    use super::*;
+    use crate::Rgb565;
+
+    struct BatchSpy<'a, C: Canvas + ?Sized> {
+        inner: &'a mut C,
+        fill_rect_calls: usize,
+        mask_calls: usize,
+        mask_clipped_calls: usize,
+    }
+
+    impl<'a, C: Canvas + ?Sized> BatchSpy<'a, C> {
+        fn new(inner: &'a mut C) -> Self {
+            Self {
+                inner,
+                fill_rect_calls: 0,
+                mask_calls: 0,
+                mask_clipped_calls: 0,
+            }
+        }
+    }
+
+    impl<C: Canvas + ?Sized> Canvas for BatchSpy<'_, C> {
+        fn clip_rect(&self) -> IRect {
+            self.inner.clip_rect()
+        }
+
+        fn clear(&mut self, color: Color) {
+            self.inner.clear(color);
+        }
+
+        fn set_pixel(&mut self, x: i32, y: i32, color: Color) {
+            self.inner.set_pixel(x, y, color);
+        }
+
+        fn blend_pixel(&mut self, x: i32, y: i32, fg: Color, alpha: u8) {
+            self.inner.blend_pixel(x, y, fg, alpha);
+        }
+
+        fn fill_rect(&mut self, rect: IRect, color: Color) {
+            self.fill_rect_calls += 1;
+            self.inner.fill_rect(rect, color);
+        }
+
+        fn blend_alpha_mask(
+            &mut self,
+            pos: (i32, i32),
+            width: usize,
+            height: usize,
+            bpp: u8,
+            packed: &[u8],
+            fg: Color,
+        ) {
+            self.mask_calls += 1;
+            self.inner
+                .blend_alpha_mask(pos, width, height, bpp, packed, fg);
+        }
+
+        fn blend_alpha_mask_clipped(
+            &mut self,
+            pos: (i32, i32),
+            width: usize,
+            height: usize,
+            bpp: u8,
+            packed: &[u8],
+            fg: Color,
+            clip: IRect,
+        ) {
+            self.mask_clipped_calls += 1;
+            self.inner
+                .blend_alpha_mask_clipped(pos, width, height, bpp, packed, fg, clip);
+        }
+    }
+
+    #[test]
+    fn clip_then_translate_vs_translate_then_clip_match_explicit_coords() {
+        let bounds = IRect::new(0, 0, 12, 10);
+        let red = Color::rgb(255, 0, 0);
+        let blue = Color::rgb(0, 0, 255);
+
+        // 1. Clip to (2, 1, 6, 5) in parent coords, then translate origin to (3, 2).
+        let mut actual_buf = [Rgb565(0); 120];
+        let mut ref_buf = [Rgb565(0); 120];
+        {
+            let mut strip = StripBuffer::new(bounds, &mut actual_buf).unwrap();
+            let mut clipped = ClippedCanvas::new(&mut strip, IRect::new(2, 1, 6, 5));
+            let mut tr = TranslatedCanvas::new(&mut clipped, (3, 2));
+            assert_eq!(tr.clip_rect(), IRect::new(-1, -1, 6, 5));
+            tr.set_pixel(-1, -1, red); // parent (2, 1)
+            tr.set_pixel(5, 4, red); // parent (8, 6) -> clipped out
+            tr.fill_rect(IRect::new(0, 0, 10, 10), blue); // parent (3,2)..(8,6)
+        }
+        {
+            let mut strip = StripBuffer::new(bounds, &mut ref_buf).unwrap();
+            strip.set_pixel(2, 1, red);
+            strip.fill_rect(IRect::new(3, 2, 5, 4), blue);
+        }
+        assert_eq!(actual_buf, ref_buf);
+
+        // 2. Translate origin to (3, 2) first, then clip to local (1, 1, 4, 3) => parent (4, 3, 4, 3).
+        let mut actual_buf = [Rgb565(0); 120];
+        let mut ref_buf = [Rgb565(0); 120];
+        {
+            let mut strip = StripBuffer::new(bounds, &mut actual_buf).unwrap();
+            let mut tr = TranslatedCanvas::new(&mut strip, (3, 2));
+            let mut clipped = ClippedCanvas::new(&mut tr, IRect::new(1, 1, 4, 3));
+            assert_eq!(clipped.clip_rect(), IRect::new(1, 1, 4, 3));
+            clipped.set_pixel(0, 0, red); // clipped out
+            clipped.set_pixel(1, 1, red); // parent (4, 3)
+            clipped.fill_rect(IRect::new(0, 0, 10, 10), blue); // parent (4,3)..(8,6)
+        }
+        {
+            let mut strip = StripBuffer::new(bounds, &mut ref_buf).unwrap();
+            strip.fill_rect(IRect::new(4, 3, 4, 3), blue);
+        }
+        assert_eq!(actual_buf, ref_buf);
+    }
+
+    #[test]
+    fn cropped_negative_origin_and_empty_intersection_are_safe() {
+        let bounds = IRect::new(0, 0, 8, 6);
+        let green = Color::rgb(0, 255, 0);
+
+        // Cropped partially off-screen with negative origin.
+        let mut actual_buf = [Rgb565(0); 48];
+        let mut ref_buf = [Rgb565(0); 48];
+        {
+            let mut strip = StripBuffer::new(bounds, &mut actual_buf).unwrap();
+            let mut cropped = TranslatedCanvas::cropped(&mut strip, IRect::new(-2, -1, 5, 4));
+            assert_eq!(cropped.origin(), (-2, -1));
+            assert_eq!(cropped.clip_rect(), IRect::new(2, 1, 3, 3));
+            cropped.set_pixel(0, 0, green); // parent (-2, -1), ignored
+            cropped.set_pixel(2, 1, green); // parent (0, 0)
+            cropped.fill_rect(IRect::new(0, 0, 10, 10), green); // parent (0,0)..(3,3)
+        }
+        {
+            let mut strip = StripBuffer::new(bounds, &mut ref_buf).unwrap();
+            strip.fill_rect(IRect::new(0, 0, 3, 3), green);
+        }
+        assert_eq!(actual_buf, ref_buf);
+
+        // Empty intersection writes nothing.
+        let mut empty_buf = [Rgb565(0x1234); 48];
+        let expected = empty_buf;
+        {
+            let mut strip = StripBuffer::new(bounds, &mut empty_buf).unwrap();
+            let mut cropped = TranslatedCanvas::cropped(&mut strip, IRect::new(20, 20, 4, 4));
+            assert!(cropped.clip_rect().is_empty());
+            cropped.clear(green);
+            cropped.set_pixel(0, 0, green);
+            cropped.fill_rect(IRect::new(0, 0, 4, 4), green);
+            cropped.blend_alpha_mask((0, 0), 2, 2, 8, &[0xff; 4], green);
+        }
+        assert_eq!(empty_buf, expected);
+    }
+
+    #[test]
+    fn batch_paths_remain_reachable_through_translated_canvas() {
+        let bounds = IRect::new(0, 0, 8, 8);
+        let mut buf = [Rgb565(0); 64];
+        let mut strip = StripBuffer::new(bounds, &mut buf).unwrap();
+        let mut spy = BatchSpy::new(&mut strip);
+
+        {
+            let mut tr = TranslatedCanvas::new(&mut spy, (2, 1));
+            tr.fill_rect(IRect::new(0, 0, 3, 2), Color::WHITE);
+            tr.blend_alpha_mask((1, 1), 2, 2, 8, &[0xff; 4], Color::WHITE);
+            tr.blend_alpha_mask_clipped(
+                (1, 1),
+                2,
+                2,
+                8,
+                &[0xff; 4],
+                Color::WHITE,
+                IRect::new(1, 1, 1, 2),
+            );
+        }
+
+        assert_eq!(spy.fill_rect_calls, 1);
+        assert_eq!(spy.mask_calls, 1);
+        assert_eq!(spy.mask_clipped_calls, 1);
+    }
+}
+
+#[cfg(test)]
+mod mono_dither_tests {
+    use super::*;
+
+    fn count_lit_4x4(buf: &[u8]) -> u32 {
+        buf[..4].iter().map(|b| (b & 0x0F).count_ones()).sum()
+    }
+
+    #[test]
+    fn bayer4x4_coverage_is_monotonic_across_gray_ramp() {
+        let mut prev = 0u32;
+        for gray in 0u8..=255 {
+            let mut raw = [0u8; 8];
+            let mut page = MonoPageBuffer::new(0, IRect::new(0, 0, 4, 4), &mut raw)
+                .unwrap()
+                .with_dither(MonoDitherMode::Bayer4x4);
+            page.clear(Color::rgb(gray, gray, gray));
+            let lit = count_lit_4x4(page.bytes());
+            assert!(
+                lit >= prev,
+                "coverage decreased at gray={gray}: {lit} < {prev}"
+            );
+            if gray == 0 {
+                assert_eq!(lit, 0);
+            }
+            if gray == 255 {
+                assert_eq!(lit, 16);
+            }
+            prev = lit;
+        }
+    }
+
+    #[test]
+    fn bayer4x4_tiled_matches_fullscreen_and_is_stable() {
+        let color = Color::rgb(96, 96, 96);
+        let mut full_raw = [0u8; 16];
+        {
+            let mut full = MonoPageBuffer::new(0, IRect::new(0, 0, 16, 8), &mut full_raw)
+                .unwrap()
+                .with_dither(MonoDitherMode::Bayer4x4);
+            full.fill_rect(IRect::new(0, 0, 16, 8), color);
+        }
+
+        // Render in odd-width tiles to prove screen-absolute coordinates are invariant.
+        let mut tiled_raw = [0u8; 16];
+        let tile_ranges = [(0, 5), (5, 11), (11, 16)];
+        for &(x0, x1) in &tile_ranges {
+            let mut tile_buf = [0u8; 8];
+            let mut tile =
+                MonoPageBuffer::new(0, IRect::new(x0, 0, x1 - x0, 8), &mut tile_buf)
+                    .unwrap()
+                    .with_dither(MonoDitherMode::Bayer4x4);
+            tile.fill_rect(IRect::new(0, 0, 16, 8), color);
+            tiled_raw[x0 as usize..x1 as usize].copy_from_slice(tile.bytes());
+        }
+        assert_eq!(tiled_raw, full_raw);
+
+        // Repeat draw produces identical output (no frame-index flicker).
+        let mut second_raw = [0u8; 16];
+        {
+            let mut second = MonoPageBuffer::new(0, IRect::new(0, 0, 16, 8), &mut second_raw)
+                .unwrap()
+                .with_dither(MonoDitherMode::Bayer4x4);
+            second.fill_rect(IRect::new(0, 0, 16, 8), color);
+        }
+        assert_eq!(second_raw, full_raw);
+    }
+
+    #[test]
+    fn default_threshold_mode_preserved_and_blend_dithers() {
+        let mut raw = [0u8; 4];
+        let mut page = MonoPageBuffer::new(0, IRect::new(0, 0, 4, 4), &mut raw).unwrap();
+        assert_eq!(page.dither(), MonoDitherMode::Threshold);
+        page.clear(Color::rgb(127, 127, 127));
+        assert_eq!(page.bytes(), &[0, 0, 0, 0]);
+        page.clear(Color::rgb(128, 128, 128));
+        assert_eq!(page.bytes(), &[0x0F, 0x0F, 0x0F, 0x0F]);
+
+        page.set_dither(MonoDitherMode::Bayer4x4);
+        page.clear(Color::BLACK);
+        for y in 0..4 {
+            for x in 0..4 {
+                page.blend_pixel(x, y, Color::WHITE, 128);
+            }
+        }
+        assert_eq!(count_lit_4x4(page.bytes()), 8);
+    }
+
+    #[test]
+    fn bayer4x4_threshold_wraps_negative_coordinates() {
+        for y in -8..0 {
+            for x in -8..0 {
+                assert_eq!(bayer4x4_threshold(x, y), bayer4x4_threshold(x + 8, y + 8));
             }
         }
     }

@@ -83,6 +83,195 @@ pub enum DialogAction {
     Cancelled,
 }
 
+/// Maximum nesting depth for modal [`FocusScopeStack`] (zero-heap).
+pub const MAX_FOCUS_SCOPES: usize = 8;
+
+/// Snapshot of a single modal focus scope layer (dialog, popup, or overlay).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct FocusScope {
+    /// Caller-supplied identifier for this scope layer.
+    pub id: u32,
+    /// Active focus index inside this scope (`0..count`).
+    pub focus_index: usize,
+    /// Number of focusable controls inside this scope (`0` for an empty dialog).
+    pub count: usize,
+    /// Focus index of the control that opened this scope (restored on close if still valid).
+    pub return_focus: usize,
+}
+
+/// Fixed-capacity nested focus scope stack for modal dialogs and overlays.
+///
+/// Traps keyboard and rotary-encoder navigation within the topmost active scope,
+/// and restores focus to the triggering control (or falls back to `0` if that
+/// control disappeared) when the scope closes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FocusScopeStack {
+    scopes: [FocusScope; MAX_FOCUS_SCOPES],
+    depth: usize,
+}
+
+impl Default for FocusScopeStack {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FocusScopeStack {
+    const EMPTY_SCOPE: FocusScope = FocusScope {
+        id: 0,
+        focus_index: 0,
+        count: 0,
+        return_focus: 0,
+    };
+
+    /// Creates an empty focus scope stack.
+    pub const fn new() -> Self {
+        Self {
+            scopes: [Self::EMPTY_SCOPE; MAX_FOCUS_SCOPES],
+            depth: 0,
+        }
+    }
+
+    /// Current nesting depth (`0` when only the background is active).
+    #[inline]
+    pub const fn depth(&self) -> usize {
+        self.depth
+    }
+
+    /// Returns `true` when at least one modal focus scope is active.
+    #[inline]
+    pub const fn is_active(&self) -> bool {
+        self.depth > 0
+    }
+
+    /// Returns the topmost active scope, if any.
+    #[inline]
+    pub const fn top(&self) -> Option<&FocusScope> {
+        if self.depth == 0 {
+            None
+        } else {
+            Some(&self.scopes[self.depth - 1])
+        }
+    }
+
+    /// Returns a mutable reference to the topmost active scope, if any.
+    #[inline]
+    pub fn top_mut(&mut self) -> Option<&mut FocusScope> {
+        if self.depth == 0 {
+            None
+        } else {
+            Some(&mut self.scopes[self.depth - 1])
+        }
+    }
+
+    /// Pushes a new modal focus scope onto the stack.
+    ///
+    /// Returns `false` if [`MAX_FOCUS_SCOPES`] is already reached.
+    pub fn push(&mut self, id: u32, return_focus: usize, initial_focus: usize, count: usize) -> bool {
+        if self.depth >= MAX_FOCUS_SCOPES {
+            return false;
+        }
+        let clamped_focus = if count == 0 {
+            0
+        } else {
+            initial_focus.min(count - 1)
+        };
+        self.scopes[self.depth] = FocusScope {
+            id,
+            focus_index: clamped_focus,
+            count,
+            return_focus,
+        };
+        self.depth += 1;
+        true
+    }
+
+    /// Updates the focusable control count of the top scope, clamping its focus index.
+    pub fn set_top_count(&mut self, count: usize) {
+        if let Some(top) = self.top_mut() {
+            top.count = count;
+            top.focus_index = if count == 0 {
+                0
+            } else {
+                top.focus_index.min(count - 1)
+            };
+        }
+    }
+
+    /// Pops the topmost scope and returns the restored focus index.
+    ///
+    /// If a parent scope remains active, focus is clamped to that parent's count
+    /// (falling back to `0` if the saved control index is out of bounds).
+    /// Otherwise, focus is clamped to `background_count` (falling back to `0`).
+    pub fn pop(&mut self, background_count: usize) -> usize {
+        if self.depth == 0 {
+            return 0;
+        }
+        self.depth -= 1;
+        let return_focus = self.scopes[self.depth].return_focus;
+        if self.depth > 0 {
+            let parent = &mut self.scopes[self.depth - 1];
+            let resolved = if parent.count == 0 || return_focus >= parent.count {
+                0
+            } else {
+                return_focus
+            };
+            parent.focus_index = resolved;
+            resolved
+        } else if background_count == 0 || return_focus >= background_count {
+            0
+        } else {
+            return_focus
+        }
+    }
+
+    /// Returns the effective focus index for the currently active layer.
+    pub fn active_focus(&self, background_focus: usize, background_count: usize) -> usize {
+        if let Some(top) = self.top() {
+            if top.count == 0 {
+                0
+            } else {
+                top.focus_index.min(top.count - 1)
+            }
+        } else if background_count == 0 {
+            0
+        } else {
+            background_focus.min(background_count - 1)
+        }
+    }
+
+    /// Steps focus by `delta` (keyboard Tab/Shift+Tab or rotary encoder).
+    ///
+    /// When a modal scope is active, navigation wraps strictly inside `0..top.count`
+    /// and never leaks to the background. Empty scopes (`count == 0`) hold focus at `0`.
+    pub fn step(
+        &mut self,
+        delta: isize,
+        background_focus: &mut usize,
+        background_count: usize,
+    ) -> usize {
+        if let Some(top) = self.top_mut() {
+            top.focus_index = wrap_focus_index(top.focus_index, delta, top.count);
+            top.focus_index
+        } else {
+            *background_focus = wrap_focus_index(*background_focus, delta, background_count);
+            *background_focus
+        }
+    }
+}
+
+/// Wraps a focus index by `delta` within `0..count`, returning `0` if `count == 0`.
+#[inline]
+pub fn wrap_focus_index(current: usize, delta: isize, count: usize) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    let len = count as isize;
+    let cur = (current % count) as isize;
+    ((cur + delta).rem_euclid(len)) as usize
+}
+
 /// Color theme shared across monochrome and color targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Theme {
@@ -221,6 +410,87 @@ pub struct Response {
     pub hovered: bool,
 }
 
+/// Sort direction requested or currently active for a table column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum SortDirection {
+    Ascending,
+    Descending,
+}
+
+impl SortDirection {
+    #[inline]
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::Ascending => Self::Descending,
+            Self::Descending => Self::Ascending,
+        }
+    }
+}
+
+/// Table sort specification owned by the application.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct TableSort {
+    pub column: usize,
+    pub direction: SortDirection,
+}
+
+impl TableSort {
+    /// Returns the next sort intent when the user clicks `column`.
+    #[inline]
+    pub const fn toggled(self, column: usize) -> Self {
+        if self.column == column {
+            Self {
+                column,
+                direction: self.direction.toggle(),
+            }
+        } else {
+            Self {
+                column,
+                direction: SortDirection::Ascending,
+            }
+        }
+    }
+}
+
+/// Caller-supplied column descriptor for [`Ui::data_table`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TableColumn<'a> {
+    pub header: &'a str,
+    pub width: i32,
+    pub sortable: bool,
+}
+
+/// Persistent view state for [`Ui::data_table`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct TableState {
+    pub scroll_y: i32,
+    pub scroll_x: i32,
+    pub selected_key: Option<u64>,
+    pub sort: Option<TableSort>,
+}
+
+/// On-demand data provider for [`Ui::data_table`].
+pub trait TableDataSource<const COLS: usize> {
+    fn row_count(&self) -> usize;
+    fn row_key(&self, row: usize) -> u64;
+    fn cell_text(&mut self, row: usize, col: usize) -> &str;
+}
+
+/// Layout and interaction output from [`Ui::data_table`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct TableOutput {
+    pub rect: IRect,
+    pub header_rect: IRect,
+    pub body_rect: IRect,
+    pub sort_request: Option<TableSort>,
+    pub selected_key: Option<u64>,
+    pub visible_range: (usize, usize),
+}
+
 impl Response {
     #[inline]
     pub const fn clicked(self) -> bool {
@@ -355,6 +625,9 @@ impl Style {
     }
 }
 
+/// Maximum explicit keys tracked per frame for zero-heap duplicate-key diagnostics.
+const MAX_SEEN_KEYS: usize = 32;
+
 /// Immediate-mode UI builder bound to a [`Canvas`] (strip, OLED page, or full surface).
 pub struct Ui<'a, C: Canvas + ?Sized> {
     canvas: &'a mut C,
@@ -372,6 +645,13 @@ pub struct Ui<'a, C: Canvas + ?Sized> {
     focus_cursor: usize,
     adjust_delta: i32,
     anim_seq: usize,
+    anim_scope: AnimKey,
+    explicit_key: Option<AnimKey>,
+    focus_key: Option<AnimKey>,
+    pressed_key: Option<AnimKey>,
+    duplicate_keys: usize,
+    seen_keys: [u64; MAX_SEEN_KEYS],
+    seen_key_count: usize,
 }
 
 impl<'a, C: Canvas + ?Sized> Ui<'a, C> {
@@ -393,6 +673,13 @@ impl<'a, C: Canvas + ?Sized> Ui<'a, C> {
             focus_cursor: 0,
             adjust_delta: 0,
             anim_seq: 0,
+            anim_scope: AnimKey::ROOT,
+            explicit_key: None,
+            focus_key: None,
+            pressed_key: None,
+            duplicate_keys: 0,
+            seen_keys: [0; MAX_SEEN_KEYS],
+            seen_key_count: 0,
         }
     }
 
@@ -474,9 +761,81 @@ impl<'a, C: Canvas + ?Sized> Ui<'a, C> {
     }
 
     fn next_widget_key(&mut self, tag: &[u8]) -> AnimKey {
+        if let Some(k) = self.explicit_key {
+            return k.combine(AnimKey::from_bytes(tag));
+        }
         let seq = self.anim_seq;
         self.anim_seq = self.anim_seq.wrapping_add(1);
         AnimKey::from_bytes(tag).with_index(seq)
+    }
+
+    fn record_explicit_key(&mut self, key: AnimKey) {
+        let mut i = 0;
+        while i < self.seen_key_count {
+            if self.seen_keys[i] == key.0 {
+                self.duplicate_keys = self.duplicate_keys.saturating_add(1);
+                return;
+            }
+            i += 1;
+        }
+        if self.seen_key_count < MAX_SEEN_KEYS {
+            self.seen_keys[self.seen_key_count] = key.0;
+            self.seen_key_count += 1;
+        }
+    }
+
+    /// Sets the currently focused stable business key (follows items across reorders/inserts).
+    #[inline]
+    pub fn with_focus_key(mut self, key: impl Into<AnimKey>) -> Self {
+        self.focus_key = Some(key.into());
+        self
+    }
+
+    /// Sets the currently pressed stable business key (follows items across reorders/inserts).
+    #[inline]
+    pub fn with_pressed_key(mut self, key: impl Into<AnimKey>) -> Self {
+        self.pressed_key = Some(key.into());
+        self
+    }
+
+    /// Runs `f` with a child animation scope combined with the current parent scope.
+    pub fn with_key_scope(&mut self, scope: impl Into<AnimKey>, f: impl FnOnce(&mut Self)) {
+        let prev_scope = self.anim_scope;
+        self.anim_scope = prev_scope.combine(scope.into());
+        f(self);
+        self.anim_scope = prev_scope;
+    }
+
+    /// Runs `f` with an explicit business key combined with the current parent scope.
+    ///
+    /// Duplicate combined keys within the same frame increment [`Self::duplicate_key_count`].
+    pub fn with_key(&mut self, key: impl Into<AnimKey>, f: impl FnOnce(&mut Self)) {
+        let prev_key = self.explicit_key;
+        let combined = self.anim_scope.combine(key.into());
+        self.record_explicit_key(combined);
+        self.explicit_key = Some(combined);
+        f(self);
+        self.explicit_key = prev_key;
+    }
+
+    /// Number of duplicate explicit keys detected in this frame.
+    #[inline]
+    pub const fn duplicate_key_count(&self) -> usize {
+        self.duplicate_keys
+    }
+
+    /// Returns `true` if `key` (combined with the current scope) matches the focused key.
+    #[inline]
+    pub fn is_key_focused(&self, key: impl Into<AnimKey>) -> bool {
+        let combined = self.anim_scope.combine(key.into());
+        self.focus_key == Some(combined)
+    }
+
+    /// Returns `true` if `key` (combined with the current scope) matches the pressed key.
+    #[inline]
+    pub fn is_key_pressed(&self, key: impl Into<AnimKey>) -> bool {
+        let combined = self.anim_scope.combine(key.into());
+        self.pressed_key == Some(combined)
     }
 
     /// Eases a scalar value toward `target` using [`Motion::DEFAULT`] (`120 ms` `EaseOut`, matches `cpui::Ui::animate`).
@@ -596,10 +955,20 @@ impl<'a, C: Canvas + ?Sized> Ui<'a, C> {
             focus_cursor: self.focus_cursor,
             adjust_delta: self.adjust_delta,
             anim_seq: self.anim_seq,
+            anim_scope: self.anim_scope,
+            explicit_key: self.explicit_key,
+            focus_key: self.focus_key,
+            pressed_key: self.pressed_key,
+            duplicate_keys: self.duplicate_keys,
+            seen_keys: self.seen_keys,
+            seen_key_count: self.seen_key_count,
         };
         f(&mut child);
         self.focus_cursor = child.focus_cursor;
         self.anim_seq = child.anim_seq;
+        self.duplicate_keys = child.duplicate_keys;
+        self.seen_keys = child.seen_keys;
+        self.seen_key_count = child.seen_key_count;
         outer
     }
 
@@ -622,10 +991,20 @@ impl<'a, C: Canvas + ?Sized> Ui<'a, C> {
             focus_cursor: self.focus_cursor,
             adjust_delta: self.adjust_delta,
             anim_seq: self.anim_seq,
+            anim_scope: self.anim_scope,
+            explicit_key: self.explicit_key,
+            focus_key: self.focus_key,
+            pressed_key: self.pressed_key,
+            duplicate_keys: self.duplicate_keys,
+            seen_keys: self.seen_keys,
+            seen_key_count: self.seen_key_count,
         };
         f(&mut child);
         self.focus_cursor = child.focus_cursor;
         self.anim_seq = child.anim_seq;
+        self.duplicate_keys = child.duplicate_keys;
+        self.seen_keys = child.seen_keys;
+        self.seen_key_count = child.seen_key_count;
         rect
     }
 
@@ -1008,7 +1387,11 @@ impl<'a, C: Canvas + ?Sized> Ui<'a, C> {
             .input
             .pointer
             .is_some_and(|(px, py)| rect.contains(px, py));
-        let focused = my_idx == self.focus_index;
+        let focused = if let (Some(k), Some(fk)) = (self.explicit_key, self.focus_key) {
+            k == fk
+        } else {
+            my_idx == self.focus_index
+        };
         let clicked = (hovered && self.input.pointer_clicked) || (focused && self.input.confirm);
         (focused, hovered, clicked)
     }
@@ -2091,12 +2474,22 @@ impl<'a, C: Canvas + ?Sized> Ui<'a, C> {
                 focus_cursor: self.focus_cursor,
                 adjust_delta: if *open { self.adjust_delta } else { 0 },
                 anim_seq: self.anim_seq,
+                anim_scope: self.anim_scope,
+                explicit_key: self.explicit_key,
+                focus_key: self.focus_key,
+                pressed_key: self.pressed_key,
+                duplicate_keys: self.duplicate_keys,
+                seen_keys: self.seen_keys,
+                seen_key_count: self.seen_key_count,
             };
             f(&mut child_ui);
             if *open {
                 self.focus_cursor = child_ui.focus_cursor;
             }
             self.anim_seq = child_ui.anim_seq;
+            self.duplicate_keys = child_ui.duplicate_keys;
+            self.seen_keys = child_ui.seen_keys;
+            self.seen_key_count = child_ui.seen_key_count;
         }
 
         Response {
@@ -2270,6 +2663,9 @@ impl<'a, C: Canvas + ?Sized> Ui<'a, C> {
     }
 
     /// Compact 8-phase animated activity indicator (matches `cpui::Spinner`).
+    ///
+    /// When the attached [`AnimContext`] reports `reduced_motion() == true`, renders a static
+    /// phase-0 indicator so advancing `phase` does not cause continuous visual churn.
     pub fn spinner(&mut self, phase: u32) -> IRect {
         let rect = self.alloc_rect(11, 11);
         const DOTS: [(i32, i32); 8] = [
@@ -2282,7 +2678,8 @@ impl<'a, C: Canvas + ?Sized> Ui<'a, C> {
             (0, 5),
             (1, 2),
         ];
-        let head = (phase % 8) as usize;
+        let reduced = self.anim.as_deref().is_some_and(AnimContext::reduced_motion);
+        let head = if reduced { 0 } else { (phase % 8) as usize };
         for (i, &(dx, dy)) in DOTS.iter().enumerate() {
             let active = i == head || (i + 1) % 8 == head || (i + 2) % 8 == head;
             let c = if active {
@@ -2348,6 +2745,129 @@ impl<'a, C: Canvas + ?Sized> Ui<'a, C> {
             draw_text_line(self.font, self.canvas, tx, ty, label, self.theme.text, None);
         }
         rect
+    }
+
+    /// Split static-scale / dynamic-needle gauge renderer with optional zero-heap scale cache.
+    ///
+    /// When `cache` is `Some` and large enough (`>= size * size` pixels), the static background
+    /// track arc is rasterized once into the cache buffer. Subsequent frames only restore the
+    /// previous dynamic region from the cache and redraw the dynamic active arc, needle, hub,
+    /// and label, returning the tight invalidated bounding box in [`GaugeFrame::dirty`].
+    /// When `cache` is `None` (or too small), it falls back transparently to a full redraw.
+    pub fn gauge_cached(
+        &mut self,
+        size: i32,
+        percent: u8,
+        label: &str,
+        cache: Option<&mut GaugeScaleCache<'_>>,
+    ) -> GaugeFrame {
+        let key = self.next_widget_key(b"gauge");
+        let sz = size.max(24);
+        let rect = self.alloc_rect(sz, sz);
+        let clip = rect.intersect(self.canvas.clip_rect());
+        if clip.is_empty() {
+            return GaugeFrame {
+                rect,
+                dirty: IRect::EMPTY,
+                scale_redrawn: false,
+                prev_needle_bounds: None,
+                needle_bounds: IRect::EMPTY,
+            };
+        }
+
+        let pct = percent.min(100) as f32;
+        let shown_pct = match self.anim.as_deref_mut() {
+            Some(a) => a
+                .step_length(key, 0, pct, Motion::SPRING, Some(rect))
+                .clamp(0.0, 105.0),
+            None => pct,
+        };
+
+        let cx = rect.x0 as f32 + (sz as f32) * 0.5;
+        let cy = rect.y0 as f32 + (sz as f32) * 0.52;
+        let r = (sz as f32) * 0.42;
+        let active_end = 150.0 + 240.0 * (shown_pct / 100.0).clamp(0.0, 1.0);
+        let rad = active_end * (PI / 180.0);
+        let nx = cx + (r - 3.0) * libm::cosf(rad);
+        let ny = cy + (r - 3.0) * libm::sinf(rad);
+        let cur_needle = gauge_needle_bounds(rect, (cx, cy), (nx, ny));
+        let need = (sz as usize).saturating_mul(sz as usize);
+
+        let mut scale_redrawn = false;
+        let mut prev_needle_bounds = None;
+        let dirty;
+
+        match cache {
+            Some(c) if c.buf.len() >= need => {
+                let valid = c.valid
+                    && c.rect == rect
+                    && c.border == self.theme.border
+                    && c.bg == self.theme.bg;
+                if !valid {
+                    let mut sc = SliceCanvas {
+                        buf: &mut c.buf[..need],
+                        rect,
+                    };
+                    sc.clear(self.theme.bg);
+                    draw_gauge_arc(&mut sc, rect, (cx, cy), r, 150.0, 390.0, self.theme.border);
+                    c.rect = rect;
+                    c.border = self.theme.border;
+                    c.bg = self.theme.bg;
+                    c.valid = true;
+                    c.scale_draws = c.scale_draws.saturating_add(1);
+                    c.last_needle = None;
+                    scale_redrawn = true;
+                    dirty = rect;
+                    blit_slice_region(self.canvas, rect, &c.buf[..need], rect);
+                } else {
+                    prev_needle_bounds = c.last_needle;
+                    let restore = match c.last_needle {
+                        Some(prev) => prev.union(cur_needle).intersect(rect),
+                        None => cur_needle,
+                    };
+                    dirty = restore;
+                    blit_slice_region(self.canvas, rect, &c.buf[..need], restore);
+                }
+                c.last_needle = Some(cur_needle);
+            }
+            _ => {
+                // Cache-less fallback: redraw static track arc every frame.
+                self.canvas.fill_rect(rect, self.theme.bg);
+                draw_gauge_arc(self.canvas, rect, (cx, cy), r, 150.0, 390.0, self.theme.border);
+                scale_redrawn = true;
+                dirty = rect;
+            }
+        }
+
+        if active_end > 151.0 {
+            draw_gauge_arc(
+                self.canvas,
+                rect,
+                (cx, cy),
+                r - 1.0,
+                150.0,
+                active_end,
+                self.theme.bar_fg,
+            );
+        }
+        draw_gauge_line(self.canvas, rect, (cx, cy), (nx, ny), self.theme.accent);
+        self.canvas
+            .fill_rect(IRect::new(cx as i32 - 1, cy as i32 - 1, 3, 3), self.theme.text);
+
+        if !label.is_empty() {
+            let (tw, th) = self.font.measure_line(label);
+            let tx = rect.x0 + (sz - tw) / 2;
+            let ty = (rect.y1 - th - 1).max(rect.y0);
+            draw_text_line(self.font, self.canvas, tx, ty, label, self.theme.text, None);
+        }
+
+        GaugeFrame {
+            rect,
+            dirty,
+            scale_redrawn,
+            prev_needle_bounds,
+            needle_bounds: cur_needle,
+        }
     }
 
     /// Horizontal step progress indicator (`[1]--[2]--[3]`, matches `cpui::Steps`).
@@ -2449,6 +2969,166 @@ impl<'a, C: Canvas + ?Sized> Ui<'a, C> {
         rect
     }
 
+    /// Fixed-header, virtualized data table with caller-owned sorting and shared horizontal scroll.
+    ///
+    /// Only rows intersecting the visible body viewport are queried from `source`, so large tables
+    /// (e.g., 10,000+ rows) require zero heap allocation and no full-data copy. Clicking a sortable
+    /// header emits a single [`TableSort`] intent in [`TableOutput::sort_request`]; selection is
+    /// tracked by stable row key (`TableState::selected_key`) so it survives re-sorting.
+    pub fn data_table<const COLS: usize, S: TableDataSource<COLS>>(
+        &mut self,
+        columns: &[TableColumn<'_>; COLS],
+        source: &mut S,
+        state: &mut TableState,
+        width: i32,
+        viewport_height: i32,
+        row_height: i32,
+    ) -> TableOutput {
+        let row_h = row_height.max(1);
+        let h = viewport_height.max(row_h + 2);
+        let rect = self.alloc_rect(width, h);
+        self.canvas.fill_rect(rect, self.theme.surface);
+        self.canvas.stroke_rect(rect, 1, self.theme.border);
+
+        let inner_x = rect.x0 + 1;
+        let inner_w = (rect.width() - 2).max(0);
+        let hdr_rect = IRect::new(inner_x, rect.y0 + 1, inner_w, (row_h - 1).max(0));
+        let body_y = rect.y0 + row_h + 1;
+        let body_h = (rect.y1 - 1 - body_y).max(0);
+        let body_rect = IRect::new(inner_x, body_y, inner_w, body_h);
+
+        let fh = self.font.line_height();
+        let scroll_x = state.scroll_x.max(0);
+        let mut sort_request = None;
+
+        // Draw fixed header (independent of vertical scroll_y).
+        self.canvas.fill_rect(hdr_rect, self.theme.bg);
+        let mut col_x = inner_x - scroll_x;
+        let hdr_clip = hdr_rect.intersect(self.canvas.clip_rect());
+        for (c, col) in columns.iter().enumerate() {
+            let cw = col.width.max(0);
+            let cell_rect = IRect::new(col_x, hdr_rect.y0, cw, hdr_rect.height());
+            let vis_cell = cell_rect.intersect(hdr_clip);
+            if !vis_cell.is_empty() {
+                if col.sortable
+                    && self.input.pointer_clicked
+                    && let Some((px, py)) = self.input.pointer
+                    && vis_cell.contains(px, py)
+                {
+                    sort_request = Some(match state.sort {
+                        Some(s) => s.toggled(c),
+                        None => TableSort {
+                            column: c,
+                            direction: SortDirection::Ascending,
+                        },
+                    });
+                }
+                let indicator = match state.sort {
+                    Some(s) if s.column == c => match s.direction {
+                        SortDirection::Ascending => " ^",
+                        SortDirection::Descending => " v",
+                    },
+                    _ => "",
+                };
+                let max_px = (cw - 5).max(0);
+                let tx = (cell_rect.x0 + 3).max(vis_cell.x0);
+                let ty = hdr_rect.y0 + (hdr_rect.height() - fh).max(0) / 2;
+                let drawn = clip_text_px(self.font, col.header, max_px);
+                draw_text_line(self.font, self.canvas, tx, ty, drawn, self.theme.muted_text, None);
+                if !indicator.is_empty() {
+                    let (dw, _) = self.font.measure_line(drawn);
+                    let ix = tx + dw;
+                    if ix < vis_cell.x1 {
+                        draw_text_line(
+                            self.font,
+                            self.canvas,
+                            ix,
+                            ty,
+                            clip_text_px(self.font, indicator, vis_cell.x1 - ix),
+                            self.theme.accent,
+                            None,
+                        );
+                    }
+                }
+            }
+            col_x = col_x.saturating_add(cw);
+        }
+        self.canvas
+            .draw_hline(inner_x, rect.y0 + row_h, inner_w, self.theme.border);
+
+        // Virtualized body: query only rows overlapping body_rect.
+        let row_count = source.row_count();
+        let scroll_y = state.scroll_y.max(0);
+        let first_row = (scroll_y / row_h) as usize;
+        let sub_scroll = scroll_y % row_h;
+        let max_vis_rows = if body_h > 0 {
+            ((body_h + sub_scroll + row_h - 1) / row_h) as usize
+        } else {
+            0
+        };
+        let last_row = first_row.saturating_add(max_vis_rows).min(row_count);
+        let body_clip = body_rect.intersect(self.canvas.clip_rect());
+
+        if row_count > 0 && !body_clip.is_empty() {
+            for r in first_row..last_row {
+                let ry = body_rect.y0 + ((r - first_row) as i32) * row_h - sub_scroll;
+                let r_rect = IRect::new(inner_x, ry, inner_w, row_h);
+                let vis_row = r_rect.intersect(body_clip);
+                if vis_row.is_empty() {
+                    continue;
+                }
+                let key = source.row_key(r);
+                if self.input.pointer_clicked
+                    && let Some((px, py)) = self.input.pointer
+                    && vis_row.contains(px, py)
+                {
+                    state.selected_key = Some(key);
+                }
+                let is_selected = state.selected_key == Some(key);
+                if is_selected {
+                    self.canvas.fill_rect(vis_row, self.theme.accent);
+                }
+                let fg = if is_selected {
+                    self.theme.accent_text
+                } else {
+                    self.theme.text
+                };
+
+                let mut cx = inner_x - scroll_x;
+                for (c, col) in columns.iter().enumerate() {
+                    let cw = col.width.max(0);
+                    let cell_rect = IRect::new(cx, r_rect.y0, cw, r_rect.height());
+                    let vis_cell = cell_rect.intersect(vis_row);
+                    if !vis_cell.is_empty() {
+                        let cell_txt = source.cell_text(r, c);
+                        let max_px = (cw - 5).max(0);
+                        let tx = (cell_rect.x0 + 3).max(vis_cell.x0);
+                        let ty = r_rect.y0 + (r_rect.height() - fh).max(0) / 2;
+                        draw_text_line(
+                            self.font,
+                            self.canvas,
+                            tx,
+                            ty,
+                            clip_text_px(self.font, cell_txt, max_px),
+                            fg,
+                            None,
+                        );
+                    }
+                    cx = cx.saturating_add(cw);
+                }
+            }
+        }
+
+        TableOutput {
+            rect,
+            header_rect: hdr_rect,
+            body_rect,
+            sort_request,
+            selected_key: state.selected_key,
+            visible_range: (first_row.min(row_count), last_row),
+        }
+    }
+
     /// Custom immediate-mode drawing area (waveforms, gauges, charts; matches `cpui::Ui::canvas`).
     pub fn canvas_area(
         &mut self,
@@ -2459,6 +3139,23 @@ impl<'a, C: Canvas + ?Sized> Ui<'a, C> {
         let rect = self.alloc_rect(width, height);
         if !rect.intersect(self.canvas.clip_rect()).is_empty() {
             paint(self.canvas, rect, self.theme);
+        }
+        rect
+    }
+
+    /// Custom immediate-mode drawing area that also passes the visible clip rectangle
+    /// inverse-transformed into local `(0..width, 0..height)` coordinates so callers can
+    /// skip irrelevant tiles or image blocks before decoding.
+    pub fn canvas_area_damaged(
+        &mut self,
+        width: i32,
+        height: i32,
+        paint: impl FnOnce(&mut C, IRect, IRect, Theme),
+    ) -> IRect {
+        let rect = self.alloc_rect(width, height);
+        let local_clip = crate::canvas_local_clip(rect, self.canvas.clip_rect());
+        if !local_clip.is_empty() {
+            paint(self.canvas, rect, local_clip, self.theme);
         }
         rect
     }
@@ -2754,6 +3451,189 @@ impl<'a, C: Canvas + ?Sized> Ui<'a, C> {
         }
         action
     }
+
+    /// Modal confirmation dialog with a nested [`FocusScopeStack`] trap.
+    ///
+    /// Focus for the dialog's `NO` (`0`) and `OK` (`1`) buttons is isolated from
+    /// background widgets while `*open` is `true`, and restored (or clamped to `0`
+    /// if the triggering widget disappeared) when the dialog closes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dialog_scoped(
+        &mut self,
+        open: &mut bool,
+        title: &str,
+        message: &str,
+        screen: IRect,
+        scopes: &mut FocusScopeStack,
+        scope_id: u32,
+        background_focus: &mut usize,
+        background_count: usize,
+    ) -> DialogAction {
+        if !*open {
+            if scopes.top().is_some_and(|s| s.id == scope_id) {
+                *background_focus = scopes.pop(background_count);
+            }
+            return self.dialog(open, title, message, screen);
+        }
+
+        if scopes.top().is_none_or(|s| s.id != scope_id) {
+            let return_focus = scopes.active_focus(*background_focus, background_count);
+            let _ = scopes.push(scope_id, return_focus, 0, 2);
+        } else {
+            scopes.set_top_count(2);
+        }
+
+        let prev_focus = self.focus_index;
+        let prev_cursor = self.focus_cursor;
+        self.focus_index = scopes.active_focus(*background_focus, background_count);
+        self.focus_cursor = 0;
+
+        let action = self.dialog(open, title, message, screen);
+
+        self.focus_index = prev_focus;
+        self.focus_cursor = prev_cursor;
+
+        if !*open && scopes.top().is_some_and(|s| s.id == scope_id) {
+            let restored = scopes.pop(background_count);
+            if !scopes.is_active() {
+                *background_focus = restored;
+            }
+        }
+        action
+    }
+}
+
+/// Result of rendering a split static-scale / dynamic-needle gauge via [`Ui::gauge_cached`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GaugeFrame {
+    /// Outer gauge bounding box.
+    pub rect: IRect,
+    /// Bounding box invalidated by this frame (`prev_needle | cur_needle` on cache hit,
+    /// or `rect` on cache miss / fallback).
+    pub dirty: IRect,
+    /// `true` if the static background track arc was rasterized on this call.
+    pub scale_redrawn: bool,
+    /// Previous frame's needle bounding box, when available.
+    pub prev_needle_bounds: Option<IRect>,
+    /// Current frame's needle bounding box (includes the center hub).
+    pub needle_bounds: IRect,
+}
+
+/// Optional zero-heap static-scale cache for [`Ui::gauge_cached`].
+///
+/// Backed by a caller-provided slice of at least `size * size` [`Color`] pixels.
+/// Keeps track of how many times the static scale arc was rasterized via
+/// [`GaugeScaleCache::scale_draws`].
+pub struct GaugeScaleCache<'a> {
+    buf: &'a mut [Color],
+    rect: IRect,
+    border: Color,
+    bg: Color,
+    valid: bool,
+    last_needle: Option<IRect>,
+    scale_draws: u32,
+}
+
+impl<'a> GaugeScaleCache<'a> {
+    /// Creates an empty cache backed by `buf` (needs `size * size` pixels to activate).
+    #[inline]
+    pub fn new(buf: &'a mut [Color]) -> Self {
+        Self {
+            buf,
+            rect: IRect::EMPTY,
+            border: Color::BLACK,
+            bg: Color::BLACK,
+            valid: false,
+            last_needle: None,
+            scale_draws: 0,
+        }
+    }
+
+    /// Invalidates the cached scale so the next call re-rasterizes it.
+    #[inline]
+    pub fn invalidate(&mut self) {
+        self.valid = false;
+        self.last_needle = None;
+    }
+
+    /// Number of times the static scale arc has been rasterized into this cache.
+    #[inline]
+    pub fn scale_draws(&self) -> u32 {
+        self.scale_draws
+    }
+
+    /// Extra memory bytes backed by this cache's pixel buffer.
+    #[inline]
+    pub fn buffer_bytes(&self) -> usize {
+        self.buf.len().saturating_mul(core::mem::size_of::<Color>())
+    }
+}
+
+struct SliceCanvas<'a> {
+    buf: &'a mut [Color],
+    rect: IRect,
+}
+
+impl Canvas for SliceCanvas<'_> {
+    #[inline]
+    fn clip_rect(&self) -> IRect {
+        self.rect
+    }
+
+    #[inline]
+    fn clear(&mut self, color: Color) {
+        self.buf.fill(color);
+    }
+
+    #[inline]
+    fn set_pixel(&mut self, x: i32, y: i32, color: Color) {
+        if !self.rect.contains(x, y) {
+            return;
+        }
+        let w = self.rect.width().max(0) as usize;
+        let idx = (y - self.rect.y0) as usize * w + (x - self.rect.x0) as usize;
+        if let Some(slot) = self.buf.get_mut(idx) {
+            *slot = color;
+        }
+    }
+}
+
+fn blit_slice_region<C: Canvas + ?Sized>(
+    canvas: &mut C,
+    src_rect: IRect,
+    src: &[Color],
+    region: IRect,
+) {
+    let target = region.intersect(src_rect).intersect(canvas.clip_rect());
+    if target.is_empty() {
+        return;
+    }
+    let w = src_rect.width().max(0) as usize;
+    for y in target.y0..target.y1 {
+        let row_off = (y - src_rect.y0) as usize * w;
+        for x in target.x0..target.x1 {
+            let idx = row_off + (x - src_rect.x0) as usize;
+            if let Some(&color) = src.get(idx) {
+                canvas.set_pixel(x, y, color);
+            }
+        }
+    }
+}
+
+fn gauge_needle_bounds(bounds: IRect, p0: (f32, f32), p1: (f32, f32)) -> IRect {
+    let x0 = (p0.0 + 0.5) as i32;
+    let y0 = (p0.1 + 0.5) as i32;
+    let x1 = (p1.0 + 0.5) as i32;
+    let y1 = (p1.1 + 0.5) as i32;
+    let hub_x0 = p0.0 as i32 - 1;
+    let hub_y0 = p0.1 as i32 - 1;
+    let hub_x1 = hub_x0 + 3;
+    let hub_y1 = hub_y0 + 3;
+    let min_x = x0.min(x1).min(hub_x0) - 1;
+    let min_y = y0.min(y1).min(hub_y0) - 1;
+    let max_x = x0.max(x1).max(hub_x1) + 2;
+    let max_y = y0.max(y1).max(hub_y1) + 2;
+    IRect::new(min_x, min_y, (max_x - min_x).max(0), (max_y - min_y).max(0)).intersect(bounds)
 }
 
 fn draw_gauge_line<C: Canvas + ?Sized>(
@@ -2824,6 +3704,146 @@ fn draw_gauge_arc<C: Canvas + ?Sized>(
     }
 }
 
+/// Tail-follow and history-protection state for streaming or ring-buffered logs.
+///
+/// Tracks whether the viewport stays anchored to the newest row, accumulates
+/// unread rows while the user browses history, and keeps `scroll_offset` valid
+/// when a ring buffer evicts its oldest entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct LogFollowState {
+    scroll_offset: usize,
+    visible_rows: usize,
+    len: usize,
+    evicted_total: u64,
+    following: bool,
+    unread_count: usize,
+}
+
+impl LogFollowState {
+    /// Creates a new tail-following log state with the given viewport height in rows.
+    pub const fn new(visible_rows: usize) -> Self {
+        Self {
+            scroll_offset: 0,
+            visible_rows,
+            len: 0,
+            evicted_total: 0,
+            following: true,
+            unread_count: 0,
+        }
+    }
+
+    /// Current top row index within the live window (`0..len`).
+    #[inline]
+    pub const fn scroll_offset(&self) -> usize {
+        self.scroll_offset
+    }
+
+    /// Returns `true` when the viewport automatically tracks newly appended rows.
+    #[inline]
+    pub const fn following(&self) -> bool {
+        self.following
+    }
+
+    /// Number of rows appended while tail-following was paused.
+    #[inline]
+    pub const fn unread_count(&self) -> usize {
+        self.unread_count
+    }
+
+    /// Configured viewport height in rows.
+    #[inline]
+    pub const fn visible_rows(&self) -> usize {
+        self.visible_rows
+    }
+
+    /// Maximum valid `scroll_offset` for `len` live rows and `visible_rows` viewport height.
+    #[inline]
+    pub const fn max_scroll(len: usize, visible_rows: usize) -> usize {
+        len.saturating_sub(visible_rows)
+    }
+
+    /// Updates the viewport height in rows, keeping the offset anchored or clamped.
+    pub fn set_visible_rows(&mut self, visible_rows: usize) {
+        self.visible_rows = visible_rows;
+        let max = Self::max_scroll(self.len, self.visible_rows);
+        if self.following || self.scroll_offset > max {
+            self.scroll_offset = max;
+        }
+    }
+
+    /// Synchronizes state with the backing log window.
+    ///
+    /// - `len`: current number of live rows available in the buffer.
+    /// - `evicted_total`: cumulative number of oldest rows evicted so far.
+    pub fn sync(&mut self, len: usize, evicted_total: u64) {
+        let evicted_delta = evicted_total.saturating_sub(self.evicted_total);
+        let prev_total = (self.len as u64).saturating_add(self.evicted_total);
+        let curr_total = (len as u64).saturating_add(evicted_total);
+        let appended = curr_total.saturating_sub(prev_total);
+
+        self.len = len;
+        self.evicted_total = evicted_total;
+
+        let max = Self::max_scroll(len, self.visible_rows);
+        if self.following {
+            self.scroll_offset = max;
+            self.unread_count = 0;
+        } else {
+            let evicted_usize = evicted_delta.min(usize::MAX as u64) as usize;
+            let appended_usize = appended.min(usize::MAX as u64) as usize;
+            self.scroll_offset = self.scroll_offset.saturating_sub(evicted_usize).min(max);
+            self.unread_count = self.unread_count.saturating_add(appended_usize);
+        }
+    }
+
+    /// Scrolls the viewport by `delta` rows (negative scrolls up into history).
+    ///
+    /// Any upward scroll immediately disables tail-following. Scrolling down to
+    /// the bottom re-enables tail-following and clears unread count.
+    pub fn scroll_by(&mut self, delta: isize) {
+        let max = Self::max_scroll(self.len, self.visible_rows);
+        if delta < 0 {
+            self.following = false;
+            let step = delta.unsigned_abs();
+            self.scroll_offset = self.scroll_offset.saturating_sub(step).min(max);
+        } else if delta > 0 {
+            let next = self
+                .scroll_offset
+                .saturating_add(delta as usize)
+                .min(max);
+            self.scroll_offset = next;
+            if next == max {
+                self.following = true;
+                self.unread_count = 0;
+            }
+        }
+    }
+
+    /// Moves the viewport to `offset`, clamped to the valid live window.
+    ///
+    /// Moving above the bottom disables tail-following; moving to the bottom
+    /// re-enables tail-following and clears unread count.
+    pub fn scroll_to(&mut self, offset: usize) {
+        let max = Self::max_scroll(self.len, self.visible_rows);
+        let next = offset.min(max);
+        self.scroll_offset = next;
+        if next < max {
+            self.following = false;
+        } else {
+            self.following = true;
+            self.unread_count = 0;
+        }
+    }
+
+    /// Explicitly jumps to the bottom, re-enabling tail-following and clearing unread count.
+    pub fn jump_to_bottom(&mut self) {
+        self.following = true;
+        self.unread_count = 0;
+        self.scroll_offset = Self::max_scroll(self.len, self.visible_rows);
+    }
+}
+
 fn clip_text_px<'a>(font: &dyn TextFont, s: &'a str, max_px: i32) -> &'a str {
     if max_px <= 0 {
         return "";
@@ -2837,4 +3857,143 @@ fn clip_text_px<'a>(font: &dyn TextFont, s: &'a str, max_px: i32) -> &'a str {
         w += adv;
     }
     s
+}
+
+/// Integer-clock phase scheduler for discrete [`Ui::spinner`] indicators.
+///
+/// Computes the next visible phase transition timestamp from the phase count
+/// and cycle period so a main loop can coalesce wakeups instead of redrawing
+/// identical frames at the display refresh rate.
+///
+/// Uses an integer monotonic millisecond clock, never catches up missed steps
+/// when resuming from occlusion or a late wakeup, and allows immediate
+/// completion without waiting for the next scheduled phase transition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpinnerClock {
+    phases: u32,
+    period_ms: u32,
+    epoch_ms: u64,
+    last_phase: Option<u32>,
+    visible: bool,
+    active: bool,
+}
+
+impl SpinnerClock {
+    /// Default phase count matching [`Ui::spinner`] (8 dots).
+    pub const DEFAULT_PHASES: u32 = 8;
+
+    /// Creates a new scheduler with `phases` discrete steps per `period_ms`
+    /// millisecond cycle. `phases` and `period_ms` are clamped to at least 1.
+    #[inline]
+    pub const fn new(phases: u32, period_ms: u32) -> Self {
+        Self {
+            phases: if phases == 0 { 1 } else { phases },
+            period_ms: if period_ms == 0 { 1 } else { period_ms },
+            epoch_ms: 0,
+            last_phase: None,
+            visible: true,
+            active: true,
+        }
+    }
+
+    /// Creates a scheduler configured for `steps_per_sec` discrete transitions
+    /// per second across `phases` steps (e.g. `8` phases, `8` steps/s => 1000 ms period).
+    #[inline]
+    pub const fn from_steps_per_sec(phases: u32, steps_per_sec: u32) -> Self {
+        let p = if phases == 0 { 1 } else { phases };
+        let sps = if steps_per_sec == 0 { 1 } else { steps_per_sec };
+        let period_ms = ((p as u64).saturating_mul(1000) / (sps as u64)) as u32;
+        Self::new(p, if period_ms == 0 { 1 } else { period_ms })
+    }
+
+    /// Resets the clock epoch to `now_ms`, clears the last rendered phase, and
+    /// marks the spinner active.
+    #[inline]
+    pub fn reset(&mut self, now_ms: u64) {
+        self.epoch_ms = now_ms;
+        self.last_phase = None;
+        self.active = true;
+    }
+
+    /// Updates visibility. When hidden, no wakeups are scheduled. When
+    /// becoming visible again, the epoch re-anchors to `now_ms` so missed
+    /// phases are never replayed.
+    #[inline]
+    pub fn set_visible(&mut self, visible: bool, now_ms: u64) {
+        if visible && !self.visible {
+            self.epoch_ms = now_ms;
+            self.last_phase = None;
+        }
+        self.visible = visible;
+    }
+
+    /// Marks the spinner as completed/stopped so the caller can redraw
+    /// immediately without waiting for the next phase wakeup.
+    #[inline]
+    pub fn complete(&mut self) {
+        self.active = false;
+    }
+
+    /// Returns whether the spinner is still active (not completed).
+    #[inline]
+    pub const fn is_active(&self) -> bool {
+        self.active
+    }
+
+    /// Returns the number of discrete phases per cycle.
+    #[inline]
+    pub const fn phases(&self) -> u32 {
+        self.phases
+    }
+
+    /// Returns the full cycle period in milliseconds.
+    #[inline]
+    pub const fn period_ms(&self) -> u32 {
+        self.period_ms
+    }
+
+    /// Returns the monotonic step index at `now_ms`.
+    #[inline]
+    pub fn step_at(&self, now_ms: u64) -> u64 {
+        let elapsed = now_ms.saturating_sub(self.epoch_ms);
+        elapsed.saturating_mul(self.phases as u64) / (self.period_ms as u64)
+    }
+
+    /// Returns the discrete phase (`0..phases`) at `now_ms`.
+    #[inline]
+    pub fn phase_at(&self, now_ms: u64) -> u32 {
+        (self.step_at(now_ms) % (self.phases as u64)) as u32
+    }
+
+    /// Returns the next monotonic timestamp (ms) when the phase will change,
+    /// or `None` when hidden or completed.
+    #[inline]
+    pub fn next_wake_ms(&self, now_ms: u64) -> Option<u64> {
+        if !self.active || !self.visible {
+            return None;
+        }
+        let next_step = self.step_at(now_ms).saturating_add(1);
+        let num = next_step.saturating_mul(self.period_ms as u64);
+        let den = self.phases as u64;
+        // Ceiling division so we never wake strictly before the phase changes.
+        let offset = num.saturating_add(den - 1) / den;
+        Some(self.epoch_ms.saturating_add(offset))
+    }
+
+    /// Polls at `now_ms`. Returns `(phase, changed, next_wake_ms)`.
+    ///
+    /// `changed` is `true` only on the first visible poll or when the discrete
+    /// phase actually changes, avoiding redundant screen writes.
+    #[inline]
+    pub fn poll(&mut self, now_ms: u64) -> (u32, bool, Option<u64>) {
+        let phase = self.phase_at(now_ms);
+        if !self.active || !self.visible {
+            return (phase, false, None);
+        }
+        let changed = self.last_phase != Some(phase);
+        if changed {
+            self.last_phase = Some(phase);
+        }
+        (phase, changed, self.next_wake_ms(now_ms))
+    }
 }

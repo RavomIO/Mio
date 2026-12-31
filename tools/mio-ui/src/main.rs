@@ -1,5 +1,19 @@
+mod format_glyphs;
+mod anim;
+mod atlas;
+mod svg_import;
+mod prune;
+mod dsl_diag;
+mod components;
+mod deps;
+mod codegen;
+mod contrast;
+mod angle_atlas;
 mod check;
+#[allow(dead_code)]
+mod fold;
 mod project;
+mod replay_diff;
 mod terminal;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -76,6 +90,15 @@ enum Action {
         /// 以带版本号的 JSON 文档输出结果
         #[arg(long)]
         json: bool,
+        /// 按确定时间戳清单逐帧对比参考 PPM 图像（无窗口 CI 可用）
+        #[arg(long)]
+        diff_manifest: Option<PathBuf>,
+        /// 发现首个差异帧时写入高亮差异图（PPM）的目录
+        #[arg(long)]
+        diff_out: Option<PathBuf>,
+        /// 逐帧像素对比格式（默认使用清单配置；rgb565 使用高位截断与位复制展开）
+        #[arg(long, value_enum)]
+        pixel_format: Option<replay_diff::PixelFormat>,
     },
     /// 使用超采样抗锯齿（SSAA）预烘焙矢量图标为 8-bpp `<Name><Size>.mask` 文件
     BakeIcons {
@@ -91,6 +114,27 @@ enum Action {
         /// 图标规格列表，格式 `<IconName>:<Size>`（例如 `Bluetooth:18 ChevronUp:16`）
         #[arg(required = true)]
         specs: Vec<String>,
+    },
+    /// 为旋转图标烘焙可选离线离散角度图集 `<Name><Size>_<Steps>.atlas` 并输出对比报告
+    BakeAngleAtlas {
+        /// 输出目录（不存在时自动创建）
+        #[arg(long)]
+        out: PathBuf,
+        /// 图标规格，格式 `<IconName>:<Size>`（例如 `ChevronUp:16`）
+        #[arg(long)]
+        icon: String,
+        /// 离散方向数（可多次指定或逗号分隔，默认 16,32,64）
+        #[arg(long, value_delimiter = ',', default_values_t = vec![16, 32, 64])]
+        steps: Vec<usize>,
+        /// 超采样倍率（1..=8，默认 8）
+        #[arg(long, default_value_t = 8)]
+        ss: u8,
+        /// Alpha Gamma 曲线（如 0.85 用于浅底笔画增强，1.0 表示线性）
+        #[arg(long, default_value_t = 0.85)]
+        gamma: f32,
+        /// 以 JSON 数组输出指标报告
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -538,6 +582,78 @@ fn execute_project_replay(root: &Path, case: &str) -> std::result::Result<String
     Err("回放执行失败".into())
 }
 
+fn run_replay_diff(
+    manifest: &Path,
+    diff_out: Option<&Path>,
+    pixel_format: Option<replay_diff::PixelFormat>,
+    json: bool,
+) -> Result<()> {
+    let (case, frames_checked, format, failure) =
+        replay_diff::run_manifest_diff(manifest, pixel_format, diff_out)?;
+    if let Some(diff) = failure {
+        if json {
+            let doc = serde_json::json!({
+                "schema_version": 1,
+                "command": "replay",
+                "mode": "frame_diff",
+                "status": "error",
+                "case": case,
+                "pixel_format": format.as_str(),
+                "frames_checked": frames_checked,
+                "stage": "pixel_diff",
+                "first_mismatch": diff,
+            });
+            println!("{}", serde_json::to_string(&doc)?);
+            bail!(SilentExit);
+        }
+        let mut details = vec![
+            format!("量化格式：{}", diff.pixel_format),
+            format!(
+                "首个差异像素：({}, {})，期望 {:?}，实际 {:?}",
+                diff.first_x, diff.first_y, diff.expected_rgb, diff.actual_rgb
+            ),
+            format!(
+                "差异包围盒：({}, {})..=({}, {})",
+                diff.bbox.min_x, diff.bbox.min_y, diff.bbox.max_x, diff.bbox.max_y
+            ),
+            format!(
+                "差异像素数：{} / {}",
+                diff.diff_pixels, diff.total_pixels
+            ),
+        ];
+        if let Some(path) = &diff.diff_image {
+            details.push(format!("差异图：{path}"));
+        }
+        return Err(anyhow!(GuidedError {
+            summary: format!(
+                "逐帧像素差异：用例 `{case}` 第 {} 帧 (t={}ms, {}) 与参考图不一致",
+                diff.frame, diff.timestamp_ms, diff.label
+            ),
+            details,
+            hint: Some("检查动画中间帧渲染逻辑或参考图基准".into()),
+        }));
+    }
+
+    if json {
+        let doc = serde_json::json!({
+            "schema_version": 1,
+            "command": "replay",
+            "mode": "frame_diff",
+            "status": "ok",
+            "case": case,
+            "pixel_format": format.as_str(),
+            "frames_checked": frames_checked,
+        });
+        println!("{}", serde_json::to_string(&doc)?);
+    } else {
+        println!(
+            "replay diff `{case}` ({}): OK ({frames_checked} frames verified, 0 pixel mismatches)",
+            format.as_str()
+        );
+    }
+    Ok(())
+}
+
 fn run_replay(case_arg: Option<String>, json: bool) -> Result<()> {
     let cwd = env::current_dir()?;
     let cfg = match ProjectConfig::load_from(&cwd) {
@@ -799,6 +915,54 @@ fn run_bake_icons(out: PathBuf, ss: u8, gamma: f32, specs: Vec<String>) -> Resul
     Ok(())
 }
 
+fn run_bake_angle_atlas(
+    out: PathBuf,
+    icon_spec: String,
+    steps_list: Vec<usize>,
+    ss: u8,
+    gamma: f32,
+    json: bool,
+) -> Result<()> {
+    ensure!(
+        (1..=8).contains(&ss),
+        "超采样倍率 `--ss` 必须在 1..=8 之间（当前为 {ss}）"
+    );
+    ensure!(
+        gamma.is_finite() && gamma > 0.0 && gamma <= 10.0,
+        "Gamma 参数 `--gamma` 必须在 (0.0, 10.0] 范围内（当前为 {gamma}）"
+    );
+    let gamma_x100 = (gamma * 100.0).round().clamp(1.0, u16::MAX as f32) as u16;
+    let (icon, size) = parse_icon_spec(&icon_spec)?;
+
+    let mut reports = Vec::with_capacity(steps_list.len());
+    for steps in steps_list {
+        reports.push(angle_atlas::bake_angle_atlas(
+            icon, size, steps, ss, gamma_x100, &out,
+        )?);
+    }
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&reports)?);
+    } else {
+        for r in &reports {
+            println!(
+                "{}:{} steps={} flash={}B max_err={:.2}deg drift={:.3}px wrap=(359.9->{},360.0->{}) lookup={}ns rotate={}ns",
+                r.icon,
+                r.size,
+                r.steps,
+                r.flash_bytes,
+                r.max_angle_error_deg,
+                r.max_center_drift_px,
+                r.wrap_index_359_9,
+                r.wrap_index_360_0,
+                r.atlas_lookup_ns,
+                r.runtime_rotate_ns,
+            );
+        }
+    }
+    Ok(())
+}
+
 fn run_cli() -> Result<()> {
     match Cli::parse().command {
         Action::New {
@@ -821,13 +985,33 @@ fn run_cli() -> Result<()> {
         },
         Action::Preview => run_preview(),
         Action::Check { json } => run_check(json),
-        Action::Replay { case, json } => run_replay(case, json),
+        Action::Replay {
+            case,
+            json,
+            diff_manifest,
+            diff_out,
+            pixel_format,
+        } => {
+            if let Some(manifest) = diff_manifest {
+                run_replay_diff(&manifest, diff_out.as_deref(), pixel_format, json)
+            } else {
+                run_replay(case, json)
+            }
+        }
         Action::BakeIcons {
             out,
             ss,
             gamma,
             specs,
         } => run_bake_icons(out, ss, gamma, specs),
+        Action::BakeAngleAtlas {
+            out,
+            icon,
+            steps,
+            ss,
+            gamma,
+            json,
+        } => run_bake_angle_atlas(out, icon, steps, ss, gamma, json),
     }
 }
 

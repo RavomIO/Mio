@@ -8,6 +8,7 @@ pub static FONT_CJK_12_1BPP: PackedFont = PackedFont {
     bpp: 1,
     glyphs: &FONT_CJK_12_1BPP_GLYPHS,
     data: &FONT_CJK_12_1BPP_DATA,
+    kern_pairs: &[],
 };
 
 static FONT_CJK_12_1BPP_GLYPHS: [PackedGlyph; 344] = [
@@ -633,6 +634,7 @@ pub static FONT_CJK_15_4BPP: PackedFont = PackedFont {
     bpp: 4,
     glyphs: &FONT_CJK_15_4BPP_GLYPHS,
     data: &FONT_CJK_15_4BPP_DATA,
+    kern_pairs: &[],
 };
 
 static FONT_CJK_15_4BPP_GLYPHS: [PackedGlyph; 344] = [
@@ -2418,6 +2420,7 @@ pub static FONT_CJK_20_4BPP: PackedFont = PackedFont {
     bpp: 4,
     glyphs: &FONT_CJK_20_4BPP_GLYPHS,
     data: &FONT_CJK_20_4BPP_DATA,
+    kern_pairs: &[],
 };
 
 static FONT_CJK_20_4BPP_GLYPHS: [PackedGlyph; 344] = [

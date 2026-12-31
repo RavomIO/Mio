@@ -2,9 +2,142 @@
 
 use crate::project::{BufferBudget, ProjectConfig};
 use anyhow::{Context, Result};
-use mio_embedded::{FONT_CJK_12_1BPP, FONT_CJK_15_4BPP, FONT_CJK_20_4BPP, PackedFont};
+use mio_embedded::{
+    FONT_CJK_12_1BPP, FONT_CJK_15_4BPP, FONT_CJK_20_4BPP, IRect, PackedFont, ScreenTier,
+    VisibilityMask,
+};
 use serde::Serialize;
 use std::{fs, path::Path};
+
+/// Default cross-screen matrix for layout overflow and reachability diagnostics.
+#[cfg_attr(not(test), allow(dead_code))]
+pub const DEFAULT_LAYOUT_SCREENS: &[(i32, i32)] = &[(128, 64), (284, 240), (320, 240)];
+
+/// A declarative layout node evaluated across screen tiers.
+#[derive(Debug, Clone)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub struct LayoutNodeInput {
+    pub id: String,
+    pub rect: IRect,
+    pub visibility: VisibilityMask,
+    pub interactive: bool,
+    pub focusable: bool,
+    /// When `true`, expected clipping or overflow is explicitly ignored.
+    pub ignore_clip: bool,
+}
+
+/// A cross-screen geometry or focus-reachability diagnostic.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub struct LayoutDiagnostic {
+    pub kind: &'static str,
+    pub node_id: String,
+    pub screen_width: i32,
+    pub screen_height: i32,
+    pub tier: &'static str,
+    pub rect: [i32; 4],
+    pub message: String,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn tier_name(tier: ScreenTier) -> &'static str {
+    match tier {
+        ScreenTier::Compact => "compact",
+        ScreenTier::Medium => "medium",
+        ScreenTier::Large => "large",
+    }
+}
+
+/// Checks layout nodes across a matrix of screen sizes using [`ScreenTier`] and [`VisibilityMask`].
+///
+/// Reports:
+/// - `zero_area`: node width or height is `<= 0`
+/// - `fully_clipped`: visible node does not intersect the screen at all (unless `ignore_clip`)
+/// - `out_of_bounds`: visible node extends outside the screen bounds (unless `ignore_clip`)
+/// - `unreachable_focus`: interactive node is not focusable
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn check_layout_across_screens(
+    nodes: &[LayoutNodeInput],
+    screens: &[(i32, i32)],
+) -> Vec<LayoutDiagnostic> {
+    let mut diagnostics = Vec::new();
+    for &(w, h) in screens {
+        let screen = IRect::new(0, 0, w, h);
+        let tier = ScreenTier::from_rect(screen);
+        let tname = tier_name(tier);
+        for node in nodes {
+            if !node.visibility.matches(tier) {
+                continue;
+            }
+            let r = node.rect;
+            let rect_arr = [r.x0, r.y0, r.x1, r.y1];
+
+            if r.width() <= 0 || r.height() <= 0 {
+                diagnostics.push(LayoutDiagnostic {
+                    kind: "zero_area",
+                    node_id: node.id.clone(),
+                    screen_width: w,
+                    screen_height: h,
+                    tier: tname,
+                    rect: rect_arr,
+                    message: format!(
+                        "node '{}' has zero/negative area {:?} on {}x{} ({})",
+                        node.id, rect_arr, w, h, tname
+                    ),
+                });
+            } else if !node.ignore_clip {
+                let clipped = r.intersect(screen);
+                if clipped.width() <= 0 || clipped.height() <= 0 {
+                    diagnostics.push(LayoutDiagnostic {
+                        kind: "fully_clipped",
+                        node_id: node.id.clone(),
+                        screen_width: w,
+                        screen_height: h,
+                        tier: tname,
+                        rect: rect_arr,
+                        message: format!(
+                            "node '{}' is fully clipped {:?} outside {}x{} ({})",
+                            node.id, rect_arr, w, h, tname
+                        ),
+                    });
+                } else if r.x0 < screen.x0
+                    || r.y0 < screen.y0
+                    || r.x1 > screen.x1
+                    || r.y1 > screen.y1
+                {
+                    diagnostics.push(LayoutDiagnostic {
+                        kind: "out_of_bounds",
+                        node_id: node.id.clone(),
+                        screen_width: w,
+                        screen_height: h,
+                        tier: tname,
+                        rect: rect_arr,
+                        message: format!(
+                            "node '{}' overflows bounds {:?} on {}x{} ({})",
+                            node.id, rect_arr, w, h, tname
+                        ),
+                    });
+                }
+            }
+
+            if node.interactive && !node.focusable {
+                diagnostics.push(LayoutDiagnostic {
+                    kind: "unreachable_focus",
+                    node_id: node.id.clone(),
+                    screen_width: w,
+                    screen_height: h,
+                    tier: tname,
+                    rect: rect_arr,
+                    message: format!(
+                        "interactive node '{}' has no reachable focus {:?} on {}x{} ({})",
+                        node.id, rect_arr, w, h, tname
+                    ),
+                });
+            }
+        }
+    }
+    diagnostics
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct MissingGlyph {
@@ -289,4 +422,123 @@ pub fn run_static_check(root: &Path, cfg: &ProjectConfig) -> Result<CheckReport>
         scanned_files,
         missing_glyphs,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(
+        id: &str,
+        rect: IRect,
+        visibility: VisibilityMask,
+        interactive: bool,
+        focusable: bool,
+        ignore_clip: bool,
+    ) -> LayoutNodeInput {
+        LayoutNodeInput {
+            id: id.to_owned(),
+            rect,
+            visibility,
+            interactive,
+            focusable,
+            ignore_clip,
+        }
+    }
+
+    #[test]
+    fn default_screens_cover_required_tiers() {
+        assert_eq!(DEFAULT_LAYOUT_SCREENS, &[(128, 64), (284, 240), (320, 240)]);
+    }
+
+    #[test]
+    fn detects_overflow_zero_area_clipped_and_unreachable_focus() {
+        let nodes = vec![
+            node(
+                "ok_btn",
+                IRect::new(4, 4, 40, 16),
+                VisibilityMask::ALL,
+                true,
+                true,
+                false,
+            ),
+            node(
+                "zero_box",
+                IRect::new(10, 10, 0, 12),
+                VisibilityMask::ALL,
+                false,
+                false,
+                false,
+            ),
+            node(
+                "clipped_far",
+                IRect::new(400, 10, 30, 12),
+                VisibilityMask::ALL,
+                false,
+                false,
+                false,
+            ),
+            node(
+                "overflow_x",
+                IRect::new(100, 10, 40, 12),
+                VisibilityMask::ALL,
+                false,
+                false,
+                false,
+            ),
+            node(
+                "no_focus_btn",
+                IRect::new(8, 24, 40, 16),
+                VisibilityMask::ALL,
+                true,
+                false,
+                false,
+            ),
+        ];
+
+        let diags = check_layout_across_screens(&nodes, DEFAULT_LAYOUT_SCREENS);
+
+        assert!(diags.iter().any(|d| d.kind == "zero_area"
+            && d.node_id == "zero_box"
+            && (d.screen_width, d.screen_height) == (128, 64)));
+        assert!(diags.iter().any(|d| d.kind == "fully_clipped"
+            && d.node_id == "clipped_far"
+            && (d.screen_width, d.screen_height) == (284, 240)));
+        assert!(diags.iter().any(|d| d.kind == "out_of_bounds"
+            && d.node_id == "overflow_x"
+            && (d.screen_width, d.screen_height) == (128, 64)
+            && d.rect == [100, 10, 140, 22]));
+        assert!(!diags.iter().any(|d| d.kind == "out_of_bounds"
+            && d.node_id == "overflow_x"
+            && (d.screen_width, d.screen_height) == (320, 240)));
+        assert!(diags.iter().any(|d| d.kind == "unreachable_focus"
+            && d.node_id == "no_focus_btn"
+            && (d.screen_width, d.screen_height) == (320, 240)));
+        assert!(!diags.iter().any(|d| d.node_id == "ok_btn"));
+    }
+
+    #[test]
+    fn respects_visibility_mask_and_ignore_clip() {
+        let nodes = vec![
+            node(
+                "medium_only_panel",
+                IRect::new(150, 10, 80, 40),
+                VisibilityMask::MEDIUM_AND_UP,
+                false,
+                false,
+                false,
+            ),
+            node(
+                "expected_clip",
+                IRect::new(120, 10, 40, 20),
+                VisibilityMask::ALL,
+                false,
+                false,
+                true,
+            ),
+        ];
+
+        let diags = check_layout_across_screens(&nodes, DEFAULT_LAYOUT_SCREENS);
+        assert!(diags.is_empty(), "expected no diagnostics, got {diags:?}");
+    }
 }

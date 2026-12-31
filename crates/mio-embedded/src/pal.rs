@@ -205,6 +205,90 @@ pub struct FrameInput {
     pub agent_state: AgentState,
 }
 
+impl FrameInput {
+    /// Returns a copy containing only persistent input state (`pointer`, `pointer_down`,
+    /// `focus_index`, `agent_state`) with all one-shot events and deltas cleared.
+    #[inline]
+    pub const fn persistent_state(&self) -> Self {
+        Self {
+            ui: Input {
+                pointer: self.ui.pointer,
+                pointer_down: self.ui.pointer_down,
+                pointer_clicked: false,
+                confirm: false,
+            },
+            focus_index: self.focus_index,
+            adjust_delta: 0,
+            interacted: false,
+            redraw_requested: false,
+            quit_requested: false,
+            voice_intent: None,
+            voice_confidence: 0,
+            gesture: None,
+            agent_context: None,
+            agent_state: self.agent_state,
+        }
+    }
+
+    /// Returns `true` if any one-shot event or non-zero delta is pending consumption.
+    #[inline]
+    pub const fn has_events(&self) -> bool {
+        self.ui.pointer_clicked
+            || self.ui.confirm
+            || self.adjust_delta != 0
+            || self.interacted
+            || self.redraw_requested
+            || self.quit_requested
+            || self.voice_intent.is_some()
+            || self.gesture.is_some()
+            || self.agent_context.is_some()
+    }
+
+    /// Moves all one-shot events and deltas out of `self` for the update phase while keeping
+    /// persistent state (`pointer`, `pointer_down`, `focus_index`, `agent_state`) intact for
+    /// repeated measure passes, multi-strip rendering, and subsequent frames.
+    #[inline]
+    pub fn take_events(&mut self) -> Self {
+        let taken = *self;
+        *self = self.persistent_state();
+        taken
+    }
+
+    /// Merges a later input batch `next` into `self` while preserving event ordering.
+    ///
+    /// - Persistent state (`pointer_down`, `focus_index`, `agent_state`) updates from `next`;
+    ///   `ui.pointer` is updated when `next.ui.pointer` is `Some`.
+    /// - `adjust_delta` accumulates with saturation.
+    /// - One-shot boolean flags (`pointer_clicked`, `confirm`, `interacted`, `redraw_requested`,
+    ///   `quit_requested`) are combined with logical OR.
+    /// - Latest semantic events (`voice_intent`/`voice_confidence`, `gesture`, `agent_context`)
+    ///   from `next` override earlier values when present.
+    pub fn merge(&mut self, next: Self) {
+        if next.ui.pointer.is_some() {
+            self.ui.pointer = next.ui.pointer;
+        }
+        self.ui.pointer_down = next.ui.pointer_down;
+        self.ui.pointer_clicked |= next.ui.pointer_clicked;
+        self.ui.confirm |= next.ui.confirm;
+        self.focus_index = next.focus_index;
+        self.adjust_delta = self.adjust_delta.saturating_add(next.adjust_delta);
+        self.interacted |= next.interacted;
+        self.redraw_requested |= next.redraw_requested;
+        self.quit_requested |= next.quit_requested;
+        if next.voice_intent.is_some() {
+            self.voice_intent = next.voice_intent;
+            self.voice_confidence = next.voice_confidence;
+        }
+        if next.gesture.is_some() {
+            self.gesture = next.gesture;
+        }
+        if next.agent_context.is_some() {
+            self.agent_context = next.agent_context;
+        }
+        self.agent_state = next.agent_state;
+    }
+}
+
 /// Zero-allocation stateful tracker converting discrete [`PalEvent`]s into per-frame [`FrameInput`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct InputTracker {
@@ -527,20 +611,53 @@ impl InputSource for NullInput {
     }
 }
 
+/// Polling policy for [`MergedInput`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MergedInputPolicy {
+    /// Always polls `primary` before `secondary` (default, backward-compatible).
+    #[default]
+    PrimaryFirst,
+    /// Alternates preferred source after each delivered event to prevent starvation.
+    RoundRobin,
+    /// Polls `primary` at most `max_consecutive` times in a row before checking `secondary`.
+    /// A value of `0` is treated as `1`.
+    PrimaryQuota(u8),
+}
+
 /// Zero-allocation [`InputSource`] multiplexer combining two decoupled input sources
 /// (e.g. physical GPIO keypad + voice/NPU semantic event source).
 ///
-/// Polls `primary` first; when empty, polls `secondary`.
+/// Defaults to [`MergedInputPolicy::PrimaryFirst`], polling `primary` before `secondary`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MergedInput<A, B> {
     primary: A,
     secondary: B,
+    policy: MergedInputPolicy,
+    prefer_secondary: bool,
+    primary_streak: u8,
 }
 
 impl<A, B> MergedInput<A, B> {
     /// Creates a composite input source polling `primary` before `secondary`.
     pub const fn new(primary: A, secondary: B) -> Self {
-        Self { primary, secondary }
+        Self::with_policy(primary, secondary, MergedInputPolicy::PrimaryFirst)
+    }
+
+    /// Creates a composite input source with an explicit polling [`MergedInputPolicy`].
+    pub const fn with_policy(primary: A, secondary: B, policy: MergedInputPolicy) -> Self {
+        Self {
+            primary,
+            secondary,
+            policy,
+            prefer_secondary: false,
+            primary_streak: 0,
+        }
+    }
+
+    /// Returns the active polling policy.
+    #[inline]
+    pub const fn policy(&self) -> MergedInputPolicy {
+        self.policy
     }
 
     /// Borrows `(primary, secondary)`.
@@ -571,9 +688,784 @@ where
 
     #[inline]
     fn poll_event(&mut self) -> Result<Option<PalEvent>, Self::Error> {
-        if let Some(ev) = self.primary.poll_event()? {
-            return Ok(Some(ev));
+        match self.policy {
+            MergedInputPolicy::PrimaryFirst => {
+                if let Some(ev) = self.primary.poll_event()? {
+                    return Ok(Some(ev));
+                }
+                self.secondary.poll_event()
+            }
+            MergedInputPolicy::RoundRobin => {
+                if self.prefer_secondary {
+                    if let Some(ev) = self.secondary.poll_event()? {
+                        self.prefer_secondary = false;
+                        return Ok(Some(ev));
+                    }
+                    if let Some(ev) = self.primary.poll_event()? {
+                        self.prefer_secondary = true;
+                        return Ok(Some(ev));
+                    }
+                    Ok(None)
+                } else {
+                    if let Some(ev) = self.primary.poll_event()? {
+                        self.prefer_secondary = true;
+                        return Ok(Some(ev));
+                    }
+                    if let Some(ev) = self.secondary.poll_event()? {
+                        self.prefer_secondary = false;
+                        return Ok(Some(ev));
+                    }
+                    Ok(None)
+                }
+            }
+            MergedInputPolicy::PrimaryQuota(limit) => {
+                let quota = limit.max(1);
+                if self.primary_streak >= quota {
+                    if let Some(ev) = self.secondary.poll_event()? {
+                        self.primary_streak = 0;
+                        return Ok(Some(ev));
+                    }
+                    if let Some(ev) = self.primary.poll_event()? {
+                        self.primary_streak = quota;
+                        return Ok(Some(ev));
+                    }
+                    self.primary_streak = 0;
+                    Ok(None)
+                } else {
+                    if let Some(ev) = self.primary.poll_event()? {
+                        self.primary_streak = self.primary_streak.saturating_add(1);
+                        return Ok(Some(ev));
+                    }
+                    self.primary_streak = 0;
+                    self.secondary.poll_event()
+                }
+            }
         }
-        self.secondary.poll_event()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn take_events_preserves_persistent_state_across_measure_and_strips() {
+        let mut frame = FrameInput {
+            ui: Input {
+                pointer: Some((24, 16)),
+                pointer_down: true,
+                pointer_clicked: true,
+                confirm: true,
+            },
+            focus_index: 2,
+            adjust_delta: 3,
+            interacted: true,
+            redraw_requested: true,
+            quit_requested: true,
+            voice_intent: Some(VoiceIntent::Confirm),
+            voice_confidence: 92,
+            gesture: Some(GestureKind::Tap),
+            agent_context: Some(AgentContext::FocusTarget(2)),
+            agent_state: AgentState::Listening,
+        };
+
+        assert!(frame.has_events());
+
+        let update = frame.take_events();
+        assert!(update.has_events());
+        assert_eq!(update.ui.pointer, Some((24, 16)));
+        assert!(update.ui.pointer_down);
+        assert!(update.ui.pointer_clicked);
+        assert!(update.ui.confirm);
+        assert_eq!(update.adjust_delta, 3);
+        assert!(update.interacted);
+        assert!(update.redraw_requested);
+        assert!(update.quit_requested);
+        assert_eq!(update.voice_intent, Some(VoiceIntent::Confirm));
+        assert_eq!(update.voice_confidence, 92);
+        assert_eq!(update.gesture, Some(GestureKind::Tap));
+        assert_eq!(update.agent_context, Some(AgentContext::FocusTarget(2)));
+        assert_eq!(update.agent_state, AgentState::Listening);
+
+        // Repeated measure passes and multi-strip rendering read `frame` after `take_events`.
+        assert!(!frame.has_events());
+        assert_eq!(frame.ui.pointer, Some((24, 16)));
+        assert!(frame.ui.pointer_down);
+        assert_eq!(frame.focus_index, 2);
+        assert_eq!(frame.agent_state, AgentState::Listening);
+        assert!(!frame.ui.pointer_clicked);
+        assert!(!frame.ui.confirm);
+        assert_eq!(frame.adjust_delta, 0);
+        assert!(!frame.interacted);
+        assert!(!frame.redraw_requested);
+        assert!(!frame.quit_requested);
+        assert_eq!(frame.voice_intent, None);
+        assert_eq!(frame.voice_confidence, 0);
+        assert_eq!(frame.gesture, None);
+        assert_eq!(frame.agent_context, None);
+
+        // Second consume yields no one-shot events while held state stays visible.
+        let second_pass = frame.take_events();
+        assert!(!second_pass.has_events());
+        assert!(second_pass.ui.pointer_down);
+        assert!(!second_pass.ui.pointer_clicked);
+        assert_eq!(second_pass.adjust_delta, 0);
+    }
+
+    #[test]
+    fn merge_batches_preserves_event_order_and_accumulates_deltas() {
+        let mut first = FrameInput {
+            ui: Input {
+                pointer: Some((10, 20)),
+                pointer_down: true,
+                pointer_clicked: false,
+                confirm: false,
+            },
+            focus_index: 1,
+            adjust_delta: 2,
+            interacted: true,
+            redraw_requested: false,
+            quit_requested: false,
+            voice_intent: Some(VoiceIntent::Wake),
+            voice_confidence: 60,
+            gesture: Some(GestureKind::Tap),
+            agent_context: Some(AgentContext::StateChanged(AgentState::Listening)),
+            agent_state: AgentState::Listening,
+        };
+
+        let second = FrameInput {
+            ui: Input {
+                pointer: None,
+                pointer_down: false,
+                pointer_clicked: true,
+                confirm: true,
+            },
+            focus_index: 3,
+            adjust_delta: -5,
+            interacted: true,
+            redraw_requested: true,
+            quit_requested: false,
+            voice_intent: Some(VoiceIntent::Cancel),
+            voice_confidence: 88,
+            gesture: None,
+            agent_context: Some(AgentContext::StateChanged(AgentState::Thinking)),
+            agent_state: AgentState::Thinking,
+        };
+
+        first.merge(second);
+
+        assert_eq!(first.ui.pointer, Some((10, 20)));
+        assert!(!first.ui.pointer_down);
+        assert!(first.ui.pointer_clicked);
+        assert!(first.ui.confirm);
+        assert_eq!(first.focus_index, 3);
+        assert_eq!(first.adjust_delta, -3);
+        assert!(first.interacted);
+        assert!(first.redraw_requested);
+        assert!(!first.quit_requested);
+        assert_eq!(first.voice_intent, Some(VoiceIntent::Cancel));
+        assert_eq!(first.voice_confidence, 88);
+        assert_eq!(first.gesture, Some(GestureKind::Tap));
+        assert_eq!(
+            first.agent_context,
+            Some(AgentContext::StateChanged(AgentState::Thinking))
+        );
+        assert_eq!(first.agent_state, AgentState::Thinking);
+    }
+}
+
+/// Reason an active pointer capture was cancelled before committing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum PointerCancelReason {
+    /// A modal dialog or popup interrupted the active press/drag.
+    ModalInterrupt,
+    /// The device or window lost focus while the pointer was held.
+    FocusLost,
+    /// The captured widget was removed (e.g. page closed while pressed).
+    WidgetRemoved,
+    /// Explicit caller-initiated cancellation.
+    Explicit,
+}
+
+/// High-level pointer sequence event routed through [`PointerCapture`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum PointerEventKind {
+    /// Pointer pressed on `target` at `(x, y)`.
+    Down { target: u32, x: i32, y: i32 },
+    /// Pointer moved to `(x, y)`.
+    Move { x: i32, y: i32 },
+    /// Pointer released at `(x, y)` (over optional `target`).
+    Up { target: Option<u32>, x: i32, y: i32 },
+    /// Pointer sequence cancelled for `reason`.
+    Cancel(PointerCancelReason),
+}
+
+/// Dispatch result produced by [`PointerCapture`] for a single pointer event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum PointerDispatch {
+    /// No active capture owns this event; no widget commit should occur.
+    Ignored,
+    /// `target` acquired capture for a new press sequence.
+    Captured { target: u32, x: i32, y: i32 },
+    /// The captured `target` received a move update.
+    Moved { target: u32, x: i32, y: i32 },
+    /// The captured `target` committed on release (at most once per press sequence).
+    Committed { target: u32, x: i32, y: i32 },
+    /// The captured `target` was cancelled and released without committing.
+    Cancelled {
+        target: u32,
+        reason: PointerCancelReason,
+    },
+}
+
+/// Zero-heap `#![no_std]` pointer capture and cancellation state machine.
+///
+/// Ensures that once a press sequence captures a target (such as a slider), dragging across
+/// neighboring/background buttons never triggers them, modal interrupts / focus loss / widget
+/// removal emit an explicit cancellation, and each press sequence commits at most once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct PointerCapture {
+    active: Option<u32>,
+    generation: u32,
+    committed_this_seq: bool,
+    last_pos: Option<(i32, i32)>,
+}
+
+impl PointerCapture {
+    /// Creates an idle capture tracker with no active owner.
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            active: None,
+            generation: 0,
+            committed_this_seq: false,
+            last_pos: None,
+        }
+    }
+
+    /// Returns the currently captured target ID, if any.
+    #[inline]
+    pub const fn active(&self) -> Option<u32> {
+        self.active
+    }
+
+    /// Returns `(target_id, generation)` when a target currently holds capture.
+    #[inline]
+    pub const fn capture_id(&self) -> Option<(u32, u32)> {
+        match self.active {
+            Some(target) => Some((target, self.generation)),
+            None => None,
+        }
+    }
+
+    /// Returns `true` if any target currently holds pointer capture.
+    #[inline]
+    pub const fn is_captured(&self) -> bool {
+        self.active.is_some()
+    }
+
+    /// Returns `true` if `target` currently holds pointer capture.
+    #[inline]
+    pub const fn is_captured_by(&self, target: u32) -> bool {
+        matches!(self.active, Some(active) if active == target)
+    }
+
+    /// Starts a new capture sequence owned by `target` at `(x, y)`.
+    pub fn begin(&mut self, target: u32, x: i32, y: i32) -> PointerDispatch {
+        self.generation = self.generation.wrapping_add(1);
+        self.active = Some(target);
+        self.committed_this_seq = false;
+        self.last_pos = Some((x, y));
+        PointerDispatch::Captured { target, x, y }
+    }
+
+    /// Forwards a move event to the currently captured target, if any.
+    pub fn move_to(&mut self, x: i32, y: i32) -> PointerDispatch {
+        match self.active {
+            Some(target) => {
+                self.last_pos = Some((x, y));
+                PointerDispatch::Moved { target, x, y }
+            }
+            None => PointerDispatch::Ignored,
+        }
+    }
+
+    /// Ends the current capture sequence on release.
+    ///
+    /// Release ownership always belongs to the captured target (ignoring `release_target`),
+    /// preventing background buttons from firing when a drag ends over them. Each sequence
+    /// emits [`PointerDispatch::Committed`] at most once.
+    pub fn end(&mut self, _release_target: Option<u32>, x: i32, y: i32) -> PointerDispatch {
+        let Some(target) = self.active.take() else {
+            return PointerDispatch::Ignored;
+        };
+        self.last_pos = Some((x, y));
+        if self.committed_this_seq {
+            return PointerDispatch::Ignored;
+        }
+        self.committed_this_seq = true;
+        PointerDispatch::Committed { target, x, y }
+    }
+
+    /// Cancels the active capture for `reason` without committing.
+    pub fn cancel(&mut self, reason: PointerCancelReason) -> PointerDispatch {
+        let Some(target) = self.active.take() else {
+            return PointerDispatch::Ignored;
+        };
+        self.committed_this_seq = false;
+        PointerDispatch::Cancelled { target, reason }
+    }
+
+    /// Cancels capture if `widget_id` is the current owner (e.g. page closed while pressed).
+    pub fn on_widget_removed(&mut self, widget_id: u32) -> PointerDispatch {
+        if self.active == Some(widget_id) {
+            self.cancel(PointerCancelReason::WidgetRemoved)
+        } else {
+            PointerDispatch::Ignored
+        }
+    }
+
+    /// Cancels any active capture because a modal dialog/popup interrupted input.
+    #[inline]
+    pub fn on_modal_interrupt(&mut self) -> PointerDispatch {
+        self.cancel(PointerCancelReason::ModalInterrupt)
+    }
+
+    /// Cancels any active capture because the device or window lost focus.
+    #[inline]
+    pub fn on_focus_lost(&mut self) -> PointerDispatch {
+        self.cancel(PointerCancelReason::FocusLost)
+    }
+
+    /// Routes a single [`PointerEventKind`] through the capture state machine.
+    pub fn dispatch(&mut self, event: PointerEventKind) -> PointerDispatch {
+        match event {
+            PointerEventKind::Down { target, x, y } => self.begin(target, x, y),
+            PointerEventKind::Move { x, y } => self.move_to(x, y),
+            PointerEventKind::Up { target, x, y } => self.end(target, x, y),
+            PointerEventKind::Cancel(reason) => self.cancel(reason),
+        }
+    }
+}
+
+#[cfg(test)]
+mod pointer_capture_tests {
+    use super::*;
+
+    const SLIDER: u32 = 1;
+    const BG_BUTTON: u32 = 2;
+
+    #[test]
+    fn drag_out_and_back_commits_slider_once_without_triggering_button() {
+        let mut cap = PointerCapture::new();
+        assert_eq!(
+            cap.dispatch(PointerEventKind::Down {
+                target: SLIDER,
+                x: 10,
+                y: 20,
+            }),
+            PointerDispatch::Captured {
+                target: SLIDER,
+                x: 10,
+                y: 20,
+            }
+        );
+        let id = cap.capture_id();
+        assert_eq!(id, Some((SLIDER, 1)));
+        assert!(cap.is_captured_by(SLIDER));
+        assert!(!cap.is_captured_by(BG_BUTTON));
+
+        assert_eq!(
+            cap.dispatch(PointerEventKind::Move { x: 80, y: 20 }),
+            PointerDispatch::Moved {
+                target: SLIDER,
+                x: 80,
+                y: 20,
+            }
+        );
+        assert_eq!(
+            cap.dispatch(PointerEventKind::Move { x: 30, y: 20 }),
+            PointerDispatch::Moved {
+                target: SLIDER,
+                x: 30,
+                y: 20,
+            }
+        );
+        // Release reports BG_BUTTON underneath, but commit stays with SLIDER.
+        assert_eq!(
+            cap.dispatch(PointerEventKind::Up {
+                target: Some(BG_BUTTON),
+                x: 30,
+                y: 20,
+            }),
+            PointerDispatch::Committed {
+                target: SLIDER,
+                x: 30,
+                y: 20,
+            }
+        );
+        assert!(!cap.is_captured());
+
+        // Second release in the same sequence cannot commit again.
+        assert_eq!(
+            cap.dispatch(PointerEventKind::Up {
+                target: Some(BG_BUTTON),
+                x: 30,
+                y: 20,
+            }),
+            PointerDispatch::Ignored
+        );
+    }
+
+    #[test]
+    fn modal_interrupt_cancels_and_blocks_commit() {
+        let mut cap = PointerCapture::new();
+        cap.begin(SLIDER, 10, 10);
+        assert_eq!(
+            cap.on_modal_interrupt(),
+            PointerDispatch::Cancelled {
+                target: SLIDER,
+                reason: PointerCancelReason::ModalInterrupt,
+            }
+        );
+        assert_eq!(
+            cap.end(Some(SLIDER), 10, 10),
+            PointerDispatch::Ignored
+        );
+    }
+
+    #[test]
+    fn focus_lost_cancels_and_blocks_commit() {
+        let mut cap = PointerCapture::new();
+        cap.begin(SLIDER, 10, 10);
+        assert_eq!(
+            cap.on_focus_lost(),
+            PointerDispatch::Cancelled {
+                target: SLIDER,
+                reason: PointerCancelReason::FocusLost,
+            }
+        );
+        assert_eq!(
+            cap.end(Some(BG_BUTTON), 40, 10),
+            PointerDispatch::Ignored
+        );
+    }
+
+    #[test]
+    fn widget_removed_cleans_up_only_matching_owner() {
+        let mut cap = PointerCapture::new();
+        cap.begin(SLIDER, 10, 10);
+        assert_eq!(cap.on_widget_removed(BG_BUTTON), PointerDispatch::Ignored);
+        assert!(cap.is_captured_by(SLIDER));
+
+        assert_eq!(
+            cap.on_widget_removed(SLIDER),
+            PointerDispatch::Cancelled {
+                target: SLIDER,
+                reason: PointerCancelReason::WidgetRemoved,
+            }
+        );
+        assert!(!cap.is_captured());
+        assert_eq!(
+            cap.end(Some(SLIDER), 10, 10),
+            PointerDispatch::Ignored
+        );
+    }
+}
+
+/// Configuration for time-based button / encoder auto-repeat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct RepeatConfig {
+    /// Delay in milliseconds from initial press before the first repeat fires.
+    pub initial_delay_ms: u32,
+    /// Interval in milliseconds between consecutive repeats. `0` disables auto-repeat.
+    pub interval_ms: u32,
+    /// Maximum step magnitude per repeat tick (effective minimum is `1`).
+    pub max_accel_step: i32,
+    /// Number of repeats after which step magnitude increases by `1`.
+    /// `0` disables acceleration (step magnitude stays `1`).
+    pub accel_after_steps: u16,
+    /// Maximum number of repeat ticks emitted in a single [`KeyRepeater::update`] call.
+    pub max_catchup_steps: u16,
+}
+
+impl RepeatConfig {
+    /// Default configuration suitable for embedded buttons and rotary encoders.
+    pub const DEFAULT: Self = Self {
+        initial_delay_ms: 400,
+        interval_ms: 100,
+        max_accel_step: 4,
+        accel_after_steps: 5,
+        max_catchup_steps: 4,
+    };
+
+    /// Returns a configuration with auto-repeat disabled (only initial presses fire).
+    pub const fn disabled() -> Self {
+        Self {
+            initial_delay_ms: 0,
+            interval_ms: 0,
+            max_accel_step: 1,
+            accel_after_steps: 0,
+            max_catchup_steps: 0,
+        }
+    }
+}
+
+impl Default for RepeatConfig {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// Zero-allocation, frame-rate-independent auto-repeat state machine for keys and encoders.
+///
+/// Tracks hold duration with wrap-safe [`elapsed_ms`] arithmetic on caller-supplied `u32`
+/// monotonic timestamps, supports capped acceleration, and bounds catch-up bursts after
+/// late polls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyRepeater {
+    config: RepeatConfig,
+    active_dir: i32,
+    last_tick_ms: u32,
+    in_initial_delay: bool,
+    repeat_count: u32,
+}
+
+impl Default for KeyRepeater {
+    fn default() -> Self {
+        Self::new(RepeatConfig::DEFAULT)
+    }
+}
+
+impl KeyRepeater {
+    /// Creates an idle repeater with the given timing and acceleration config.
+    pub const fn new(config: RepeatConfig) -> Self {
+        Self {
+            config,
+            active_dir: 0,
+            last_tick_ms: 0,
+            in_initial_delay: false,
+            repeat_count: 0,
+        }
+    }
+
+    /// Current repeat configuration.
+    #[inline]
+    pub const fn config(&self) -> RepeatConfig {
+        self.config
+    }
+
+    /// Replaces the repeat configuration.
+    #[inline]
+    pub fn set_config(&mut self, config: RepeatConfig) {
+        self.config = config;
+    }
+
+    /// Returns `true` when a key or encoder direction is currently held.
+    #[inline]
+    pub const fn is_active(&self) -> bool {
+        self.active_dir != 0
+    }
+
+    /// Currently held direction (`0` when idle).
+    #[inline]
+    pub const fn active_dir(&self) -> i32 {
+        self.active_dir
+    }
+
+    /// Number of auto-repeat ticks emitted since the current hold began.
+    #[inline]
+    pub const fn repeat_count(&self) -> u32 {
+        self.repeat_count
+    }
+
+    /// Registers a press in `dir` at `now_ms`.
+    ///
+    /// - `dir == 0` releases any active hold and returns `0`.
+    /// - Changing direction resets the delay/acceleration state and immediately returns `dir`.
+    /// - Calling again with the same active direction returns `0` without resetting the timer.
+    pub fn press(&mut self, dir: i32, now_ms: u32) -> i32 {
+        if dir == 0 {
+            self.release();
+            return 0;
+        }
+        if self.active_dir == dir {
+            return 0;
+        }
+        self.active_dir = dir;
+        self.last_tick_ms = now_ms;
+        self.in_initial_delay = true;
+        self.repeat_count = 0;
+        dir
+    }
+
+    /// Releases the currently held key or encoder direction.
+    #[inline]
+    pub fn release(&mut self) {
+        self.active_dir = 0;
+        self.in_initial_delay = false;
+        self.repeat_count = 0;
+    }
+
+    /// Advances the repeat timer to `now_ms` and returns the accumulated signed step delta.
+    pub fn update(&mut self, now_ms: u32) -> i32 {
+        if self.active_dir == 0
+            || self.config.interval_ms == 0
+            || self.config.max_catchup_steps == 0
+        {
+            return 0;
+        }
+
+        let mut elapsed = elapsed_ms(now_ms, self.last_tick_ms);
+        let mut total = 0i32;
+        let mut emitted = 0u16;
+
+        while emitted < self.config.max_catchup_steps {
+            if self.in_initial_delay {
+                if elapsed < self.config.initial_delay_ms {
+                    break;
+                }
+                elapsed -= self.config.initial_delay_ms;
+                self.last_tick_ms = self.last_tick_ms.wrapping_add(self.config.initial_delay_ms);
+                self.in_initial_delay = false;
+                total = total.saturating_add(self.next_step_delta());
+                emitted += 1;
+            } else {
+                if elapsed < self.config.interval_ms {
+                    break;
+                }
+                elapsed -= self.config.interval_ms;
+                self.last_tick_ms = self.last_tick_ms.wrapping_add(self.config.interval_ms);
+                total = total.saturating_add(self.next_step_delta());
+                emitted += 1;
+            }
+        }
+
+        // Drop excessive backlog after hitting the catch-up cap to avoid lingering bursts.
+        if emitted == self.config.max_catchup_steps
+            && !self.in_initial_delay
+            && elapsed >= self.config.interval_ms
+        {
+            self.last_tick_ms = now_ms;
+        }
+
+        total
+    }
+
+    #[inline]
+    fn next_step_delta(&mut self) -> i32 {
+        let max_step = self.config.max_accel_step.max(1);
+        let mag = if self.config.accel_after_steps == 0 {
+            1
+        } else {
+            let bonus = (self.repeat_count / u32::from(self.config.accel_after_steps))
+                .min((max_step - 1) as u32) as i32;
+            1 + bonus
+        };
+        self.repeat_count = self.repeat_count.saturating_add(1);
+        self.active_dir.saturating_mul(mag)
+    }
+}
+
+#[cfg(test)]
+mod tests_extra {
+    use super::*;
+
+    fn replay_hold(config: RepeatConfig, start_ms: u32, timestamps: &[u32]) -> i32 {
+        let mut r = KeyRepeater::new(config);
+        let mut total = r.press(1, start_ms);
+        for &t in timestamps {
+            total = total.saturating_add(r.update(t));
+        }
+        r.release();
+        total
+    }
+
+    #[test]
+    fn frame_rate_independent_30_60_and_jitter() {
+        let cfg = RepeatConfig {
+            initial_delay_ms: 400,
+            interval_ms: 100,
+            max_accel_step: 1,
+            accel_after_steps: 0,
+            max_catchup_steps: 4,
+        };
+
+        let ts_60: [u32; 60] = core::array::from_fn(|i| ((i + 1) as u32 * 1000) / 60);
+        let ts_30: [u32; 30] = core::array::from_fn(|i| ((i + 1) as u32 * 1000) / 30);
+        let ts_jitter: [u32; 14] = [7, 45, 90, 180, 260, 399, 405, 495, 510, 620, 750, 810, 930, 1000];
+
+        let steps_60 = replay_hold(cfg, 0, &ts_60);
+        let steps_30 = replay_hold(cfg, 0, &ts_30);
+        let steps_jitter = replay_hold(cfg, 0, &ts_jitter);
+
+        assert_eq!(steps_60, 8);
+        assert_eq!(steps_30, 8);
+        assert_eq!(steps_jitter, 8);
+    }
+
+    #[test]
+    fn release_reverse_wraparound_and_disabled() {
+        let cfg = RepeatConfig {
+            initial_delay_ms: 200,
+            interval_ms: 100,
+            max_accel_step: 3,
+            accel_after_steps: 2,
+            max_catchup_steps: 4,
+        };
+
+        // Wraparound around u32::MAX
+        let start = u32::MAX - 150;
+        let mut r = KeyRepeater::new(cfg);
+        let mut total = r.press(1, start);
+        total += r.update(start.wrapping_add(199));
+        assert_eq!(total, 1);
+        total += r.update(start.wrapping_add(200));
+        assert_eq!(total, 2);
+        total += r.update(start.wrapping_add(300));
+        assert_eq!(total, 3);
+        // After 2 repeats, acceleration steps up to 2.
+        total += r.update(start.wrapping_add(400));
+        assert_eq!(total, 5);
+
+        // Reverse direction resets delay and acceleration.
+        assert_eq!(r.press(-1, start.wrapping_add(450)), -1);
+        assert_eq!(r.update(start.wrapping_add(649)), 0);
+        assert_eq!(r.update(start.wrapping_add(650)), -1);
+
+        // Release stops repeats.
+        r.release();
+        assert!(!r.is_active());
+        assert_eq!(r.update(start.wrapping_add(2000)), 0);
+
+        // Disabled repeat only emits initial press.
+        let mut disabled = KeyRepeater::new(RepeatConfig::disabled());
+        assert_eq!(disabled.press(1, 0), 1);
+        assert_eq!(disabled.update(5000), 0);
+        assert_eq!(disabled.repeat_count(), 0);
+    }
+
+    #[test]
+    fn catchup_is_capped_and_drops_backlog() {
+        let cfg = RepeatConfig {
+            initial_delay_ms: 100,
+            interval_ms: 50,
+            max_accel_step: 1,
+            accel_after_steps: 0,
+            max_catchup_steps: 3,
+        };
+        let mut r = KeyRepeater::new(cfg);
+        assert_eq!(r.press(1, 0), 1);
+        // Huge jump: should emit at most 3 repeat ticks and drop excess backlog.
+        assert_eq!(r.update(5000), 3);
+        // Next tick 10ms later must not burst remaining backlog.
+        assert_eq!(r.update(5010), 0);
+        // Normal interval after reset fires once.
+        assert_eq!(r.update(5050), 1);
     }
 }

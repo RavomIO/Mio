@@ -12,15 +12,24 @@
 use crate::IRect;
 use crate::damage::DamageList;
 
+mod filter;
+pub use filter::{FilterConfig, FilteredReading, FixedLowPassFilter};
 mod fixed;
 pub use fixed::{
     FixedEasing, FixedGlide, FixedScalarTransition, FixedTransition, Q16_ONE, Q16_ONE_I32,
-    f32_to_q16_clamped, lerp_i32_q16, q16_mul, q16_to_f32, quintic_ease_out_q16,
+    duration_ms_for_velocity, f32_to_q16_clamped, lerp_i32_q16, q16_mul, q16_to_f32,
+    quintic_ease_out_q16,
 };
+mod indicator;
+pub use indicator::{IndicatorFrame, SelectionIndicator, SelectionIndicatorTable};
 mod raster;
 pub use raster::{
     CircularReveal, CircularTransition, CurtainTransition, DiffCrossfade, DirectionalWipe,
     RasterFade, WipeDirection, WipeStep, apply_soft_leading_edge, mix_rgb565,
+};
+mod sprite;
+pub use sprite::{
+    SpriteDirection, SpriteError, SpriteFrame, SpriteLoop, SpritePlayer, SpriteStep,
 };
 
 /// How a value moves toward its target: duration across `0.0..=1.0` (or full move in length mode)
@@ -393,6 +402,9 @@ impl Glide {
 pub struct AnimKey(pub u64);
 
 impl AnimKey {
+    /// Root scope key (`0`) used when no explicit parent scope is active.
+    pub const ROOT: Self = Self(0);
+
     const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
     const FNV_PRIME: u64 = 0x0100_0000_01b3;
 
@@ -414,6 +426,24 @@ impl AnimKey {
     pub const fn with_index(self, idx: usize) -> Self {
         let bytes = (idx as u64).to_le_bytes();
         let mut h = self.0;
+        let mut i = 0;
+        while i < 8 {
+            h ^= bytes[i] as u64;
+            h = h.wrapping_mul(Self::FNV_PRIME);
+            i += 1;
+        }
+        Self(h)
+    }
+
+    /// Combines a parent scope key with a child business key using FNV-1a mixing.
+    #[inline]
+    pub const fn combine(self, child: AnimKey) -> Self {
+        let bytes = child.0.to_le_bytes();
+        let mut h = if self.0 == 0 {
+            Self::FNV_OFFSET
+        } else {
+            self.0
+        };
         let mut i = 0;
         while i < 8 {
             h ^= bytes[i] as u64;
@@ -477,6 +507,24 @@ impl AnimSlot {
     };
 }
 
+/// Diagnostics counters for [`Animator`] slot pressure, reuse, and exhaustion.
+///
+/// Enable via [`Animator::set_diagnostics_enabled`] (disabled by default).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AnimatorStats {
+    /// Highest number of simultaneously occupied slots observed.
+    pub peak_active_slots: usize,
+    /// Number of times a stale slot (`age > 0`) was reused for a new key while full.
+    pub evictions: u32,
+    /// Number of frames where at least one request degraded to the immediate `target`
+    /// because `SLOTS == 0` or all slots were already active in the current frame.
+    ///
+    /// Deduplicated per logical frame so multi-strip/page passes do not double-count.
+    pub overflow_frames: u32,
+    /// Logical `frame_gen` of the most recent eviction or overflow (`None` if none occurred).
+    pub last_exhaustion_frame: Option<u32>,
+}
+
 /// Fixed-capacity `#![no_std]` zero-heap animation coordinator and dirty-rect tracker.
 ///
 /// Attach to a [`crate::Ui`] via `ui.with_animator(&mut animator)` to enable automatic smooth
@@ -491,6 +539,9 @@ pub struct Animator<const SLOTS: usize = 32, const DIRTY: usize = 16> {
     motion_scale: f32,
     frame_gen: u32,
     animating: bool,
+    diagnostics_enabled: bool,
+    stats: AnimatorStats,
+    last_overflow_frame: Option<u32>,
 }
 
 impl<const SLOTS: usize, const DIRTY: usize> Default for Animator<SLOTS, DIRTY> {
@@ -511,19 +562,87 @@ impl<const SLOTS: usize, const DIRTY: usize> Animator<SLOTS, DIRTY> {
             motion_scale: 1.0,
             frame_gen: 0,
             animating: false,
+            diagnostics_enabled: false,
+            stats: AnimatorStats {
+                peak_active_slots: 0,
+                evictions: 0,
+                overflow_frames: 0,
+                last_exhaustion_frame: None,
+            },
+            last_overflow_frame: None,
         }
     }
 
+    /// Enables or disables diagnostic counting (`peak_active_slots`, `evictions`, `overflow_frames`).
+    #[inline]
+    pub fn set_diagnostics_enabled(&mut self, enabled: bool) {
+        self.diagnostics_enabled = enabled;
+    }
+
+    /// Returns whether diagnostic counting is currently enabled.
+    #[inline]
+    pub const fn diagnostics_enabled(&self) -> bool {
+        self.diagnostics_enabled
+    }
+
+    /// Returns the accumulated [`AnimatorStats`].
+    #[inline]
+    pub const fn stats(&self) -> AnimatorStats {
+        self.stats
+    }
+
+    /// Resets all diagnostic counters to zero.
+    #[inline]
+    pub fn reset_stats(&mut self) {
+        self.stats = AnimatorStats::default();
+        self.last_overflow_frame = None;
+    }
+
+    /// Returns the current logical frame generation counter.
+    #[inline]
+    pub const fn frame_gen(&self) -> u32 {
+        self.frame_gen
+    }
+
     /// Global duration multiplier (`1.0` = normal, `0.0` = instant/reduced-motion, `2.0` = 2× slower).
+    ///
+    /// When set to `0.0`, any in-flight transitions are settled to their target state on the next
+    /// step and [`Self::is_animating`] is cleared so callers stop requesting extra frames.
     #[inline]
     pub fn set_motion_scale(&mut self, scale: f32) {
-        self.motion_scale = scale.max(0.0);
+        let clamped = if scale.is_nan() || scale <= 0.0 {
+            0.0
+        } else {
+            scale
+        };
+        self.motion_scale = clamped;
+        if clamped == 0.0 {
+            self.animating = false;
+        }
     }
 
     /// Current duration multiplier.
     #[inline]
     pub const fn motion_scale(&self) -> f32 {
         self.motion_scale
+    }
+
+    /// Enables or disables reduced-motion mode (`motion_scale == 0.0`).
+    ///
+    /// Restoring `false` sets `motion_scale` back to `1.0` if it was `0.0`.
+    #[inline]
+    pub fn set_reduced_motion(&mut self, reduced: bool) {
+        if reduced {
+            self.set_motion_scale(0.0);
+        } else if self.motion_scale <= 0.0 {
+            self.motion_scale = 1.0;
+        }
+    }
+
+    /// Returns `true` when reduced-motion mode is active (`motion_scale <= 0.0`).
+    #[inline]
+    pub const fn reduced_motion(&self) -> bool {
+        self.motion_scale <= 0.0
     }
 
     /// Last frame delta time in seconds.
@@ -630,33 +749,82 @@ pub trait AnimContext {
 
     /// Registers a widget rectangle that depends on an active animation.
     fn record_dirty(&mut self, rect: IRect);
+
+    /// Returns `true` when reduced-motion mode is active and widgets should render a static
+    /// alternative without requesting continuous animation frames.
+    #[inline]
+    fn reduced_motion(&self) -> bool {
+        false
+    }
 }
 
 impl<const SLOTS: usize, const DIRTY: usize> Animator<SLOTS, DIRTY> {
+    fn record_overflow(&mut self) {
+        if !self.diagnostics_enabled {
+            return;
+        }
+        let cur_gen = self.frame_gen.max(1);
+        if self.last_overflow_frame != Some(cur_gen) {
+            self.last_overflow_frame = Some(cur_gen);
+            self.stats.overflow_frames = self.stats.overflow_frames.saturating_add(1);
+            self.stats.last_exhaustion_frame = Some(cur_gen);
+        }
+    }
+
     fn find_or_insert(&mut self, key: u64, slot: u8, init_val: f32, fade_mode: bool) -> Option<usize> {
+        if SLOTS == 0 {
+            self.record_overflow();
+            return None;
+        }
+
         let mut free_idx = None;
-        let mut oldest_idx = 0usize;
+        let mut stale_idx = None;
         let mut oldest_age = 0u32;
+        let mut occupied_count = 0usize;
 
         for i in 0..SLOTS {
             if self.slots[i].occupied {
+                occupied_count += 1;
                 if self.slots[i].key == key && self.slots[i].slot == slot {
                     return Some(i);
                 }
                 let age = self.frame_gen.wrapping_sub(self.slots[i].last_seen_gen);
-                if age >= oldest_age {
+                if age > 0 && age >= oldest_age {
                     oldest_age = age;
-                    oldest_idx = i;
+                    stale_idx = Some(i);
                 }
             } else if free_idx.is_none() {
                 free_idx = Some(i);
             }
         }
 
-        if SLOTS == 0 {
+        let idx = if let Some(free) = free_idx {
+            if self.diagnostics_enabled {
+                let new_active = occupied_count + 1;
+                if new_active > self.stats.peak_active_slots {
+                    self.stats.peak_active_slots = new_active;
+                }
+            }
+            free
+        } else if let Some(stale) = stale_idx {
+            if self.diagnostics_enabled {
+                self.stats.evictions = self.stats.evictions.saturating_add(1);
+                self.stats.last_exhaustion_frame = Some(self.frame_gen.max(1));
+                if occupied_count > self.stats.peak_active_slots {
+                    self.stats.peak_active_slots = occupied_count;
+                }
+            }
+            stale
+        } else {
+            // All slots are already active in the current frame: degrade predictably to
+            // immediate target instead of thrashing active animations across strips.
+            if self.diagnostics_enabled && occupied_count > self.stats.peak_active_slots {
+                self.stats.peak_active_slots = occupied_count;
+            }
+            self.record_overflow();
             return None;
-        }
-        let idx = free_idx.unwrap_or(oldest_idx);
+        };
+
         self.slots[idx] = AnimSlot {
             occupied: true,
             key,
@@ -682,13 +850,31 @@ impl<const SLOTS: usize, const DIRTY: usize> Animator<SLOTS, DIRTY> {
         init_val: f32,
         dirty_rect: Option<IRect>,
     ) -> f32 {
+        let frame_gen = self.frame_gen.max(1);
         if self.motion_scale <= 0.0 || motion.seconds <= 0.0 {
+            if let Some(idx) = self
+                .slots
+                .iter()
+                .position(|s| s.occupied && s.key == key.0 && s.slot == slot)
+            {
+                let entry = &mut self.slots[idx];
+                let changed = (entry.trans.shown() - target).abs() > 1e-5 || entry.trans.is_active();
+                entry.trans = Transition::at(target);
+                entry.last_seen_gen = frame_gen;
+                entry.stepped_gen = frame_gen;
+                entry.moved_this_frame = changed;
+                if changed
+                    && let Some(r) = dirty_rect
+                    && !r.is_empty()
+                {
+                    self.dirty.push(r);
+                }
+            }
             return target;
         }
         let Some(idx) = self.find_or_insert(key.0, slot, init_val, fade_mode) else {
             return target;
         };
-        let frame_gen = self.frame_gen.max(1);
         let dt = self.dt;
         let scaled_motion = Motion {
             seconds: motion.seconds * self.motion_scale,
@@ -769,5 +955,145 @@ impl<const SLOTS: usize, const DIRTY: usize> AnimContext for Animator<SLOTS, DIR
 
     fn record_dirty(&mut self, rect: IRect) {
         self.mark_dirty(rect);
+    }
+
+    #[inline]
+    fn reduced_motion(&self) -> bool {
+        self.reduced_motion()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_rect() -> IRect {
+        IRect::new(0, 0, 16, 16)
+    }
+
+    #[test]
+    fn animator_zero_slots_degrades_and_dedups_per_frame() {
+        let mut anim: Animator<0, 8> = Animator::new();
+        anim.set_diagnostics_enabled(true);
+        anim.begin_frame(100);
+
+        // Repeated strip visits in the same frame must not double-count overflow_frames.
+        for _ in 0..8 {
+            let v = anim.step_range(AnimKey::from("k1"), 0, 1.0, Motion::DEFAULT, Some(test_rect()));
+            assert_eq!(v, 1.0);
+        }
+        assert_eq!(anim.active_slots(), 0);
+        let s = anim.stats();
+        assert_eq!(s.peak_active_slots, 0);
+        assert_eq!(s.evictions, 0);
+        assert_eq!(s.overflow_frames, 1);
+        assert_eq!(s.last_exhaustion_frame, Some(1));
+
+        // Next frame counts as a new overflow frame.
+        anim.begin_frame(116);
+        let v = anim.step_range(AnimKey::from("k1"), 0, 0.5, Motion::DEFAULT, Some(test_rect()));
+        assert_eq!(v, 0.5);
+        assert_eq!(anim.stats().overflow_frames, 2);
+        assert_eq!(anim.stats().last_exhaustion_frame, Some(2));
+    }
+
+    #[test]
+    fn animator_one_slot_protects_active_and_reuses_stale() {
+        let mut anim: Animator<1, 8> = Animator::new();
+        anim.set_diagnostics_enabled(true);
+
+        // Frame 1: mount key A.
+        anim.begin_frame(0);
+        assert_eq!(
+            anim.step_range(AnimKey::from("a"), 0, 0.0, Motion::DEFAULT, None),
+            0.0
+        );
+        assert_eq!(anim.active_slots(), 1);
+        assert_eq!(anim.stats().peak_active_slots, 1);
+
+        // Frame 2: A is active and moving; B overflows and degrades to immediate target (1.0).
+        anim.begin_frame(16);
+        let a_val = anim.step_range(AnimKey::from("a"), 0, 1.0, Motion::DEFAULT, Some(test_rect()));
+        assert!(a_val > 0.0 && a_val < 1.0);
+        // Multiple strip visits of overflowing B in the same frame count once.
+        for _ in 0..4 {
+            assert_eq!(
+                anim.step_range(AnimKey::from("b"), 0, 1.0, Motion::DEFAULT, Some(test_rect())),
+                1.0
+            );
+        }
+        assert_eq!(anim.stats().overflow_frames, 1);
+        assert_eq!(anim.stats().evictions, 0);
+        assert_eq!(anim.stats().last_exhaustion_frame, Some(2));
+
+        // Frame 3: A is not visited (age == 1, stale); B reuses the stale slot.
+        anim.begin_frame(32);
+        assert_eq!(
+            anim.step_range(AnimKey::from("b"), 0, 0.25, Motion::DEFAULT, None),
+            0.25
+        );
+        assert_eq!(anim.stats().evictions, 1);
+        assert_eq!(anim.stats().last_exhaustion_frame, Some(3));
+    }
+
+    #[test]
+    fn animator_32_slots_overflow_page_removal_and_time_wrap() {
+        let mut anim: Animator<32, 16> = Animator::new();
+        anim.set_diagnostics_enabled(true);
+
+        // Start near u32::MAX to verify wrapping_sub dt handling.
+        anim.begin_frame(u32::MAX - 5);
+        for i in 0..32usize {
+            let v = anim.step_range(AnimKey::from(("item", i)), 0, 0.0, Motion::DEFAULT, None);
+            assert_eq!(v, 0.0);
+        }
+        assert_eq!(anim.active_slots(), 32);
+        assert_eq!(anim.stats().peak_active_slots, 32);
+        assert_eq!(anim.stats().overflow_frames, 0);
+
+        // Wrap past u32::MAX (+16 ms). All 32 active; 33rd and 34th degrade to target.
+        anim.begin_frame(10);
+        assert!((anim.dt() - 0.016).abs() < 1e-4);
+        for i in 0..32usize {
+            let _ = anim.step_range(
+                AnimKey::from(("item", i)),
+                0,
+                1.0,
+                Motion::DEFAULT,
+                Some(test_rect()),
+            );
+        }
+        assert_eq!(
+            anim.step_range(AnimKey::from(("item", 32)), 0, 1.0, Motion::DEFAULT, None),
+            1.0
+        );
+        assert_eq!(
+            anim.step_range(AnimKey::from(("item", 33)), 0, 0.7, Motion::DEFAULT, None),
+            0.7
+        );
+        assert_eq!(anim.stats().overflow_frames, 1);
+        assert_eq!(anim.stats().evictions, 0);
+
+        // Page removal: stop visiting all items for 3 frames -> all slots evicted, no dirty rects.
+        for t in [26u32, 42, 58, 74] {
+            anim.begin_frame(t);
+        }
+        assert_eq!(anim.active_slots(), 0);
+        assert!(!anim.is_animating());
+        let mut out: DamageList<16> = DamageList::new();
+        anim.collect_damage(&mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn animator_diagnostics_disabled_by_default() {
+        let mut anim: Animator<0, 8> = Animator::new();
+        assert!(!anim.diagnostics_enabled());
+        anim.begin_frame(0);
+        assert_eq!(
+            anim.step_range(AnimKey::from("x"), 0, 1.0, Motion::DEFAULT, None),
+            1.0
+        );
+        assert_eq!(anim.stats(), AnimatorStats::default());
     }
 }

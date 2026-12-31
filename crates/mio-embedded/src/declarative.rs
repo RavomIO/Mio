@@ -234,6 +234,78 @@ impl ThemeToken {
     }
 }
 
+/// Local orientation inferred solely from a container's incoming parent bounds.
+///
+/// Never inspects child sizes, preventing layout feedback loops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum LocalOrientation {
+    /// Available width strictly exceeds available height (`width > height`).
+    #[default]
+    Landscape,
+    /// Available height strictly exceeds available width (`height > width`).
+    Portrait,
+}
+
+impl LocalOrientation {
+    /// Infers orientation from parent-provided `width` and `height` constraints.
+    ///
+    /// `None` represents an unbounded dimension. Fallback rules:
+    /// - Both unbounded, or any bounded dimension `<= 0`, or square (`w == h`) -> `fallback`.
+    /// - Bounded width with unbounded height -> [`Self::Portrait`].
+    /// - Unbounded width with bounded height -> [`Self::Landscape`].
+    #[inline]
+    pub const fn from_constraints(
+        width: Option<i32>,
+        height: Option<i32>,
+        fallback: Self,
+    ) -> Self {
+        match (width, height) {
+            (Some(w), Some(h)) => {
+                if w <= 0 || h <= 0 || w == h {
+                    fallback
+                } else if w > h {
+                    Self::Landscape
+                } else {
+                    Self::Portrait
+                }
+            }
+            (Some(w), None) => {
+                if w <= 0 {
+                    fallback
+                } else {
+                    Self::Portrait
+                }
+            }
+            (None, Some(h)) => {
+                if h <= 0 {
+                    fallback
+                } else {
+                    Self::Landscape
+                }
+            }
+            (None, None) => fallback,
+        }
+    }
+
+    /// Infers orientation from an [`IRect`], falling back to `fallback` for
+    /// zero-sized, negative, or square rectangles.
+    #[inline]
+    pub const fn from_rect(rect: IRect, fallback: Self) -> Self {
+        Self::from_constraints(Some(rect.width()), Some(rect.height()), fallback)
+    }
+
+    /// Maps local orientation to a concrete layout [`Axis`]:
+    /// `Landscape -> Axis::Row`, `Portrait -> Axis::Col`.
+    #[inline]
+    pub const fn axis(self) -> Axis {
+        match self {
+            Self::Landscape => Axis::Row,
+            Self::Portrait => Axis::Col,
+        }
+    }
+}
+
 /// Responsive layout axis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -243,6 +315,9 @@ pub enum LayoutAxis {
     Row,
     /// Stacks vertically (`Col`) on [`ScreenTier::Compact`] and horizontally (`Row`) on larger screens.
     Responsive,
+    /// Adapts to the container's local parent bounds (`Portrait -> Col`, `Landscape -> Row`)
+    /// without overriding [`ScreenTier`].
+    Adaptive,
 }
 
 impl LayoutAxis {
@@ -251,6 +326,7 @@ impl LayoutAxis {
             Self::Col => "col",
             Self::Row => "row",
             Self::Responsive => "responsive",
+            Self::Adaptive => "adaptive",
         }
     }
 
@@ -259,6 +335,7 @@ impl LayoutAxis {
             "col" => Some(Self::Col),
             "row" => Some(Self::Row),
             "responsive" => Some(Self::Responsive),
+            "adaptive" => Some(Self::Adaptive),
             _ => None,
         }
     }
@@ -268,10 +345,26 @@ impl LayoutAxis {
         match self {
             Self::Col => Axis::Col,
             Self::Row => Axis::Row,
-            Self::Responsive => match tier {
+            Self::Responsive | Self::Adaptive => match tier {
                 ScreenTier::Compact => Axis::Col,
                 ScreenTier::Medium | ScreenTier::Large => Axis::Row,
             },
+        }
+    }
+
+    /// Resolves the axis using local parent `avail` bounds for [`Self::Adaptive`],
+    /// falling back to `tier` for square, zero-sized, or unbounded dimensions.
+    #[inline]
+    pub const fn resolve_in_bounds(self, tier: ScreenTier, avail: IRect) -> Axis {
+        match self {
+            Self::Adaptive => {
+                let fallback = match tier {
+                    ScreenTier::Compact => LocalOrientation::Portrait,
+                    ScreenTier::Medium | ScreenTier::Large => LocalOrientation::Landscape,
+                };
+                LocalOrientation::from_rect(avail, fallback).axis()
+            }
+            _ => self.resolve(tier),
         }
     }
 }
@@ -909,12 +1002,21 @@ impl UiSpec {
 
         match node.kind {
             NodeKind::Container { layout } => {
-                let mut style = match layout.axis.resolve(tokens.tier) {
+                let pad = layout.pad.unwrap_or(if idx == 0 { tokens.pad } else { 0 });
+                let gap = layout.gap.unwrap_or(tokens.gap);
+                let avail_w = avail.width().min(tokens.max_content_width + tokens.pad * 2);
+                let resolved_w = layout.width.resolve(avail_w);
+                let resolved_h = layout.height.resolve(avail.height());
+                let node_bounds = IRect::new(
+                    avail.x0,
+                    avail.y0,
+                    resolved_w.unwrap_or(avail_w),
+                    resolved_h.unwrap_or(avail.height()),
+                );
+                let mut style = match layout.axis.resolve_in_bounds(tokens.tier, node_bounds) {
                     Axis::Col => Style::column(),
                     Axis::Row => Style::row(),
                 };
-                let pad = layout.pad.unwrap_or(if idx == 0 { tokens.pad } else { 0 });
-                let gap = layout.gap.unwrap_or(tokens.gap);
                 style = style.p(pad).gap(gap);
                 if idx == 0 {
                     style = style.bg(theme.bg);
@@ -922,15 +1024,15 @@ impl UiSpec {
                 if layout.bordered {
                     style = style.border(theme.border);
                 }
-                let avail_w = avail.width().min(tokens.max_content_width + tokens.pad * 2);
-                if let Some(w) = layout.width.resolve(avail_w) {
+                if let Some(w) = resolved_w {
                     style = style.w(w);
                 }
-                if let Some(h) = layout.height.resolve(avail.height()) {
+                if let Some(h) = resolved_h {
                     style = style.h(h);
                 }
-                let inner_w = (style.width.unwrap_or(avail_w) - pad * 2).max(16);
-                let inner_avail = IRect::new(avail.x0, avail.y0, inner_w, avail.height());
+                let inner_w = (node_bounds.width() - pad * 2).max(16);
+                let inner_h = (node_bounds.height() - pad * 2).max(0);
+                let inner_avail = IRect::new(avail.x0, avail.y0, inner_w, inner_h);
                 ui.container(style, |ui| {
                     for child_idx in (idx + 1)..self.len {
                         if self.nodes[child_idx].parent == Some(idx as u8) {
@@ -1482,5 +1584,92 @@ kind = divider
         assert!(!desktop_summary.overflowed);
         assert!(desktop_summary.content_bounds.width() <= 480);
         assert!(desktop_summary.content_bounds.height() <= 320);
+    }
+
+    #[test]
+    fn local_orientation_from_constraints_fallbacks() {
+        let fb = LocalOrientation::Portrait;
+        // Strict aspect ratio
+        assert_eq!(
+            LocalOrientation::from_constraints(Some(200), Some(100), fb),
+            LocalOrientation::Landscape
+        );
+        assert_eq!(
+            LocalOrientation::from_constraints(Some(100), Some(200), fb),
+            LocalOrientation::Portrait
+        );
+        // Square -> fallback
+        assert_eq!(
+            LocalOrientation::from_constraints(Some(120), Some(120), LocalOrientation::Portrait),
+            LocalOrientation::Portrait
+        );
+        assert_eq!(
+            LocalOrientation::from_constraints(Some(120), Some(120), LocalOrientation::Landscape),
+            LocalOrientation::Landscape
+        );
+        // Zero / negative -> fallback
+        assert_eq!(
+            LocalOrientation::from_constraints(Some(0), Some(100), fb),
+            fb
+        );
+        assert_eq!(
+            LocalOrientation::from_constraints(Some(100), Some(0), fb),
+            fb
+        );
+        assert_eq!(
+            LocalOrientation::from_constraints(Some(-10), Some(100), fb),
+            fb
+        );
+        // Unbounded cases
+        assert_eq!(
+            LocalOrientation::from_constraints(None, None, LocalOrientation::Landscape),
+            LocalOrientation::Landscape
+        );
+        assert_eq!(
+            LocalOrientation::from_constraints(Some(100), None, LocalOrientation::Landscape),
+            LocalOrientation::Portrait
+        );
+        assert_eq!(
+            LocalOrientation::from_constraints(None, Some(100), LocalOrientation::Portrait),
+            LocalOrientation::Landscape
+        );
+    }
+
+    #[test]
+    fn adaptive_layout_axis_roundtrip_and_split_panes() {
+        assert_eq!(LayoutAxis::parse("adaptive"), Some(LayoutAxis::Adaptive));
+        assert_eq!(LayoutAxis::Adaptive.as_str(), "adaptive");
+
+        // In a 480x320 landscape screen (ScreenTier::Large), ScreenTier is NOT overridden.
+        let screen = IRect::new(0, 0, 480, 320);
+        let tier = ScreenTier::from_rect(screen);
+        assert_eq!(tier, ScreenTier::Large);
+
+        // Narrow sidebar (100x260) -> Portrait -> Col
+        let sidebar = IRect::new(0, 0, 100, 260);
+        // Wide main area (340x260) -> Landscape -> Row
+        let main = IRect::new(100, 0, 340, 260);
+        assert_eq!(
+            LayoutAxis::Adaptive.resolve_in_bounds(tier, sidebar),
+            Axis::Col
+        );
+        assert_eq!(
+            LayoutAxis::Adaptive.resolve_in_bounds(tier, main),
+            Axis::Row
+        );
+
+        // Resize only sidebar past the square boundary (280x260 -> Landscape -> Row).
+        // Main stays Row and repeated evaluation does not oscillate.
+        let widened_sidebar = IRect::new(0, 0, 280, 260);
+        for _ in 0..4 {
+            assert_eq!(
+                LayoutAxis::Adaptive.resolve_in_bounds(tier, widened_sidebar),
+                Axis::Row
+            );
+            assert_eq!(
+                LayoutAxis::Adaptive.resolve_in_bounds(tier, main),
+                Axis::Row
+            );
+        }
     }
 }

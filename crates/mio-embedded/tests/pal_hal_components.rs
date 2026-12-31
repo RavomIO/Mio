@@ -3,8 +3,8 @@ use core::convert::Infallible;
 use mio_embedded::{
     AgentContext, AgentState, ButtonVariant, Canvas, Clock, Color, DamageList, EmbeddedPal,
     FixedText, GestureDirection, GestureKind, IRect, InputSource, InputTracker, MergedInput,
-    MonoPageSink, Pal, PalError, PalEvent, Rgb565, StripBuffer, Style, Theme, Tone, Ui,
-    VoiceIntent, render_mono_pages,
+    MergedInputPolicy, MonoPageSink, Pal, PalError, PalEvent, Rgb565, StripBuffer, Style, Theme,
+    Tone, Ui, VoiceIntent, render_mono_pages,
 };
 
 struct VecEvents {
@@ -74,6 +74,58 @@ fn fixed_text_formats_without_core_fmt_and_respects_utf8_boundaries() {
     let mut min_i32 = FixedText::<16>::new();
     min_i32.push_i32(i32::MIN);
     assert_eq!(min_i32.as_str(), "-2147483648");
+}
+
+#[test]
+fn fixed_text_atomic_append_preserves_content_on_overflow() {
+    // Multi-byte unit exact fit vs one byte short:
+    // "-42.5°C" is 5 + 2 + 1 = 8 bytes.
+    let mut exact = FixedText::<8>::new();
+    assert!(exact.try_push_fixed_1dp_unit(-425, "°C"));
+    assert_eq!(exact.as_str(), "-42.5°C");
+    assert_eq!(exact.len(), 8);
+
+    let mut short = FixedText::<7>::new();
+    assert!(short.try_push_str("OK"));
+    assert!(!short.try_push_fixed_1dp_unit(-425, "°C"));
+    assert_eq!(short.as_str(), "OK");
+    assert_eq!(short.len(), 2);
+
+    // Exact fit for multi-byte UTF-8 unit with existing prefix:
+    // "T=" (2) + "-42.5" (5) + "°C" (3) = 10 bytes.
+    let mut exact_prefixed = FixedText::<10>::new();
+    assert!(exact_prefixed.try_push_str("T="));
+    assert!(exact_prefixed.try_push_fixed_1dp_unit(-425, "°C"));
+    assert_eq!(exact_prefixed.as_str(), "T=-42.5°C");
+    assert_eq!(exact_prefixed.len(), 10);
+
+    // One byte short leaves existing prefix intact:
+    let mut short_prefixed = FixedText::<9>::new();
+    assert!(short_prefixed.try_push_str("T="));
+    assert!(!short_prefixed.try_push_fixed_1dp_unit(-425, "°C"));
+    assert_eq!(short_prefixed.as_str(), "T=");
+    assert_eq!(short_prefixed.len(), 2);
+
+    // Negative extreme (i32::MIN = "-2147483648", 11 bytes):
+    let mut min_exact = FixedText::<11>::new();
+    assert!(min_exact.try_push_i32(i32::MIN));
+    assert_eq!(min_exact.as_str(), "-2147483648");
+
+    let mut min_short = FixedText::<10>::new();
+    assert!(min_short.try_push_str("x"));
+    assert!(!min_short.try_push_i32(i32::MIN));
+    assert_eq!(min_short.as_str(), "x");
+    assert_eq!(min_short.len(), 1);
+
+    // try_push_fixed_1dp_unit with i32::MIN ("-214748364.8" = 12 bytes + "°C" 3 bytes = 15 bytes):
+    let mut min_unit_exact = FixedText::<15>::new();
+    assert!(min_unit_exact.try_push_fixed_1dp_unit(i32::MIN, "°C"));
+    assert_eq!(min_unit_exact.as_str(), "-214748364.8°C");
+
+    let mut min_unit_short = FixedText::<14>::new();
+    assert!(!min_unit_short.try_push_fixed_1dp_unit(i32::MIN, "°C"));
+    assert_eq!(min_unit_short.as_str(), "");
+    assert_eq!(min_unit_short.len(), 0);
 }
 
 #[test]
@@ -686,4 +738,172 @@ fn os_pal_virtual_clock_drives_deterministic_multimodal_replay() {
             (1_032, 2, 0, true, AgentState::Speaking, None),
         ]
     );
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DummyInputError(&'static str);
+
+struct AlwaysOrErrInput {
+    event: Option<PalEvent>,
+    err: Option<DummyInputError>,
+}
+
+impl InputSource for AlwaysOrErrInput {
+    type Error = DummyInputError;
+
+    fn poll_event(&mut self) -> Result<Option<PalEvent>, Self::Error> {
+        if let Some(e) = self.err.take() {
+            return Err(e);
+        }
+        Ok(self.event)
+    }
+}
+
+#[test]
+fn merged_input_round_robin_and_quota_prevent_starvation() {
+    let p_ev = PalEvent::Adjust(1);
+    let s_ev = PalEvent::VoiceIntent {
+        intent: VoiceIntent::Confirm,
+        confidence: 99,
+    };
+
+    // RoundRobin: max wait rounds for either source is 1 when both are continuously ready.
+    let mut rr = MergedInput::with_policy(
+        AlwaysOrErrInput {
+            event: Some(p_ev),
+            err: None,
+        },
+        AlwaysOrErrInput {
+            event: Some(s_ev),
+            err: None,
+        },
+        MergedInputPolicy::RoundRobin,
+    );
+    assert_eq!(rr.policy(), MergedInputPolicy::RoundRobin);
+    let rr_seq: Vec<PalEvent> = (0..6).map(|_| rr.poll_event().unwrap().unwrap()).collect();
+    assert_eq!(rr_seq, vec![p_ev, s_ev, p_ev, s_ev, p_ev, s_ev]);
+
+    // PrimaryQuota(2): secondary waits at most 2 consecutive primary events.
+    let mut q2 = MergedInput::with_policy(
+        AlwaysOrErrInput {
+            event: Some(p_ev),
+            err: None,
+        },
+        AlwaysOrErrInput {
+            event: Some(s_ev),
+            err: None,
+        },
+        MergedInputPolicy::PrimaryQuota(2),
+    );
+    assert_eq!(q2.policy(), MergedInputPolicy::PrimaryQuota(2));
+    let q2_seq: Vec<PalEvent> = (0..6).map(|_| q2.poll_event().unwrap().unwrap()).collect();
+    assert_eq!(q2_seq, vec![p_ev, p_ev, s_ev, p_ev, p_ev, s_ev]);
+
+    // PrimaryQuota(0) is treated as PrimaryQuota(1).
+    let mut q0 = MergedInput::with_policy(
+        AlwaysOrErrInput {
+            event: Some(p_ev),
+            err: None,
+        },
+        AlwaysOrErrInput {
+            event: Some(s_ev),
+            err: None,
+        },
+        MergedInputPolicy::PrimaryQuota(0),
+    );
+    let q0_seq: Vec<PalEvent> = (0..4).map(|_| q0.poll_event().unwrap().unwrap()).collect();
+    assert_eq!(q0_seq, vec![p_ev, s_ev, p_ev, s_ev]);
+
+    // Default PrimaryFirst stays backward-compatible.
+    let mut pf = MergedInput::new(
+        AlwaysOrErrInput {
+            event: Some(p_ev),
+            err: None,
+        },
+        AlwaysOrErrInput {
+            event: Some(s_ev),
+            err: None,
+        },
+    );
+    assert_eq!(pf.policy(), MergedInputPolicy::PrimaryFirst);
+    let pf_seq: Vec<PalEvent> = (0..4).map(|_| pf.poll_event().unwrap().unwrap()).collect();
+    assert_eq!(pf_seq, vec![p_ev, p_ev, p_ev, p_ev]);
+}
+
+#[test]
+fn merged_input_handles_empty_sources_and_errors() {
+    let p_ev = PalEvent::Adjust(1);
+    let s_ev = PalEvent::Confirm;
+
+    // Both empty under RoundRobin and PrimaryQuota.
+    let mut empty_rr = MergedInput::with_policy(
+        AlwaysOrErrInput {
+            event: None,
+            err: None,
+        },
+        AlwaysOrErrInput {
+            event: None,
+            err: None,
+        },
+        MergedInputPolicy::RoundRobin,
+    );
+    assert_eq!(empty_rr.poll_event().unwrap(), None);
+
+    // Primary empty, secondary ready.
+    let mut only_sec = MergedInput::with_policy(
+        AlwaysOrErrInput {
+            event: None,
+            err: None,
+        },
+        AlwaysOrErrInput {
+            event: Some(s_ev),
+            err: None,
+        },
+        MergedInputPolicy::PrimaryQuota(2),
+    );
+    assert_eq!(only_sec.poll_event().unwrap(), Some(s_ev));
+
+    // Secondary empty, primary keeps delivering even after quota reached.
+    let mut only_pri = MergedInput::with_policy(
+        AlwaysOrErrInput {
+            event: Some(p_ev),
+            err: None,
+        },
+        AlwaysOrErrInput {
+            event: None,
+            err: None,
+        },
+        MergedInputPolicy::PrimaryQuota(1),
+    );
+    assert_eq!(only_pri.poll_event().unwrap(), Some(p_ev));
+    assert_eq!(only_pri.poll_event().unwrap(), Some(p_ev));
+
+    // Primary error propagates immediately.
+    let mut pri_err = MergedInput::with_policy(
+        AlwaysOrErrInput {
+            event: None,
+            err: Some(DummyInputError("pri")),
+        },
+        AlwaysOrErrInput {
+            event: Some(s_ev),
+            err: None,
+        },
+        MergedInputPolicy::RoundRobin,
+    );
+    assert_eq!(pri_err.poll_event(), Err(DummyInputError("pri")));
+
+    // Secondary error propagates when secondary is polled.
+    let mut sec_err = MergedInput::with_policy(
+        AlwaysOrErrInput {
+            event: Some(p_ev),
+            err: None,
+        },
+        AlwaysOrErrInput {
+            event: None,
+            err: Some(DummyInputError("sec")),
+        },
+        MergedInputPolicy::RoundRobin,
+    );
+    assert_eq!(sec_err.poll_event(), Ok(Some(p_ev)));
+    assert_eq!(sec_err.poll_event(), Err(DummyInputError("sec")));
 }
