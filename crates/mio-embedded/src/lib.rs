@@ -14,6 +14,7 @@ pub mod declarative;
 pub mod dnd;
 pub mod font;
 pub mod frame;
+pub mod frame_subtree_record;
 pub mod frame_diff;
 pub mod frame_fill_merge;
 pub mod frame_blit_offset;
