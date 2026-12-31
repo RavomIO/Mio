@@ -240,6 +240,7 @@ impl FrameInput {
     #[inline]
     pub const fn persistent_state(&self) -> Self {
         Self {
+            focus_origin: FocusOrigin::None,
             ui: Input {
                 pointer: self.ui.pointer,
                 pointer_down: self.ui.pointer_down,
@@ -828,6 +829,7 @@ mod tests {
     #[test]
     fn take_events_preserves_persistent_state_across_measure_and_strips() {
         let mut frame = FrameInput {
+            focus_origin: FocusOrigin::None,
             ui: Input {
                 pointer: Some((24, 16)),
                 pointer_down: true,
@@ -892,6 +894,7 @@ mod tests {
     #[test]
     fn merge_batches_preserves_event_order_and_accumulates_deltas() {
         let mut first = FrameInput {
+            focus_origin: FocusOrigin::None,
             ui: Input {
                 pointer: Some((10, 20)),
                 pointer_down: true,
@@ -911,6 +914,7 @@ mod tests {
         };
 
         let second = FrameInput {
+            focus_origin: FocusOrigin::None,
             ui: Input {
                 pointer: None,
                 pointer_down: false,
@@ -1548,7 +1552,7 @@ mod tests_extra {
 }
 
 #[cfg(test)]
-mod tests {
+mod tests_focus_origin {
     use super::*;
 
     #[test]
