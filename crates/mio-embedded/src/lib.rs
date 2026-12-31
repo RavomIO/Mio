@@ -21,6 +21,7 @@ pub mod render;
 pub mod surface;
 pub mod text;
 pub mod tier;
+pub mod timeline;
 pub mod ui;
 
 pub use accel::{
@@ -61,6 +62,10 @@ pub use text::FixedText;
 pub use tier::{
     AccelDmaBackend, BudgetError, LowRamMonoPageBackend, LowRamStripBackend, RenderBackend,
     RenderProfile, RenderTier, TierFrameStats,
+};
+pub use timeline::{
+    TimelineColors, TimelineConfig, TimelineEvent, TimelineRenderStats, TimelineSource,
+    TimelineState, draw_timeline,
 };
 pub use ui::{App, Axis, ButtonVariant, DialogAction, Input, Response, StatusState, Style, Theme, Tone, Ui};
 
