@@ -22,6 +22,34 @@ pub enum CapacityError {
     MaskBytes,
 }
 
+/// Summary of a [`Frame::replay_with_stats`] pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplayStats {
+    /// Commands skipped because a later opaque `Fill` completely covers `clip`.
+    pub occluded: usize,
+    /// Commands after the occluder that did not intersect `clip`.
+    pub clipped: usize,
+    /// Commands actually dispatched to the target canvas.
+    pub drawn: usize,
+}
+
+/// Returns the index of the last opaque `Fill` that completely covers `clip`,
+/// or `0` if none exists. Only `Op::Fill` is treated as opaque and hole-free.
+fn occluding_fill_start(commands: &[Command], clip: IRect) -> usize {
+    if clip.is_empty() {
+        return commands.len();
+    }
+    let mut i = commands.len();
+    while i > 0 {
+        i -= 1;
+        let cmd = commands[i];
+        if matches!(cmd.op, Op::Fill) && cmd.rect.intersect(clip) == clip {
+            return i;
+        }
+    }
+    0
+}
+
 /// Caller-budgeted storage: N commands and B bytes of owned packed masks. No heap.
 pub struct Frame<const N: usize, const B: usize> {
     bounds: IRect,
@@ -66,13 +94,28 @@ impl<const N: usize, const B: usize> Frame<N, B> {
 
     /// Replay in painter order onto a strip or page inside the recorded bounds.
     pub fn replay(&self, canvas: &mut dyn Canvas) {
+        let _ = self.replay_with_stats(canvas);
+    }
+
+    /// Replay in painter order while skipping commands completely occluded by a
+    /// later opaque `Fill` that covers the canvas clip rectangle.
+    pub fn replay_with_stats(&self, canvas: &mut dyn Canvas) -> ReplayStats {
         let clip = canvas.clip_rect();
         assert_eq!(clip.intersect(self.bounds), clip);
-        for cmd in &self.commands[..self.count] {
+        let cmds = &self.commands[..self.count];
+        let start = occluding_fill_start(cmds, clip);
+        let mut stats = ReplayStats {
+            occluded: start,
+            clipped: 0,
+            drawn: 0,
+        };
+        for cmd in &cmds[start..] {
             let r = cmd.rect;
             if r.intersect(clip).is_empty() {
+                stats.clipped += 1;
                 continue;
             }
+            stats.drawn += 1;
             match cmd.op {
                 Op::Fill => canvas.fill_rect(r, cmd.color),
                 Op::Blend(a) => canvas.blend_pixel(r.x0, r.y0, cmd.color, a),
@@ -86,6 +129,7 @@ impl<const N: usize, const B: usize> Frame<N, B> {
                 ),
             }
         }
+        stats
     }
 }
 
@@ -193,5 +237,85 @@ mod tests {
             )),
             Err(CapacityError::MaskBytes)
         ));
+    }
+
+    #[test]
+    fn occlusion_culling_full_partial_transparent_nested_and_none() {
+        let bounds = IRect::new(0, 0, 16, 16);
+        let draw = |c: &mut dyn Canvas| {
+            c.fill_rect(bounds, Color::BLACK);
+            c.fill_rect(IRect::new(2, 2, 12, 12), Color::rgb(255, 0, 0));
+            c.blend_pixel(5, 5, Color::rgb(0, 255, 0), 128);
+            // Opaque card covering [4, 4, 8, 8] (x: 4..12, y: 4..12).
+            c.fill_rect(IRect::new(4, 4, 8, 8), Color::rgb(0, 0, 255));
+            // Transparent overlay on top of the card.
+            c.blend_pixel(6, 6, Color::WHITE, 120);
+            // Full-card 8bpp mask with a hole (0) must not occlude.
+            c.blend_alpha_mask((4, 4), 1, 1, 8, &[255], Color::WHITE);
+        };
+        let frame = Frame::<16, 16>::record(bounds, draw).unwrap();
+
+        // 1. Full occlusion: clip entirely inside the opaque card.
+        let inner = IRect::new(4, 4, 8, 8);
+        let mut imm = [Rgb565::WHITE; 64];
+        let mut rep = imm;
+        draw(&mut StripBuffer::new(inner, &mut imm).unwrap());
+        let stats = frame.replay_with_stats(&mut StripBuffer::new(inner, &mut rep).unwrap());
+        assert_eq!(rep, imm);
+        assert_eq!(stats.occluded, 3);
+        assert_eq!(stats.drawn, 3);
+        assert_eq!(stats.clipped, 0);
+
+        // 2. Partial occlusion: clip extends outside the opaque card.
+        let partial = IRect::new(0, 0, 16, 8);
+        let mut imm_p = [Rgb565::WHITE; 128];
+        let mut rep_p = imm_p;
+        draw(&mut StripBuffer::new(partial, &mut imm_p).unwrap());
+        let stats_p = frame.replay_with_stats(&mut StripBuffer::new(partial, &mut rep_p).unwrap());
+        assert_eq!(rep_p, imm_p);
+        // Only the full-bounds background fill covers `partial`.
+        assert_eq!(stats_p.occluded, 0);
+
+        // 3. Nested smaller clip inside the card.
+        let nested = IRect::new(5, 5, 3, 3);
+        let mut imm_n = [Rgb565::WHITE; 9];
+        let mut rep_n = imm_n;
+        draw(&mut StripBuffer::new(nested, &mut imm_n).unwrap());
+        let stats_n = frame.replay_with_stats(&mut StripBuffer::new(nested, &mut rep_n).unwrap());
+        assert_eq!(rep_n, imm_n);
+        assert_eq!(stats_n.occluded, 3);
+        assert_eq!(stats_n.drawn, 2);
+        assert_eq!(stats_n.clipped, 1);
+
+        // 4. Transparent/mask overlays alone never occlude prior fills.
+        let t_draw = |c: &mut dyn Canvas| {
+            c.fill_rect(IRect::new(0, 0, 2, 2), Color::rgb(255, 0, 0));
+            c.blend_pixel(0, 0, Color::WHITE, 255);
+            c.blend_alpha_mask((0, 0), 2, 2, 8, &[255, 0, 255, 255], Color::rgb(0, 255, 0));
+        };
+        let t_frame = Frame::<8, 8>::record(IRect::new(0, 0, 2, 2), t_draw).unwrap();
+        let mut imm_t = [Rgb565::BLACK; 4];
+        let mut rep_t = imm_t;
+        t_draw(&mut StripBuffer::new(IRect::new(0, 0, 2, 2), &mut imm_t).unwrap());
+        let stats_t = t_frame
+            .replay_with_stats(&mut StripBuffer::new(IRect::new(0, 0, 2, 2), &mut rep_t).unwrap());
+        assert_eq!(rep_t, imm_t);
+        assert_eq!(stats_t.occluded, 0);
+        assert_eq!(stats_t.drawn, 3);
+
+        // 5. No coverage: only small disjoint fills.
+        let n_draw = |c: &mut dyn Canvas| {
+            c.fill_rect(IRect::new(0, 0, 1, 1), Color::rgb(255, 0, 0));
+            c.fill_rect(IRect::new(1, 1, 1, 1), Color::rgb(0, 0, 255));
+        };
+        let n_frame = Frame::<8, 8>::record(IRect::new(0, 0, 2, 2), n_draw).unwrap();
+        let mut imm_nc = [Rgb565::BLACK; 4];
+        let mut rep_nc = imm_nc;
+        n_draw(&mut StripBuffer::new(IRect::new(0, 0, 2, 2), &mut imm_nc).unwrap());
+        let stats_nc = n_frame
+            .replay_with_stats(&mut StripBuffer::new(IRect::new(0, 0, 2, 2), &mut rep_nc).unwrap());
+        assert_eq!(rep_nc, imm_nc);
+        assert_eq!(stats_nc.occluded, 0);
+        assert_eq!(stats_nc.drawn, 2);
     }
 }
