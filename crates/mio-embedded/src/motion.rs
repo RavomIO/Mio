@@ -1,3 +1,4 @@
+pub mod fsm;
 pub mod hero;
 pub mod snap;
 //! `#![no_std]` zero-heap animation engine ported from upstream `cpui::Motion`, `Easing`,
