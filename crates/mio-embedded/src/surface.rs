@@ -741,6 +741,355 @@ impl<C: Canvas + ?Sized> Canvas for ClippedCanvas<'_, C> {
     }
 }
 
+/// Reusable rounded-rectangle clipping wrapper over any [`Canvas`].
+///
+/// Only corner pixels incur per-pixel coverage blending; interior regions and
+/// non-corner spans preserve the inner canvas's batched `fill_rect` and
+/// `blend_alpha_mask_clipped` fast paths.
+///
+/// All coverage math is pure integer (`#![no_std]`, zero heap allocation, no `unsafe`),
+/// using 4×4 supersampling per corner pixel so strip-by-strip rendering matches a
+/// full-frame mask identically.
+pub struct RoundedClipCanvas<'a, C: Canvas + ?Sized> {
+    inner: &'a mut C,
+    bounds: IRect,
+    radius: i32,
+    clip: IRect,
+}
+
+impl<'a, C: Canvas + ?Sized> RoundedClipCanvas<'a, C> {
+    /// Wraps `inner` with a rounded-rectangle clip of `bounds` and corner `radius`.
+    ///
+    /// Negative radii are clamped to `0`. Oversized radii are clamped to
+    /// `min(bounds.width(), bounds.height()) / 2`.
+    #[inline]
+    pub fn new(inner: &'a mut C, bounds: IRect, radius: i32) -> Self {
+        let max_r = bounds.width().min(bounds.height()) / 2;
+        let radius = radius.clamp(0, max_r.max(0));
+        let clip = inner.clip_rect().intersect(bounds);
+        Self {
+            inner,
+            bounds,
+            radius,
+            clip,
+        }
+    }
+
+    /// The rounded-rectangle bounds passed at construction.
+    #[inline]
+    pub fn bounds(&self) -> IRect {
+        self.bounds
+    }
+
+    /// The clamped corner radius in physical pixels.
+    #[inline]
+    pub fn radius(&self) -> i32 {
+        self.radius
+    }
+
+    /// Returns `true` if `rect` overlaps any of the four `radius × radius` corner squares.
+    #[inline]
+    fn intersects_corners(&self, rect: IRect) -> bool {
+        if self.radius <= 0 || rect.is_empty() {
+            return false;
+        }
+        let r = self.radius;
+        let in_x_corner = rect.x0 < self.bounds.x0.saturating_add(r)
+            || rect.x1 > self.bounds.x1.saturating_sub(r);
+        let in_y_corner = rect.y0 < self.bounds.y0.saturating_add(r)
+            || rect.y1 > self.bounds.y1.saturating_sub(r);
+        in_x_corner && in_y_corner
+    }
+
+    /// Returns the rounded-rectangle coverage (`0..=255`) for physical pixel `(x, y)`.
+    #[inline]
+    pub fn coverage(&self, x: i32, y: i32) -> u8 {
+        if !self.clip.contains(x, y) {
+            return 0;
+        }
+        let r = self.radius;
+        if r <= 0 {
+            return 255;
+        }
+
+        let left_end = self.bounds.x0.saturating_add(r);
+        let right_start = self.bounds.x1.saturating_sub(r);
+        let top_end = self.bounds.y0.saturating_add(r);
+        let bottom_start = self.bounds.y1.saturating_sub(r);
+
+        let (cx, cy) = if x < left_end && y < top_end {
+            (left_end, top_end)
+        } else if x >= right_start && y < top_end {
+            (right_start, top_end)
+        } else if x < left_end && y >= bottom_start {
+            (left_end, bottom_start)
+        } else if x >= right_start && y >= bottom_start {
+            (right_start, bottom_start)
+        } else {
+            return 255;
+        };
+
+        // 4x4 supersampling in 8x sub-pixel coordinates.
+        let r8 = (r as i64) * 8;
+        let r8_sq = r8 * r8;
+        let cx8 = (cx as i64) * 8;
+        let cy8 = (cy as i64) * 8;
+        let px8 = (x as i64) * 8;
+        let py8 = (y as i64) * 8;
+
+        let mut inside = 0u32;
+        for sy in [1i64, 3, 5, 7] {
+            let dy = cy8 - (py8 + sy);
+            let dy_sq = dy * dy;
+            for sx in [1i64, 3, 5, 7] {
+                let dx = cx8 - (px8 + sx);
+                if dx * dx + dy_sq <= r8_sq {
+                    inside += 1;
+                }
+            }
+        }
+        match inside {
+            0 => 0,
+            16 => 255,
+            n => ((n * 255) / 16) as u8,
+        }
+    }
+
+    #[inline]
+    fn fill_corner_row(&mut self, y: i32, x0: i32, x1: i32, color: Color) {
+        let r = self.radius;
+        let left_end = self.bounds.x0.saturating_add(r);
+        let right_start = self.bounds.x1.saturating_sub(r);
+
+        let lc_end = x1.min(left_end);
+        for x in x0..lc_end {
+            self.set_pixel(x, y, color);
+        }
+
+        let mid_start = x0.max(left_end);
+        let mid_end = x1.min(right_start);
+        if mid_start < mid_end {
+            self.inner
+                .fill_rect(IRect::new(mid_start, y, mid_end - mid_start, 1), color);
+        }
+
+        let rc_start = x0.max(right_start);
+        for x in rc_start..x1 {
+            self.set_pixel(x, y, color);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn blend_mask_corner_row(
+        &mut self,
+        y: i32,
+        x0: i32,
+        x1: i32,
+        pos: (i32, i32),
+        width: usize,
+        height: usize,
+        bpp: u8,
+        packed: &[u8],
+        fg: Color,
+    ) {
+        let r = self.radius;
+        let left_end = self.bounds.x0.saturating_add(r);
+        let right_start = self.bounds.x1.saturating_sub(r);
+
+        let Some(row_base) = (y.abs_diff(pos.1) as usize).checked_mul(width) else {
+            return;
+        };
+
+        let lc_end = x1.min(left_end);
+        for x in x0..lc_end {
+            let col = x.abs_diff(pos.0) as usize;
+            if let Some(p_idx) = row_base.checked_add(col) {
+                let alpha = unpack_alpha_sample(packed, p_idx, bpp);
+                if alpha > 0 {
+                    self.blend_pixel(x, y, fg, alpha);
+                }
+            }
+        }
+
+        let mid_start = x0.max(left_end);
+        let mid_end = x1.min(right_start);
+        if mid_start < mid_end {
+            self.inner.blend_alpha_mask_clipped(
+                pos,
+                width,
+                height,
+                bpp,
+                packed,
+                fg,
+                IRect::new(mid_start, y, mid_end - mid_start, 1),
+            );
+        }
+
+        let rc_start = x0.max(right_start);
+        for x in rc_start..x1 {
+            let col = x.abs_diff(pos.0) as usize;
+            if let Some(p_idx) = row_base.checked_add(col) {
+                let alpha = unpack_alpha_sample(packed, p_idx, bpp);
+                if alpha > 0 {
+                    self.blend_pixel(x, y, fg, alpha);
+                }
+            }
+        }
+    }
+}
+
+impl<C: Canvas + ?Sized> Canvas for RoundedClipCanvas<'_, C> {
+    #[inline]
+    fn clip_rect(&self) -> IRect {
+        self.clip
+    }
+
+    fn clear(&mut self, color: Color) {
+        self.fill_rect(self.clip, color);
+    }
+
+    #[inline]
+    fn set_pixel(&mut self, x: i32, y: i32, color: Color) {
+        match self.coverage(x, y) {
+            0 => {}
+            255 => self.inner.set_pixel(x, y, color),
+            a => self.inner.blend_pixel(x, y, color, a),
+        }
+    }
+
+    #[inline]
+    fn blend_pixel(&mut self, x: i32, y: i32, fg: Color, alpha: u8) {
+        if alpha == 0 {
+            return;
+        }
+        let cov = self.coverage(x, y);
+        if cov == 0 {
+            return;
+        }
+        let effective = if cov == 255 {
+            alpha
+        } else {
+            ((alpha as u16 * cov as u16 + 127) / 255) as u8
+        };
+        if effective > 0 {
+            self.inner.blend_pixel(x, y, fg, effective);
+        }
+    }
+
+    fn fill_rect(&mut self, rect: IRect, color: Color) {
+        let clipped = rect.intersect(self.clip);
+        if clipped.is_empty() {
+            return;
+        }
+        if !self.intersects_corners(clipped) {
+            self.inner.fill_rect(clipped, color);
+            return;
+        }
+
+        let r = self.radius;
+        let top_end = self.bounds.y0.saturating_add(r);
+        let bottom_start = self.bounds.y1.saturating_sub(r);
+
+        let tc_end = clipped.y1.min(top_end);
+        for y in clipped.y0..tc_end {
+            self.fill_corner_row(y, clipped.x0, clipped.x1, color);
+        }
+
+        let mid_y0 = clipped.y0.max(top_end);
+        let mid_y1 = clipped.y1.min(bottom_start);
+        if mid_y0 < mid_y1 {
+            self.inner.fill_rect(
+                IRect {
+                    x0: clipped.x0,
+                    y0: mid_y0,
+                    x1: clipped.x1,
+                    y1: mid_y1,
+                },
+                color,
+            );
+        }
+
+        let bc_start = clipped.y0.max(bottom_start);
+        for y in bc_start..clipped.y1 {
+            self.fill_corner_row(y, clipped.x0, clipped.x1, color);
+        }
+    }
+
+    fn blend_alpha_mask(
+        &mut self,
+        pos: (i32, i32),
+        width: usize,
+        height: usize,
+        bpp: u8,
+        packed: &[u8],
+        fg: Color,
+    ) {
+        self.blend_alpha_mask_clipped(pos, width, height, bpp, packed, fg, self.clip);
+    }
+
+    fn blend_alpha_mask_clipped(
+        &mut self,
+        pos: (i32, i32),
+        width: usize,
+        height: usize,
+        bpp: u8,
+        packed: &[u8],
+        fg: Color,
+        clip: IRect,
+    ) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        let (Ok(w), Ok(h)) = (i32::try_from(width), i32::try_from(height)) else {
+            return;
+        };
+        let target = IRect::new(pos.0, pos.1, w, h)
+            .intersect(self.clip)
+            .intersect(clip);
+        if target.is_empty() {
+            return;
+        }
+        if !self.intersects_corners(target) {
+            self.inner
+                .blend_alpha_mask_clipped(pos, width, height, bpp, packed, fg, target);
+            return;
+        }
+
+        let r = self.radius;
+        let top_end = self.bounds.y0.saturating_add(r);
+        let bottom_start = self.bounds.y1.saturating_sub(r);
+
+        let tc_end = target.y1.min(top_end);
+        for y in target.y0..tc_end {
+            self.blend_mask_corner_row(y, target.x0, target.x1, pos, width, height, bpp, packed, fg);
+        }
+
+        let mid_y0 = target.y0.max(top_end);
+        let mid_y1 = target.y1.min(bottom_start);
+        if mid_y0 < mid_y1 {
+            self.inner.blend_alpha_mask_clipped(
+                pos,
+                width,
+                height,
+                bpp,
+                packed,
+                fg,
+                IRect {
+                    x0: target.x0,
+                    y0: mid_y0,
+                    x1: target.x1,
+                    y1: mid_y1,
+                },
+            );
+        }
+
+        let bc_start = target.y0.max(bottom_start);
+        for y in bc_start..target.y1 {
+            self.blend_mask_corner_row(y, target.x0, target.x1, pos, width, height, bpp, packed, fg);
+        }
+    }
+}
+
 #[cfg(test)]
 mod mask_tests {
     use super::*;
@@ -1279,5 +1628,204 @@ mod mask_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod rounded_clip_tests {
+    use super::*;
+    use crate::Rgb565;
+
+    const W: i32 = 24;
+    const H: i32 = 20;
+    const BG: Color = Color::rgb(16, 24, 32);
+    const FG: Color = Color::rgb(240, 128, 32);
+    const TEXT_FG: Color = Color::rgb(255, 255, 255);
+    const IMG_FG: Color = Color::rgb(64, 224, 160);
+
+    fn draw_scene(canvas: &mut impl Canvas) {
+        // Fill spanning the entire card including all 4 corners.
+        canvas.fill_rect(IRect::new(2, 2, 20, 16), FG);
+        // 4bpp packed alpha mask (6x4 = 24 samples = 12 bytes) crossing the top-left corner and interior.
+        let mask_4bpp: [u8; 12] = [
+            0xF8, 0x40, 0xAF, 0x3C, 0x7E, 0x29, 0xFF, 0x88, 0x55, 0x11, 0xCC, 0xEE,
+        ];
+        canvas.blend_alpha_mask((3, 3), 6, 4, 4, &mask_4bpp, TEXT_FG);
+        // 1bpp bitmap (16x8 = 16 bytes) crossing the bottom-right corner.
+        let bitmap_1bpp: [u8; 16] = [
+            0xAA, 0x55, 0xFF, 0x00, 0xCC, 0x33, 0xF0, 0x0F, 0xAA, 0x55, 0xFF, 0x00, 0xCC, 0x33,
+            0xF0, 0x0F,
+        ];
+        canvas.draw_bitmap_1bpp(IRect::new(8, 10, 16, 8), &bitmap_1bpp, IMG_FG, None);
+    }
+
+    #[test]
+    fn strip_rendering_matches_full_frame_mask() {
+        let bounds = IRect::new(2, 2, 20, 16);
+        let radius = 5;
+
+        // Full-frame reference.
+        let mut full_buf = [Rgb565::from_color(BG); (W * H) as usize];
+        {
+            let mut full = StripBuffer::new(IRect::new(0, 0, W, H), &mut full_buf).unwrap();
+            let mut rounded = RoundedClipCanvas::new(&mut full, bounds, radius);
+            draw_scene(&mut rounded);
+        }
+
+        // Strip-by-strip rendering across multiple strip heights (1, 3, 5, 7).
+        for strip_h in [1, 3, 5, 7] {
+            let mut striped_buf = [Rgb565::from_color(BG); (W * H) as usize];
+            let mut y = 0;
+            while y < H {
+                let h = strip_h.min(H - y);
+                let rect = IRect::new(0, y, W, h);
+                let mut local = [Rgb565::from_color(BG); (W * 7) as usize];
+                let count = (W * h) as usize;
+                {
+                    let mut strip = StripBuffer::new(rect, &mut local[..count]).unwrap();
+                    let mut rounded = RoundedClipCanvas::new(&mut strip, bounds, radius);
+                    draw_scene(&mut rounded);
+                }
+                let start = (y * W) as usize;
+                striped_buf[start..start + count].copy_from_slice(&local[..count]);
+                y += h;
+            }
+            assert_eq!(
+                striped_buf, full_buf,
+                "strip_h={strip_h} diverged from full-frame rounded mask"
+            );
+        }
+    }
+
+    #[test]
+    fn zero_negative_and_oversized_radii() {
+        let bounds = IRect::new(4, 3, 12, 8);
+        let mut buf_zero = [Rgb565::from_color(BG); (W * H) as usize];
+        let mut buf_neg = [Rgb565::from_color(BG); (W * H) as usize];
+        let mut buf_rect = [Rgb565::from_color(BG); (W * H) as usize];
+
+        {
+            let mut c = StripBuffer::new(IRect::new(0, 0, W, H), &mut buf_zero).unwrap();
+            let mut r = RoundedClipCanvas::new(&mut c, bounds, 0);
+            assert_eq!(r.radius(), 0);
+            draw_scene(&mut r);
+        }
+        {
+            let mut c = StripBuffer::new(IRect::new(0, 0, W, H), &mut buf_neg).unwrap();
+            let mut r = RoundedClipCanvas::new(&mut c, bounds, -9);
+            assert_eq!(r.radius(), 0);
+            draw_scene(&mut r);
+        }
+        {
+            let mut c = StripBuffer::new(IRect::new(0, 0, W, H), &mut buf_rect).unwrap();
+            let mut r = ClippedCanvas::new(&mut c, bounds);
+            draw_scene(&mut r);
+        }
+        assert_eq!(buf_zero, buf_rect);
+        assert_eq!(buf_neg, buf_rect);
+
+        // Oversized radius clamps to min(w, h) / 2 = 4.
+        let mut buf_clamped = [Rgb565::from_color(BG); (W * H) as usize];
+        let mut buf_exact = [Rgb565::from_color(BG); (W * H) as usize];
+        {
+            let mut c = StripBuffer::new(IRect::new(0, 0, W, H), &mut buf_clamped).unwrap();
+            let mut r = RoundedClipCanvas::new(&mut c, bounds, 999);
+            assert_eq!(r.radius(), 4);
+            draw_scene(&mut r);
+        }
+        {
+            let mut c = StripBuffer::new(IRect::new(0, 0, W, H), &mut buf_exact).unwrap();
+            let mut r = RoundedClipCanvas::new(&mut c, bounds, 4);
+            draw_scene(&mut r);
+        }
+        assert_eq!(buf_clamped, buf_exact);
+    }
+
+    #[test]
+    fn nested_clip_intersections() {
+        let outer_rect = IRect::new(2, 2, 20, 16);
+        let inner_rect = IRect::new(6, 4, 14, 12);
+        let mut buf = [Rgb565::from_color(BG); (W * H) as usize];
+        {
+            let mut base = StripBuffer::new(IRect::new(0, 0, W, H), &mut buf).unwrap();
+            let mut outer = RoundedClipCanvas::new(&mut base, outer_rect, 6);
+            let mut mid = ClippedCanvas::new(&mut outer, IRect::new(4, 3, 16, 14));
+            let mut inner = RoundedClipCanvas::new(&mut mid, inner_rect, 4);
+            assert_eq!(inner.clip_rect(), inner_rect);
+            inner.fill_rect(IRect::new(0, 0, W, H), FG);
+        }
+
+        // Pixels outside inner_rect must remain untouched.
+        for y in 0..H {
+            for x in 0..W {
+                let px = buf[(y * W + x) as usize];
+                if !inner_rect.contains(x, y) {
+                    assert_eq!(px, Rgb565::from_color(BG), "leaked at ({x},{y})");
+                }
+            }
+        }
+        // Extreme outer corner pixel inside inner_rect? No, inner_rect corner (6,4) is rounded off.
+        assert_eq!(buf[(4 * W + 6) as usize], Rgb565::from_color(BG));
+        // Interior center is fully filled.
+        assert_eq!(buf[(10 * W + 12) as usize], Rgb565::from_color(FG));
+    }
+
+    struct CountingCanvas<'a, C: Canvas> {
+        inner: &'a mut C,
+        fill_calls: usize,
+        mask_calls: usize,
+    }
+
+    impl<C: Canvas> Canvas for CountingCanvas<'_, C> {
+        fn clip_rect(&self) -> IRect {
+            self.inner.clip_rect()
+        }
+        fn clear(&mut self, color: Color) {
+            self.inner.clear(color);
+        }
+        fn set_pixel(&mut self, x: i32, y: i32, color: Color) {
+            self.inner.set_pixel(x, y, color);
+        }
+        fn blend_pixel(&mut self, x: i32, y: i32, fg: Color, alpha: u8) {
+            self.inner.blend_pixel(x, y, fg, alpha);
+        }
+        fn fill_rect(&mut self, rect: IRect, color: Color) {
+            self.fill_calls += 1;
+            self.inner.fill_rect(rect, color);
+        }
+        fn blend_alpha_mask_clipped(
+            &mut self,
+            pos: (i32, i32),
+            width: usize,
+            height: usize,
+            bpp: u8,
+            packed: &[u8],
+            fg: Color,
+            clip: IRect,
+        ) {
+            self.mask_calls += 1;
+            self.inner
+                .blend_alpha_mask_clipped(pos, width, height, bpp, packed, fg, clip);
+        }
+    }
+
+    #[test]
+    fn interior_operations_preserve_batch_fast_paths() {
+        let mut buf = [Rgb565::from_color(BG); (W * H) as usize];
+        let mut base = StripBuffer::new(IRect::new(0, 0, W, H), &mut buf).unwrap();
+        let mut counting = CountingCanvas {
+            inner: &mut base,
+            fill_calls: 0,
+            mask_calls: 0,
+        };
+        let mut rounded = RoundedClipCanvas::new(&mut counting, IRect::new(0, 0, W, H), 4);
+        // Interior fill completely avoids all 4 corner squares -> single batched fill_rect.
+        rounded.fill_rect(IRect::new(5, 5, 10, 8), FG);
+        // Interior alpha mask completely avoids all 4 corner squares -> single batched blend_alpha_mask_clipped.
+        let mask = [0xFFu8; 4];
+        rounded.blend_alpha_mask((6, 6), 2, 2, 8, &mask, TEXT_FG);
+
+        assert_eq!(counting.fill_calls, 1);
+        assert_eq!(counting.mask_calls, 1);
     }
 }
