@@ -17,6 +17,7 @@ pub mod motion;
 pub mod os;
 pub mod pal;
 pub mod pixel;
+pub mod pixel_stream;
 pub mod render;
 pub mod surface;
 pub mod text;
@@ -55,6 +56,9 @@ pub use pal::{
     InputSource, InputTracker, MergedInput, NullInput, Pal, PalError, PalEvent, VoiceIntent,
 };
 pub use pixel::{Color, Mono1, Pixel, Rgb565, Xrgb8888};
+pub use pixel_stream::{
+    StreamClip, StreamReport, StreamStatus, for_each_clipped_row, for_each_clipped_row_drain,
+};
 pub use render::{DisplaySink, FrameStats, MonoPageSink, render_mono_pages, render_strips};
 pub use surface::{Canvas, ClippedCanvas, MonoPageBuffer, StripBuffer};
 pub use text::FixedText;
