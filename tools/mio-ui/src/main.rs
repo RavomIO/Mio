@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod anim;
 mod check;
 mod project;
 mod terminal;
