@@ -1,5 +1,73 @@
 //! Pixel formats and color conversions for MCU (`Mono1`, `Rgb565`) and MPU/Desktop (`Xrgb8888`).
 
+/// Exact sRGB -> linear EOTF lookup table quantized to `0..=65535` (512 bytes in `.rodata`).
+const SRGB_TO_LINEAR_U16: [u16; 256] = [
+    0, 20, 40, 60, 80, 99, 119, 139, 159, 179, 199, 219, 241, 264, 288, 313,
+    340, 367, 396, 427, 458, 491, 526, 562, 599, 637, 677, 718, 761, 805, 851, 898,
+    947, 997, 1048, 1101, 1156, 1212, 1270, 1330, 1391, 1453, 1517, 1583, 1651, 1720, 1790, 1863,
+    1937, 2013, 2090, 2170, 2250, 2333, 2418, 2504, 2592, 2681, 2773, 2866, 2961, 3058, 3157, 3258,
+    3360, 3464, 3570, 3678, 3788, 3900, 4014, 4129, 4247, 4366, 4488, 4611, 4736, 4864, 4993, 5124,
+    5257, 5392, 5530, 5669, 5810, 5953, 6099, 6246, 6395, 6547, 6700, 6856, 7014, 7174, 7335, 7500,
+    7666, 7834, 8004, 8177, 8352, 8528, 8708, 8889, 9072, 9258, 9445, 9635, 9828, 10022, 10219, 10417,
+    10619, 10822, 11028, 11235, 11446, 11658, 11873, 12090, 12309, 12530, 12754, 12980, 13209, 13440, 13673, 13909,
+    14146, 14387, 14629, 14874, 15122, 15371, 15623, 15878, 16135, 16394, 16656, 16920, 17187, 17456, 17727, 18001,
+    18277, 18556, 18837, 19121, 19407, 19696, 19987, 20281, 20577, 20876, 21177, 21481, 21787, 22096, 22407, 22721,
+    23038, 23357, 23678, 24002, 24329, 24658, 24990, 25325, 25662, 26001, 26344, 26688, 27036, 27386, 27739, 28094,
+    28452, 28813, 29176, 29542, 29911, 30282, 30656, 31033, 31412, 31794, 32179, 32567, 32957, 33350, 33745, 34143,
+    34544, 34948, 35355, 35764, 36176, 36591, 37008, 37429, 37852, 38278, 38706, 39138, 39572, 40009, 40449, 40891,
+    41337, 41785, 42236, 42690, 43147, 43606, 44069, 44534, 45002, 45473, 45947, 46423, 46903, 47385, 47871, 48359,
+    48850, 49344, 49841, 50341, 50844, 51349, 51858, 52369, 52884, 53401, 53921, 54445, 54971, 55500, 56032, 56567,
+    57105, 57646, 58190, 58737, 59287, 59840, 60396, 60955, 61517, 62082, 62650, 63221, 63795, 64372, 64952, 65535,
+];
+
+/// Exact linear -> sRGB OETF lookup table indexed by `lin >> 8` (257 bytes in `.rodata`).
+const LINEAR_TO_SRGB_U8: [u8; 257] = [
+    0, 13, 22, 28, 34, 38, 42, 46, 49, 53, 56, 58, 61, 64, 66, 68,
+    71, 73, 75, 77, 79, 81, 83, 85, 86, 88, 90, 91, 93, 95, 96, 98,
+    99, 101, 102, 103, 105, 106, 107, 109, 110, 111, 113, 114, 115, 116, 118, 119,
+    120, 121, 122, 123, 124, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136,
+    137, 138, 139, 140, 141, 142, 143, 144, 145, 145, 146, 147, 148, 149, 150, 151,
+    152, 153, 153, 154, 155, 156, 157, 158, 158, 159, 160, 161, 162, 162, 163, 164,
+    165, 166, 166, 167, 168, 169, 169, 170, 171, 172, 172, 173, 174, 174, 175, 176,
+    177, 177, 178, 179, 179, 180, 181, 181, 182, 183, 184, 184, 185, 186, 186, 187,
+    188, 188, 189, 189, 190, 191, 191, 192, 193, 193, 194, 195, 195, 196, 196, 197,
+    198, 198, 199, 199, 200, 201, 201, 202, 202, 203, 204, 204, 205, 205, 206, 207,
+    207, 208, 208, 209, 209, 210, 211, 211, 212, 212, 213, 213, 214, 214, 215, 216,
+    216, 217, 217, 218, 218, 219, 219, 220, 220, 221, 221, 222, 223, 223, 224, 224,
+    225, 225, 226, 226, 227, 227, 228, 228, 229, 229, 230, 230, 231, 231, 232, 232,
+    233, 233, 234, 234, 235, 235, 236, 236, 237, 237, 238, 238, 239, 239, 239, 240,
+    240, 241, 241, 242, 242, 243, 243, 244, 244, 245, 245, 246, 246, 246, 247, 247,
+    248, 248, 249, 249, 250, 250, 251, 251, 251, 252, 252, 253, 253, 254, 254, 255,
+    255,
+];
+
+#[inline]
+const fn linear_u16_to_srgb_u8(lin: u16) -> u8 {
+    let idx = (lin >> 8) as usize;
+    let frac = (lin & 0xFF) as u32;
+    let lo = LINEAR_TO_SRGB_U8[idx] as u32;
+    let hi = LINEAR_TO_SRGB_U8[idx + 1] as u32;
+    ((lo * (256 - frac) + hi * frac + 128) >> 8) as u8
+}
+
+#[inline]
+const fn lerp_premul_linear_ch_q8(
+    c0: u8,
+    a0: u64,
+    c1: u8,
+    a1: u64,
+    a_out: u8,
+    t: u64,
+    inv: u64,
+) -> u8 {
+    let l0 = SRGB_TO_LINEAR_U16[c0 as usize] as u64 * a0;
+    let l1 = SRGB_TO_LINEAR_U16[c1 as usize] as u64 * a1;
+    let pm = (l0 * inv + l1 * t + 128) >> 8;
+    let lin = pm / (a_out as u64);
+    let clamped = if lin > 65535 { 65535 } else { lin as u16 };
+    linear_u16_to_srgb_u8(clamped)
+}
+
 /// Device-independent sRGB color with alpha.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -67,6 +135,37 @@ impl Color {
         let b = (self.b as i32 + (((other.b as i32 - self.b as i32) * t + 128) >> 8)) as u8;
         let a = (self.a as i32 + (((other.a as i32 - self.a as i32) * t + 128) >> 8)) as u8;
         Self::rgba(r, g, b, a)
+    }
+
+    /// Premultiplied linear-light sRGB interpolation with Q8 progress (`0..=256`).
+    ///
+    /// Eliminates dark midpoints on complementary gradients and prevents transparent
+    /// stops from bleeding unrelated RGB into gradient edges. Uses 769 bytes of static
+    /// `.rodata` LUTs with zero heap allocation and zero floating-point operations.
+    #[inline]
+    pub const fn lerp_premul_linear_q8(self, other: Self, progress: u16) -> Self {
+        if progress == 0 {
+            return self;
+        }
+        if progress >= 256 {
+            return other;
+        }
+        let t = progress as u64;
+        let inv = 256 - t;
+
+        let a0 = self.a as u64;
+        let a1 = other.a as u64;
+        let a_out = ((a0 * inv + a1 * t + 128) >> 8) as u8;
+        if a_out == 0 {
+            return Self::TRANSPARENT;
+        }
+
+        Self::rgba(
+            lerp_premul_linear_ch_q8(self.r, a0, other.r, a1, a_out, t, inv),
+            lerp_premul_linear_ch_q8(self.g, a0, other.g, a1, a_out, t, inv),
+            lerp_premul_linear_ch_q8(self.b, a0, other.b, a1, a_out, t, inv),
+            a_out,
+        )
     }
 
     /// Q16 progress, saturated at 65536. Round ties toward the larger channel.
@@ -282,5 +381,88 @@ mod tests {
             assert!(q8.b.abs_diff(f.b) <= 1);
             assert!(q8.a.abs_diff(f.a) <= 1);
         }
+    }
+
+    fn ref_premul_linear_f64(a: Color, b: Color, t: f64) -> Color {
+        let s2l = |c: u8| -> f64 {
+            let x = c as f64 / 255.0;
+            if x <= 0.04045 {
+                x / 12.92
+            } else {
+                ((x + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let l2s = |l: f64| -> u8 {
+            let x = l.clamp(0.0, 1.0);
+            let s = if x <= 0.0031308 {
+                x * 12.92
+            } else {
+                1.055 * x.powf(1.0 / 2.4) - 0.055
+            };
+            (s * 255.0 + 0.5) as u8
+        };
+        let a0 = a.a as f64 / 255.0;
+        let a1 = b.a as f64 / 255.0;
+        let ao = a0 * (1.0 - t) + a1 * t;
+        if ao <= 0.0 {
+            return Color::TRANSPARENT;
+        }
+        let ch = |c0: u8, c1: u8| -> u8 {
+            let pm = s2l(c0) * a0 * (1.0 - t) + s2l(c1) * a1 * t;
+            l2s(pm / ao)
+        };
+        Color::rgba(
+            ch(a.r, b.r),
+            ch(a.g, b.g),
+            ch(a.b, b.b),
+            (ao * 255.0 + 0.5) as u8,
+        )
+    }
+
+    #[test]
+    fn premul_linear_gradient_endpoints_halo_and_accuracy() {
+        // 1. Transparent red -> opaque blue: red channel must stay 0 across the whole ramp.
+        let trans_red = Color::rgba(255, 0, 0, 0);
+        let solid_blue = Color::rgba(0, 0, 255, 255);
+        assert_eq!(trans_red.lerp_premul_linear_q8(solid_blue, 0), trans_red);
+        assert_eq!(trans_red.lerp_premul_linear_q8(solid_blue, 256), solid_blue);
+        assert_eq!(trans_red.lerp_premul_linear_q8(solid_blue, 500), solid_blue);
+
+        let mut max_err_tb = 0u8;
+        for step in 1..=256u16 {
+            let got = trans_red.lerp_premul_linear_q8(solid_blue, step);
+            let exp = ref_premul_linear_f64(trans_red, solid_blue, step as f64 / 256.0);
+            assert_eq!(got.r, 0, "transparent red must not bleed red at step {step}");
+            max_err_tb = max_err_tb
+                .max(got.r.abs_diff(exp.r))
+                .max(got.g.abs_diff(exp.g))
+                .max(got.b.abs_diff(exp.b))
+                .max(got.a.abs_diff(exp.a));
+        }
+        assert!(max_err_tb <= 1, "transparent-red->blue max error too high: {max_err_tb}");
+
+        // 2. Complementary gradient (red -> cyan): midpoint brighter in linear space than sRGB.
+        let red = Color::rgb(255, 0, 0);
+        let cyan = Color::rgb(0, 255, 255);
+        let mid_lin = red.lerp_premul_linear_q8(cyan, 128);
+        let mid_srgb = red.lerp_q8(cyan, 128);
+        assert!(mid_lin.r > mid_srgb.r && mid_lin.g > mid_srgb.g && mid_lin.b > mid_srgb.b);
+
+        let mut max_err_comp = 0u8;
+        for step in 0..=256u16 {
+            let got = red.lerp_premul_linear_q8(cyan, step);
+            let exp = ref_premul_linear_f64(red, cyan, step as f64 / 256.0);
+            max_err_comp = max_err_comp
+                .max(got.r.abs_diff(exp.r))
+                .max(got.g.abs_diff(exp.g))
+                .max(got.b.abs_diff(exp.b))
+                .max(got.a.abs_diff(exp.a));
+        }
+        assert!(max_err_comp <= 1, "complementary max error too high: {max_err_comp}");
+
+        // 3. Cross-strip consistency: pure function of (start, end, step).
+        let strip_a = (0..128u16).map(|x| trans_red.lerp_premul_linear_q8(solid_blue, x));
+        let strip_b = (0..128u16).map(|x| trans_red.lerp_premul_linear_q8(solid_blue, x));
+        assert!(strip_a.eq(strip_b));
     }
 }
