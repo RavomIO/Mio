@@ -791,3 +791,8 @@ pub use shaped::{
     SHAPED_RUN_VERSION, ShapedGlyph, ShapedGlyphRun, ShapedRunError, draw_shaped_run,
     measure_shaped_run,
 };
+
+pub mod waveform;
+pub use waveform::{
+    ColumnMinMax, WaveformMode, WaveformRing, WaveformStats, draw_waveform_columns,
+};
