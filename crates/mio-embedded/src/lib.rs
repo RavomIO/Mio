@@ -457,3 +457,9 @@ pub use draft_history::{DraftDelta, DraftHistory};
 
 pub mod action;
 pub use action::{ActionBinding, ActionError, ActionIntent, ActionScope, ActionTarget};
+
+pub mod theme_variant;
+pub use theme_variant::{
+    MAX_INHERIT_DEPTH, ResolvedStyle, ResolvedVariant, StyleOverride, StyleSources, ThemeError,
+    ValueSource, VariantDef, VariantId, flash_delta_bytes, resolve_all_into, resolve_variant,
+};
