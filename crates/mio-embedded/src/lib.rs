@@ -378,3 +378,6 @@ pub use spatial_nav::{EdgePolicy, NavDirection, NavItem, NavResult, navigate};
 
 pub mod button_matrix;
 pub use button_matrix::{ButtonCell, ButtonCtrl, ButtonMatrix};
+
+pub mod keyboard;
+pub use keyboard::{KeyAction, KeyCap, KeyEventOutcome, KeyboardLayout, SoftKeyboard};
