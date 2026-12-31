@@ -23,7 +23,7 @@
 //! - `--bin-out <DIR>`: write packed glyph bytes to `<DIR>/<CONST_NAME>.bin` and emit
 //!   `data: include_bytes!("...")` in the generated `.rs` instead of an inline byte array.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fmt::Write as _;
 use std::fs;
@@ -48,6 +48,53 @@ struct Spec {
     hint: bool,
     gamma: f32,
     bin_out_dir: Option<PathBuf>,
+    char_sources: BTreeMap<char, BTreeSet<String>>,
+    strict: bool,
+    coverage_report: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MissingGlyph {
+    ch: char,
+    sources: Vec<String>,
+}
+
+fn record_chars_with_source(
+    text: &str,
+    source_name: &str,
+    extra_chars: &mut String,
+    char_sources: &mut BTreeMap<char, BTreeSet<String>>,
+) {
+    extra_chars.push_str(text);
+    let mut line = 1usize;
+    let mut col = 1usize;
+    for ch in text.chars() {
+        if ch == '\n' {
+            line += 1;
+            col = 1;
+            continue;
+        }
+        if !ch.is_control() {
+            char_sources
+                .entry(ch)
+                .or_default()
+                .insert(format!("{source_name}:{line}:{col}"));
+        }
+        col += 1;
+    }
+}
+
+fn format_missing_report(missing: &[MissingGlyph]) -> String {
+    let mut out = String::new();
+    for m in missing {
+        let srcs = if m.sources.is_empty() {
+            "<builtin>".to_string()
+        } else {
+            m.sources.join(", ")
+        };
+        let _ = writeln!(out, "  U+{:04X} '{}' @ {srcs}", m.ch as u32, m.ch);
+    }
+    out
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,6 +131,8 @@ struct ConvertedFont {
     glyphs: Vec<GlyphEntry>,
     #[cfg(test)]
     strike_hits: usize,
+    #[cfg(test)]
+    missing_glyphs: Vec<MissingGlyph>,
 }
 
 /// Builds a 256-entry alpha gamma lookup table: `a_out = round(255 * (a / 255)^gamma)`.
@@ -441,6 +490,8 @@ fn convert_font(
     let mut glyph_entries = Vec::with_capacity(charset.len());
     let mut packed_data: Vec<u8> = Vec::new();
     let mut strike_hits = 0usize;
+    let mut missing_glyphs: Vec<MissingGlyph> = Vec::new();
+    let total_requested = charset.len();
 
     for ch in charset {
         let gid = scaled.glyph_id(ch);
@@ -449,6 +500,12 @@ fn convert_font(
         let has_fallback = fb_gid.is_some_and(|g| g.0 != 0);
 
         if !has_primary && !has_fallback {
+            let sources = spec
+                .char_sources
+                .get(&ch)
+                .map(|s| s.iter().cloned().collect())
+                .unwrap_or_default();
+            missing_glyphs.push(MissingGlyph { ch, sources });
             continue;
         }
 
@@ -634,6 +691,26 @@ fn convert_font(
         packed_data.len()
     );
 
+    if spec.coverage_report || !missing_glyphs.is_empty() {
+        eprintln!(
+            "[cpui-fontconv] Coverage {name}: requested={total_requested} covered={} missing={} bitmap_bytes={}",
+            glyph_entries.len(),
+            missing_glyphs.len(),
+            packed_data.len()
+        );
+        if !missing_glyphs.is_empty() {
+            eprint!("{}", format_missing_report(&missing_glyphs));
+        }
+    }
+
+    if spec.strict && !missing_glyphs.is_empty() {
+        return Err(format!(
+            "strict mode: {} missing glyph(s) in {name}:\n{}",
+            missing_glyphs.len(),
+            format_missing_report(&missing_glyphs)
+        ));
+    }
+
     Ok(ConvertedFont {
         rust_src: code,
         packed_data,
@@ -647,6 +724,8 @@ fn convert_font(
         glyphs: glyph_entries,
         #[cfg(test)]
         strike_hits,
+        #[cfg(test)]
+        missing_glyphs,
     })
 }
 
@@ -672,6 +751,9 @@ fn parse_args(args: &[String]) -> Result<CliConfig, String> {
     let mut hint = false;
     let mut gamma = 1.0f32;
     let mut bin_out_dir: Option<PathBuf> = None;
+    let mut char_sources: BTreeMap<char, BTreeSet<String>> = BTreeMap::new();
+    let mut strict = false;
+    let mut coverage_report = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -697,13 +779,27 @@ fn parse_args(args: &[String]) -> Result<CliConfig, String> {
                 i += 1;
             }
             "--chars" if i + 1 < args.len() => {
-                extra_chars.push_str(&args[i + 1]);
+                record_chars_with_source(
+                    &args[i + 1],
+                    "<--chars>",
+                    &mut extra_chars,
+                    &mut char_sources,
+                );
                 i += 2;
             }
             "--chars-file" if i + 1 < args.len() => {
-                let txt = fs::read_to_string(&args[i + 1]).map_err(|e| e.to_string())?;
-                extra_chars.push_str(&txt);
+                let path = &args[i + 1];
+                let txt = fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+                record_chars_with_source(&txt, path, &mut extra_chars, &mut char_sources);
                 i += 2;
+            }
+            "--strict" => {
+                strict = true;
+                i += 1;
+            }
+            "--coverage-report" => {
+                coverage_report = true;
+                i += 1;
             }
             "--threshold" if i + 1 < args.len() => {
                 threshold = args[i + 1]
@@ -762,7 +858,7 @@ fn parse_args(args: &[String]) -> Result<CliConfig, String> {
         "usage: cpui-fontconv --font <TTF/OTF> --size <PX> --bpp <1|2|4|8> --name <CONST> \
          [--ascii] [--chars <STR>] [--chars-file <FILE>] [--hint|--no-hint] [--gamma <F32>] \
          [--bitmap-strike] [--fallback-font <TTF/OTF>] [--face-index <N>] \
-         [--out <FILE.rs>] [--append] [--bin-out <DIR>]"
+         [--strict] [--coverage-report] [--out <FILE.rs>] [--append] [--bin-out <DIR>]"
             .to_string()
     })?;
 
@@ -781,6 +877,9 @@ fn parse_args(args: &[String]) -> Result<CliConfig, String> {
             hint,
             gamma,
             bin_out_dir,
+            char_sources,
+            strict,
+            coverage_report,
         },
         out_path,
         append,
@@ -1019,6 +1118,9 @@ mod tests {
             hint,
             gamma,
             bin_out_dir: None,
+            char_sources: BTreeMap::new(),
+            strict: false,
+            coverage_report: false,
         };
 
         let unhinted = convert_font(&base_spec(false, 1.0), true, None).expect("unhinted");
@@ -1093,6 +1195,9 @@ mod tests {
                 hint: true,
                 gamma: 0.80,
                 bin_out_dir: None,
+                char_sources: BTreeMap::new(),
+                strict: false,
+                coverage_report: false,
             },
             true,
             None,
@@ -1114,6 +1219,9 @@ mod tests {
                 hint: true,
                 gamma: 0.80,
                 bin_out_dir: None,
+                char_sources: BTreeMap::new(),
+                strict: false,
+                coverage_report: false,
             },
             true,
             None,
@@ -1157,6 +1265,9 @@ mod tests {
                 hint: true,
                 gamma: 1.0,
                 bin_out_dir: None,
+                char_sources: BTreeMap::new(),
+                strict: false,
+                coverage_report: false,
             },
             true,
             None,
@@ -1178,6 +1289,9 @@ mod tests {
                 hint: true,
                 gamma: 0.80,
                 bin_out_dir: None,
+                char_sources: BTreeMap::new(),
+                strict: false,
+                coverage_report: false,
             },
             true,
             None,
@@ -1343,6 +1457,9 @@ mod tests {
                 hint: false,
                 gamma: 1.0,
                 bin_out_dir: None,
+                char_sources: BTreeMap::new(),
+                strict: false,
+                coverage_report: false,
             },
             true,
             None,
@@ -1365,6 +1482,9 @@ mod tests {
                 hint: true,
                 gamma: 1.0,
                 bin_out_dir: None,
+                char_sources: BTreeMap::new(),
+                strict: false,
+                coverage_report: false,
             },
             true,
             None,
@@ -1390,6 +1510,9 @@ mod tests {
                 hint: true,
                 gamma: 1.0,
                 bin_out_dir: None,
+                char_sources: BTreeMap::new(),
+                strict: false,
+                coverage_report: false,
             },
             true,
             None,
@@ -1410,6 +1533,9 @@ mod tests {
                 hint: true,
                 gamma: 0.80,
                 bin_out_dir: None,
+                char_sources: BTreeMap::new(),
+                strict: false,
+                coverage_report: false,
             },
             true,
             None,
@@ -1454,5 +1580,73 @@ mod tests {
             a.extend(["--gamma".into(), bad.into()]);
             assert!(parse_args(&a).is_err(), "expected error for --gamma {bad}");
         }
+    }
+
+    #[test]
+    fn coverage_check_dedups_locates_and_enforces_strict_mode() {
+        let primary = workspace_font("GeistMono-Regular.ttf");
+        let fallback = workspace_font("Inter-Regular.ttf");
+        let p_bytes = fs::read(&primary).expect("read primary");
+        let f_bytes = fs::read(&fallback).expect("read fallback");
+        let p_font = FontVec::try_from_vec(p_bytes).expect("parse primary");
+        let f_font = FontVec::try_from_vec(f_bytes).expect("parse fallback");
+
+        let fallback_only = ('\u{00A0}'..='\u{26FF}')
+            .find(|&ch| p_font.glyph_id(ch).0 == 0 && f_font.glyph_id(ch).0 != 0)
+            .expect("Inter should have at least one glyph absent in GeistMono");
+
+        let dir = temp_dir("coverage");
+        let en_file = dir.join("en.txt");
+        let zh_file = dir.join("zh.txt");
+        fs::write(&en_file, format!("AAB\n{fallback_only}{fallback_only}")).unwrap();
+        fs::write(&zh_file, format!("BC{fallback_only}")).unwrap();
+
+        let base_args = vec![
+            "cpui-fontconv".into(),
+            "--font".into(),
+            primary.display().to_string(),
+            "--size".into(),
+            "14".into(),
+            "--bpp".into(),
+            "4".into(),
+            "--name".into(),
+            "COV_TEST".into(),
+            "--chars-file".into(),
+            en_file.display().to_string(),
+            "--chars-file".into(),
+            zh_file.display().to_string(),
+            "--coverage-report".into(),
+        ];
+
+        // Non-strict mode succeeds and reports deduplicated missing glyph with sorted sources.
+        let conv = run_with_args(&base_args).expect("non-strict should succeed");
+        verify_packed_font_integrity(&conv);
+        assert_eq!(conv.missing_glyphs.len(), 1);
+        let m = &conv.missing_glyphs[0];
+        assert_eq!(m.ch, fallback_only);
+        assert_eq!(
+            m.sources,
+            vec![
+                format!("{}:2:1", en_file.display()),
+                format!("{}:2:2", en_file.display()),
+                format!("{}:1:3", zh_file.display()),
+            ]
+        );
+
+        // Strict mode fails with codepoint and source location in error message.
+        let mut strict_args = base_args.clone();
+        strict_args.push("--strict".into());
+        let err = run_with_args(&strict_args).expect_err("strict should fail");
+        assert!(err.contains(&format!("U+{:04X}", fallback_only as u32)));
+        assert!(err.contains(&en_file.display().to_string()));
+        assert!(err.contains(&zh_file.display().to_string()));
+
+        // Strict mode passes once fallback font supplies the missing glyph.
+        strict_args.extend(["--fallback-font".into(), fallback.display().to_string()]);
+        let conv_fb = run_with_args(&strict_args).expect("strict with fallback should pass");
+        verify_packed_font_integrity(&conv_fb);
+        assert!(conv_fb.missing_glyphs.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
