@@ -339,3 +339,8 @@ pub use motion::{
     SelectionIndicatorTable, Transition, WipeDirection, WipeStep, apply_soft_leading_edge,
     lerp_i32_q16, mix_rgb565, q16_mul,
 };
+
+pub use ui::{
+    App, Axis, ButtonVariant, DialogAction, Input, Response, SortDirection, StatusState, Style,
+    TableColumn, TableDataSource, TableOutput, TableSort, TableState, Theme, Tone, Ui,
+};
