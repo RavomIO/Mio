@@ -47,9 +47,9 @@ pub use contacts::{Contact, ContactError, ContactId, ContactPhase, ContactTable}
 pub use cpui_icons::{Category as IconCategory, IconName, Placement as IconPlacement, Shape as IconShape};
 pub use damage::{CanvasDamage, DamageList, MonoPage, PageIter, StripIter, canvas_local_clip};
 pub use declarative::{
-    LayoutAxis, LayoutConstraint, MAX_UI_NODES, NodeKind, ParseErrorKind, RenderSummary,
-    ResponsiveTokens, ScreenTier, SizeConstraint, SpecError, ThemeToken, UI_SPEC_VERSION,
-    UiNode, UiSpec, VisibilityMask,
+    LayoutAxis, LayoutConstraint, LocalOrientation, MAX_UI_NODES, NodeKind, ParseErrorKind,
+    RenderSummary, ResponsiveTokens, ScreenTier, SizeConstraint, SpecError, ThemeToken,
+    UI_SPEC_VERSION, UiNode, UiSpec, VisibilityMask,
 };
 pub use dnd::{DEFAULT_DRAG_THRESHOLD, DragOutcome, DragSession, DragState, DropCommit};
 pub use font::{
