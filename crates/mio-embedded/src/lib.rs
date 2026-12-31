@@ -20,6 +20,7 @@ pub mod pixel;
 pub mod render;
 pub mod surface;
 pub mod text;
+pub mod thumb_cache;
 pub mod tier;
 pub mod ui;
 
