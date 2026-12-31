@@ -1,5 +1,6 @@
 #![cfg_attr(not(feature = "std"), no_std)]
 
+pub mod a11y;
 pub mod accel;
 pub mod cjk_fonts;
 pub mod damage;
@@ -23,6 +24,9 @@ pub mod text;
 pub mod tier;
 pub mod ui;
 
+pub use a11y::{
+    A11yTree, MAX_SEMANTIC_NODES, MAX_TRAVERSAL_GROUPS, SemanticNode, TraversalGroup,
+};
 pub use accel::{
     AccelStats, AcceleratedStripBuffer, AsyncDisplaySink, ChromArt2dSim, DmaFrameStats, HwAccel2d,
     render_strips_accelerated_dma, render_strips_dma_ping_pong,
