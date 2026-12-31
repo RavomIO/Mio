@@ -448,3 +448,6 @@ pub use list_exit_anim::{ExitSlot, ExitSnapshot, ListChange, ListExitAnimator};
 
 pub mod viewport;
 pub use viewport::ContentTransform;
+
+pub mod bottom_sheet;
+pub use bottom_sheet::{BottomSheetConfig, BottomSheetState, SheetDetent};
