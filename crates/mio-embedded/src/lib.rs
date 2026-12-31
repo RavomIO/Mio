@@ -548,3 +548,9 @@ pub mod landmark;
 pub use landmark::{
     LandmarkAction, LandmarkEntry, LandmarkMap, LandmarkRole, MAX_LANDMARK_LABEL, MAX_LANDMARKS,
 };
+
+pub mod live_region;
+pub use live_region::{
+    AlertChannel, AlertChannelDiag, AlertNotification, AlertReason, AlertSeverity,
+    LiveRegionError, LiveRegionSink, NullLiveRegionSink,
+};
