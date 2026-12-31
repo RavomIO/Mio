@@ -205,6 +205,90 @@ pub struct FrameInput {
     pub agent_state: AgentState,
 }
 
+impl FrameInput {
+    /// Returns a copy containing only persistent input state (`pointer`, `pointer_down`,
+    /// `focus_index`, `agent_state`) with all one-shot events and deltas cleared.
+    #[inline]
+    pub const fn persistent_state(&self) -> Self {
+        Self {
+            ui: Input {
+                pointer: self.ui.pointer,
+                pointer_down: self.ui.pointer_down,
+                pointer_clicked: false,
+                confirm: false,
+            },
+            focus_index: self.focus_index,
+            adjust_delta: 0,
+            interacted: false,
+            redraw_requested: false,
+            quit_requested: false,
+            voice_intent: None,
+            voice_confidence: 0,
+            gesture: None,
+            agent_context: None,
+            agent_state: self.agent_state,
+        }
+    }
+
+    /// Returns `true` if any one-shot event or non-zero delta is pending consumption.
+    #[inline]
+    pub const fn has_events(&self) -> bool {
+        self.ui.pointer_clicked
+            || self.ui.confirm
+            || self.adjust_delta != 0
+            || self.interacted
+            || self.redraw_requested
+            || self.quit_requested
+            || self.voice_intent.is_some()
+            || self.gesture.is_some()
+            || self.agent_context.is_some()
+    }
+
+    /// Moves all one-shot events and deltas out of `self` for the update phase while keeping
+    /// persistent state (`pointer`, `pointer_down`, `focus_index`, `agent_state`) intact for
+    /// repeated measure passes, multi-strip rendering, and subsequent frames.
+    #[inline]
+    pub fn take_events(&mut self) -> Self {
+        let taken = *self;
+        *self = self.persistent_state();
+        taken
+    }
+
+    /// Merges a later input batch `next` into `self` while preserving event ordering.
+    ///
+    /// - Persistent state (`pointer_down`, `focus_index`, `agent_state`) updates from `next`;
+    ///   `ui.pointer` is updated when `next.ui.pointer` is `Some`.
+    /// - `adjust_delta` accumulates with saturation.
+    /// - One-shot boolean flags (`pointer_clicked`, `confirm`, `interacted`, `redraw_requested`,
+    ///   `quit_requested`) are combined with logical OR.
+    /// - Latest semantic events (`voice_intent`/`voice_confidence`, `gesture`, `agent_context`)
+    ///   from `next` override earlier values when present.
+    pub fn merge(&mut self, next: Self) {
+        if next.ui.pointer.is_some() {
+            self.ui.pointer = next.ui.pointer;
+        }
+        self.ui.pointer_down = next.ui.pointer_down;
+        self.ui.pointer_clicked |= next.ui.pointer_clicked;
+        self.ui.confirm |= next.ui.confirm;
+        self.focus_index = next.focus_index;
+        self.adjust_delta = self.adjust_delta.saturating_add(next.adjust_delta);
+        self.interacted |= next.interacted;
+        self.redraw_requested |= next.redraw_requested;
+        self.quit_requested |= next.quit_requested;
+        if next.voice_intent.is_some() {
+            self.voice_intent = next.voice_intent;
+            self.voice_confidence = next.voice_confidence;
+        }
+        if next.gesture.is_some() {
+            self.gesture = next.gesture;
+        }
+        if next.agent_context.is_some() {
+            self.agent_context = next.agent_context;
+        }
+        self.agent_state = next.agent_state;
+    }
+}
+
 /// Zero-allocation stateful tracker converting discrete [`PalEvent`]s into per-frame [`FrameInput`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct InputTracker {
@@ -575,5 +659,135 @@ where
             return Ok(Some(ev));
         }
         self.secondary.poll_event()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn take_events_preserves_persistent_state_across_measure_and_strips() {
+        let mut frame = FrameInput {
+            ui: Input {
+                pointer: Some((24, 16)),
+                pointer_down: true,
+                pointer_clicked: true,
+                confirm: true,
+            },
+            focus_index: 2,
+            adjust_delta: 3,
+            interacted: true,
+            redraw_requested: true,
+            quit_requested: true,
+            voice_intent: Some(VoiceIntent::Confirm),
+            voice_confidence: 92,
+            gesture: Some(GestureKind::Tap),
+            agent_context: Some(AgentContext::FocusTarget(2)),
+            agent_state: AgentState::Listening,
+        };
+
+        assert!(frame.has_events());
+
+        let update = frame.take_events();
+        assert!(update.has_events());
+        assert_eq!(update.ui.pointer, Some((24, 16)));
+        assert!(update.ui.pointer_down);
+        assert!(update.ui.pointer_clicked);
+        assert!(update.ui.confirm);
+        assert_eq!(update.adjust_delta, 3);
+        assert!(update.interacted);
+        assert!(update.redraw_requested);
+        assert!(update.quit_requested);
+        assert_eq!(update.voice_intent, Some(VoiceIntent::Confirm));
+        assert_eq!(update.voice_confidence, 92);
+        assert_eq!(update.gesture, Some(GestureKind::Tap));
+        assert_eq!(update.agent_context, Some(AgentContext::FocusTarget(2)));
+        assert_eq!(update.agent_state, AgentState::Listening);
+
+        // Repeated measure passes and multi-strip rendering read `frame` after `take_events`.
+        assert!(!frame.has_events());
+        assert_eq!(frame.ui.pointer, Some((24, 16)));
+        assert!(frame.ui.pointer_down);
+        assert_eq!(frame.focus_index, 2);
+        assert_eq!(frame.agent_state, AgentState::Listening);
+        assert!(!frame.ui.pointer_clicked);
+        assert!(!frame.ui.confirm);
+        assert_eq!(frame.adjust_delta, 0);
+        assert!(!frame.interacted);
+        assert!(!frame.redraw_requested);
+        assert!(!frame.quit_requested);
+        assert_eq!(frame.voice_intent, None);
+        assert_eq!(frame.voice_confidence, 0);
+        assert_eq!(frame.gesture, None);
+        assert_eq!(frame.agent_context, None);
+
+        // Second consume yields no one-shot events while held state stays visible.
+        let second_pass = frame.take_events();
+        assert!(!second_pass.has_events());
+        assert!(second_pass.ui.pointer_down);
+        assert!(!second_pass.ui.pointer_clicked);
+        assert_eq!(second_pass.adjust_delta, 0);
+    }
+
+    #[test]
+    fn merge_batches_preserves_event_order_and_accumulates_deltas() {
+        let mut first = FrameInput {
+            ui: Input {
+                pointer: Some((10, 20)),
+                pointer_down: true,
+                pointer_clicked: false,
+                confirm: false,
+            },
+            focus_index: 1,
+            adjust_delta: 2,
+            interacted: true,
+            redraw_requested: false,
+            quit_requested: false,
+            voice_intent: Some(VoiceIntent::Wake),
+            voice_confidence: 60,
+            gesture: Some(GestureKind::Tap),
+            agent_context: Some(AgentContext::StateChanged(AgentState::Listening)),
+            agent_state: AgentState::Listening,
+        };
+
+        let second = FrameInput {
+            ui: Input {
+                pointer: None,
+                pointer_down: false,
+                pointer_clicked: true,
+                confirm: true,
+            },
+            focus_index: 3,
+            adjust_delta: -5,
+            interacted: true,
+            redraw_requested: true,
+            quit_requested: false,
+            voice_intent: Some(VoiceIntent::Cancel),
+            voice_confidence: 88,
+            gesture: None,
+            agent_context: Some(AgentContext::StateChanged(AgentState::Thinking)),
+            agent_state: AgentState::Thinking,
+        };
+
+        first.merge(second);
+
+        assert_eq!(first.ui.pointer, Some((10, 20)));
+        assert!(!first.ui.pointer_down);
+        assert!(first.ui.pointer_clicked);
+        assert!(first.ui.confirm);
+        assert_eq!(first.focus_index, 3);
+        assert_eq!(first.adjust_delta, -3);
+        assert!(first.interacted);
+        assert!(first.redraw_requested);
+        assert!(!first.quit_requested);
+        assert_eq!(first.voice_intent, Some(VoiceIntent::Cancel));
+        assert_eq!(first.voice_confidence, 88);
+        assert_eq!(first.gesture, Some(GestureKind::Tap));
+        assert_eq!(
+            first.agent_context,
+            Some(AgentContext::StateChanged(AgentState::Thinking))
+        );
+        assert_eq!(first.agent_state, AgentState::Thinking);
     }
 }
