@@ -4269,6 +4269,9 @@ mod slider_tick_tests {
         assert_eq!(format_slider_value(10, &mut buf), "10");
         assert_eq!(format_slider_value(-42, &mut buf), "-42");
         assert_eq!(format_slider_value(i32::MIN, &mut buf), "-2147483648");
+    }
+}
+
 /// Layout mode for a scroll container's scrollbar slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum ScrollbarMode {

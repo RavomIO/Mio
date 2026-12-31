@@ -132,14 +132,14 @@ pub use tier::{
     AccelDmaBackend, BudgetError, LowRamMonoPageBackend, LowRamStripBackend, RenderBackend,
     RenderProfile, RenderTier, TierFrameStats,
 };
-<<<<<<< HEAD
 pub use tricolor::{
     TricolorInk, TricolorPalette, TricolorSink, encode_tricolor_colors, encode_tricolor_strip,
     planes_are_mutually_exclusive, render_tricolor_strips, row_stride_bytes,
 };
 pub use ui::{
-    App, Axis, ButtonVariant, DialogAction, Input, Response, SortDirection, StatusState, Style,
-    TableColumn, TableDataSource, TableOutput, TableSort, TableState, Theme, Tone, Ui,
+    App, Axis, ButtonVariant, DialogAction, Input, Response, ScrollbarMetrics, ScrollbarMode,
+    ScrollbarSpec, ScrollbarState, SortDirection, StatusState, Style, TableColumn, TableDataSource,
+    TableOutput, TableSort, TableState, Theme, Tone, Ui,
 };
 pub use vlist_draft::{DraftEntry, DraftError, DraftStore, RowKey};
 
@@ -202,12 +202,6 @@ impl AnchorPoint {
         }
     }
 }
-=======
-pub use ui::{
-    App, Axis, ButtonVariant, DialogAction, Input, Response, ScrollbarMetrics, ScrollbarMode,
-    ScrollbarSpec, ScrollbarState, StatusState, Style, Theme, Tone, Ui,
-};
->>>>>>> feat/issue-143-scrollbar-slot
 
 /// Physical pixel bounds, exclusive right and bottom.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
