@@ -561,3 +561,6 @@ pub use feed::{BoundaryState, FeedAction, FeedBoundary, FeedState};
 
 pub mod treegrid;
 pub use treegrid::{TreeGrid, TreeGridA11y, TreeGridKey, TreeGridRow};
+
+pub mod draw_target;
+pub use draw_target::{CanvasDrawTarget, CanvasTarget, DrawArea, DrawPoint, DrawSize, Drawable};
