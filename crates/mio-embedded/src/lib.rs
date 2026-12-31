@@ -31,6 +31,7 @@ pub mod thumb_cache;
 pub mod tier;
 pub mod tricolor;
 pub mod ui;
+pub mod vlist_draft;
 
 pub use accel::{
     AccelStats, AcceleratedStripBuffer, AsyncDisplaySink, BackendCost, ChromArt2dSim,
@@ -91,6 +92,7 @@ pub use tricolor::{
     planes_are_mutually_exclusive, render_tricolor_strips, row_stride_bytes,
 };
 pub use ui::{App, Axis, ButtonVariant, DialogAction, Input, Response, StatusState, Style, Theme, Tone, Ui};
+pub use vlist_draft::{DraftEntry, DraftError, DraftStore, RowKey};
 
 /// Physical pixel bounds, exclusive right and bottom.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
