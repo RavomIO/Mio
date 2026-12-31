@@ -1012,6 +1012,8 @@ mod tests {
         assert_eq!(strict.validate(moved_rect, v1), InvalidationReason::Moved);
         assert_eq!(strict.hits(), 0);
         assert_eq!(strict.invalidations(), 2);
+    }
+
     const W: usize = 40;
     const H: usize = 40;
 
