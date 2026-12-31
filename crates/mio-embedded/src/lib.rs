@@ -13,6 +13,7 @@ pub mod icon;
 #[cfg(all(feature = "linux-fb", target_os = "linux"))]
 pub mod linux_fb;
 pub mod motion;
+pub mod nine_slice;
 #[cfg(feature = "os")]
 pub mod os;
 pub mod pal;
@@ -50,6 +51,7 @@ pub use motion::{
     FixedTransition, Glide, Motion, Q16_ONE, RasterFade, Transition, WipeDirection, WipeStep,
     apply_soft_leading_edge, lerp_i32_q16, mix_rgb565, q16_mul,
 };
+pub use nine_slice::{NineSlice, NineSliceCenter, NineSliceInsets};
 pub use pal::{
     AgentContext, AgentState, Clock, EmbeddedPal, FrameInput, GestureDirection, GestureKind,
     InputSource, InputTracker, MergedInput, NullInput, Pal, PalError, PalEvent, VoiceIntent,
