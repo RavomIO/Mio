@@ -1,3 +1,4 @@
+pub mod vector;
 pub mod fsm;
 pub mod hero;
 pub mod snap;
