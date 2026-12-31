@@ -433,3 +433,6 @@ pub mod event;
 pub use event::{
     EventDispatchResult, EventNode, EventStatus, EventTree, NavDirection, NodeId, UiEvent,
 };
+
+pub mod subview_cache;
+pub use subview_cache::{DepKey, SubviewCache};
