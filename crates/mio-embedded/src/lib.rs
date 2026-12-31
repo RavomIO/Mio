@@ -10,6 +10,7 @@ mod geometry;
 #[cfg(feature = "embedded")]
 pub mod hal;
 pub mod icon;
+pub mod invalidation;
 #[cfg(all(feature = "linux-fb", target_os = "linux"))]
 pub mod linux_fb;
 pub mod motion;
@@ -43,6 +44,9 @@ pub use geometry::{Corners, Rect};
 pub use icon::{
     draw_icon, draw_icon_aa, draw_icon_rotated, draw_icon_rotated_aa, draw_shapes_rotated_aa,
     rasterize_icon_ssaa,
+};
+pub use invalidation::{
+    InvalidationPlan, NodeId, PropertyChangeSet, PropertyId, PropertyKind, ValueDigest,
 };
 pub use motion::{
     AnimContext, AnimKey, Animator, CircularReveal, CircularTransition, CurtainTransition,
