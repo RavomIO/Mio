@@ -438,6 +438,9 @@ mod tests {
                 area.cx,
                 area.cy
             );
+        }
+    }
+
     fn assert_pairs_fit(c: Corners, w: f32, h: f32) {
         assert!(c.top_left >= 0.0 && c.top_right >= 0.0);
         assert!(c.bottom_right >= 0.0 && c.bottom_left >= 0.0);
@@ -532,6 +535,9 @@ mod tests {
         assert_eq!(empty.effective_radius(), 0);
         assert_eq!(empty.span_at_y(120), None);
         assert_eq!(empty.rect_for_band(110, 130), IRect::EMPTY);
+    }
+
+    #[test]
     fn normalized_continuous_shrink_stays_valid_and_monotone() {
         let base = Corners::from([18.0, 6.0, 12.0, 24.0]);
         let mut prev = base.normalized(100.0, 100.0);
