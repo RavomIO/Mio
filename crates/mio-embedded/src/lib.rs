@@ -20,6 +20,7 @@ pub mod motion;
 pub mod os;
 pub mod pal;
 pub mod pixel;
+pub mod popup;
 pub mod render;
 pub mod surface;
 pub mod text;
@@ -69,6 +70,7 @@ pub use pal::{
     InputSource, InputTracker, MergedInput, NullInput, Pal, PalError, PalEvent, VoiceIntent,
 };
 pub use pixel::{Color, Mono1, Pixel, Rgb565, Xrgb8888};
+pub use popup::{AnchoredPopup, PopupConfig, PopupPlacement, PopupSide, place_popup};
 pub use render::{DisplaySink, FrameStats, MonoPageSink, render_mono_pages, render_strips};
 pub use surface::{
     Canvas, ClippedCanvas, MonoBitOrder, MonoPageBuffer, MonoPolarity, MonoRowBuffer, StripBuffer,
