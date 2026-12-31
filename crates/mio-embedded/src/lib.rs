@@ -310,3 +310,6 @@ pub use color_picker::{
     ColorComponent, ColorPickerDirty, ColorPickerLayout, ColorPickerState, HSV_MAX_PERMILLE,
     HUE_MODULUS, HsvColor,
 };
+
+pub mod arc_progress;
+pub use arc_progress::{ArcProgress, atan2_deg10, sin_cos_deg10_q16};
