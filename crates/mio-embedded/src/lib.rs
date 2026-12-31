@@ -17,6 +17,7 @@ pub mod motion;
 pub mod os;
 pub mod pal;
 pub mod pixel;
+pub mod relayout;
 pub mod render;
 pub mod surface;
 pub mod text;
@@ -55,6 +56,10 @@ pub use pal::{
     InputSource, InputTracker, MergedInput, NullInput, Pal, PalError, PalEvent, VoiceIntent,
 };
 pub use pixel::{Color, Mono1, Pixel, Rgb565, Xrgb8888};
+pub use relayout::{
+    DEFAULT_MAX_RELAYOUT_PASSES, DiscardReason, RelayoutDiagnostic, RelayoutPass, RelayoutStatus,
+    render_mono_pages_bounded, render_strips_bounded, run_bounded_relayout,
+};
 pub use render::{DisplaySink, FrameStats, MonoPageSink, render_mono_pages, render_strips};
 pub use surface::{Canvas, ClippedCanvas, MonoPageBuffer, StripBuffer};
 pub use text::FixedText;
