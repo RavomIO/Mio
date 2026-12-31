@@ -224,6 +224,121 @@ pub trait Canvas {
     }
 }
 
+/// Read-only view of a rectangular region inside a row-major pixel buffer whose rows may
+/// include trailing padding (`stride >= width`).
+///
+/// The last row does not need trailing padding: only `(height - 1) * stride + width` pixels are
+/// required when `width > 0 && height > 0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StridedImageView<'a, P: Pixel> {
+    pixels: &'a [P],
+    width: usize,
+    height: usize,
+    stride: usize,
+}
+
+impl<'a, P: Pixel> StridedImageView<'a, P> {
+    /// Creates a new read-only strided image view.
+    ///
+    /// Returns `None` if `stride < width`, if size calculations overflow, or if `pixels` is
+    /// shorter than the minimum required length for `height` rows (with no trailing padding
+    /// required after the last row).
+    #[inline]
+    pub const fn new(pixels: &'a [P], width: usize, height: usize, stride: usize) -> Option<Self> {
+        if stride < width {
+            return None;
+        }
+        if width > 0 && height > 0 {
+            let Some(body) = (height - 1).checked_mul(stride) else {
+                return None;
+            };
+            let Some(required) = body.checked_add(width) else {
+                return None;
+            };
+            if pixels.len() < required {
+                return None;
+            }
+        }
+        Some(Self {
+            pixels,
+            width,
+            height,
+            stride,
+        })
+    }
+
+    /// Returns a read-only sub-rectangle view starting at `(x, y)` with size `(width, height)`.
+    ///
+    /// Returns `None` if the sub-rectangle extends past `self`'s bounds or overflows.
+    #[inline]
+    pub fn subview(&self, x: usize, y: usize, width: usize, height: usize) -> Option<Self> {
+        let x_end = x.checked_add(width)?;
+        let y_end = y.checked_add(height)?;
+        if x_end > self.width || y_end > self.height {
+            return None;
+        }
+        if width == 0 || height == 0 {
+            return Some(Self {
+                pixels: &[],
+                width,
+                height,
+                stride: self.stride,
+            });
+        }
+        let start = y.checked_mul(self.stride)?.checked_add(x)?;
+        let required = (height - 1).checked_mul(self.stride)?.checked_add(width)?;
+        let end = start.checked_add(required)?;
+        let slice = self.pixels.get(start..end)?;
+        Some(Self {
+            pixels: slice,
+            width,
+            height,
+            stride: self.stride,
+        })
+    }
+
+    /// Width of the view in pixels (excluding row padding).
+    #[inline]
+    pub const fn width(&self) -> usize {
+        self.width
+    }
+
+    /// Height of the view in pixels.
+    #[inline]
+    pub const fn height(&self) -> usize {
+        self.height
+    }
+
+    /// Row stride in pixels (distance between consecutive row starts).
+    #[inline]
+    pub const fn stride(&self) -> usize {
+        self.stride
+    }
+
+    /// Returns the visible pixels of row `y` (length `self.width()`), excluding row padding.
+    #[inline]
+    pub fn row(&self, y: usize) -> Option<&'a [P]> {
+        if y >= self.height {
+            return None;
+        }
+        if self.width == 0 {
+            return Some(&[]);
+        }
+        let start = y.checked_mul(self.stride)?;
+        let end = start.checked_add(self.width)?;
+        self.pixels.get(start..end)
+    }
+
+    /// Returns the pixel at `(x, y)` inside this view, or `None` if out of bounds.
+    #[inline]
+    pub fn get(&self, x: usize, y: usize) -> Option<P> {
+        if x >= self.width {
+            return None;
+        }
+        self.row(y)?.get(x).copied()
+    }
+}
+
 /// Row-major CPU pixel strip buffer backed by a caller-owned slice `&mut [P]`.
 ///
 /// Works for `Mono1`, `Rgb565` (e.g. 284x4 = 1136 pixels = 2272 bytes), and `Xrgb8888`.
@@ -266,6 +381,46 @@ impl<'a, P: Pixel> StripBuffer<'a, P> {
     #[inline]
     pub fn pixels_mut(&mut self) -> &mut [P] {
         self.pixels
+    }
+
+    /// Blits a read-only [`StridedImageView`] with top-left placed at physical coordinates
+    /// `(origin_x, origin_y)`, clipped to `self.rect()`.
+    ///
+    /// Padding pixels beyond `src.width()` in each source row are never read. Negative origins
+    /// and partially clipped edges are handled safely without panicking.
+    pub fn blit_strided(&mut self, origin_x: i32, origin_y: i32, src: StridedImageView<'_, P>) {
+        if src.width == 0 || src.height == 0 {
+            return;
+        }
+        let dst_x0 = origin_x as i64;
+        let dst_y0 = origin_y as i64;
+        let dst_w = (src.width as u64).min(i64::MAX as u64) as i64;
+        let dst_h = (src.height as u64).min(i64::MAX as u64) as i64;
+        let dst_x1 = dst_x0.saturating_add(dst_w);
+        let dst_y1 = dst_y0.saturating_add(dst_h);
+
+        let clip_x0 = (self.rect.x0 as i64).max(dst_x0);
+        let clip_y0 = (self.rect.y0 as i64).max(dst_y0);
+        let clip_x1 = (self.rect.x1 as i64).min(dst_x1);
+        let clip_y1 = (self.rect.y1 as i64).min(dst_y1);
+        if clip_x0 >= clip_x1 || clip_y0 >= clip_y1 {
+            return;
+        }
+
+        let dst_stride = self.rect.width() as usize;
+        let src_x0 = (clip_x0 - dst_x0) as usize;
+        let dst_x_off = (clip_x0 - self.rect.x0 as i64) as usize;
+        let copy_w = (clip_x1 - clip_x0) as usize;
+
+        for j in clip_y0..clip_y1 {
+            let sy = (j - dst_y0) as usize;
+            let Some(src_row) = src.row(sy) else {
+                break;
+            };
+            let dst_row_start = (j - self.rect.y0 as i64) as usize * dst_stride + dst_x_off;
+            self.pixels[dst_row_start..dst_row_start + copy_w]
+                .copy_from_slice(&src_row[src_x0..src_x0 + copy_w]);
+        }
     }
 
     /// Blits a row-major `src_w × src_h` pixel image scaled `2×` (integer nearest-neighbor) with
@@ -1278,6 +1433,95 @@ mod mask_tests {
                     "blit_2x trunc/oversize mismatch: origin=({ox},{oy}) len={len}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn strided_image_view_validation_and_last_row_without_padding() {
+        const P: Rgb565 = Rgb565(0xDEAD);
+        // 3x3 image with stride 5, last row has NO trailing padding: (3 - 1) * 5 + 3 = 13 pixels.
+        let atlas: [Rgb565; 13] = [
+            Rgb565(1),
+            Rgb565(2),
+            Rgb565(3),
+            P,
+            P,
+            Rgb565(4),
+            Rgb565(5),
+            Rgb565(6),
+            P,
+            P,
+            Rgb565(7),
+            Rgb565(8),
+            Rgb565(9),
+        ];
+
+        assert!(StridedImageView::new(&atlas, 4, 3, 3).is_none()); // stride < width
+        assert!(StridedImageView::new(&atlas[..12], 3, 3, 5).is_none()); // short last row
+        assert!(StridedImageView::new(&atlas, usize::MAX, 2, usize::MAX).is_none()); // overflow
+
+        let view = StridedImageView::new(&atlas, 3, 3, 5).expect("last row needs no padding");
+        assert_eq!(view.width(), 3);
+        assert_eq!(view.height(), 3);
+        assert_eq!(view.stride(), 5);
+        assert_eq!(view.row(0), Some(&[Rgb565(1), Rgb565(2), Rgb565(3)][..]));
+        assert_eq!(view.row(2), Some(&[Rgb565(7), Rgb565(8), Rgb565(9)][..]));
+        assert_eq!(view.row(3), None);
+        assert_eq!(view.get(2, 2), Some(Rgb565(9)));
+        assert_eq!(view.get(3, 0), None); // padding pixel is out of bounds
+
+        // Out-of-bounds subviews are rejected.
+        assert!(view.subview(2, 0, 2, 1).is_none());
+        assert!(view.subview(0, 2, 1, 2).is_none());
+        assert!(view.subview(usize::MAX, 0, 1, 1).is_none());
+
+        // Non-zero origin subview (1, 1) of size 2x2.
+        let sub = view.subview(1, 1, 2, 2).expect("valid subview");
+        assert_eq!(sub.row(0), Some(&[Rgb565(5), Rgb565(6)][..]));
+        assert_eq!(sub.row(1), Some(&[Rgb565(8), Rgb565(9)][..]));
+        assert_eq!(sub.get(0, 0), Some(Rgb565(5)));
+        assert_eq!(sub.get(1, 1), Some(Rgb565(9)));
+        assert_eq!(sub.get(2, 0), None);
+    }
+
+    #[test]
+    fn blit_strided_matches_tight_copy_and_clips_negative_origins() {
+        const PAD: Rgb565 = Rgb565(0xF81F);
+        // 5x4 atlas with stride 7, no trailing padding on final row: (4 - 1) * 7 + 5 = 26.
+        let mut atlas = [PAD; 26];
+        for y in 0..4usize {
+            for x in 0..5usize {
+                atlas[y * 7 + x] = Rgb565(((y * 10 + x + 1) as u16) * 0x0101);
+            }
+        }
+        let full = StridedImageView::new(&atlas, 5, 4, 7).expect("valid atlas");
+        let sub = full.subview(1, 1, 3, 2).expect("valid subview");
+
+        // Tightly packed copy of the same 3x2 sub-rectangle.
+        let mut tight = [Rgb565(0); 6];
+        for y in 0..2usize {
+            for x in 0..3usize {
+                tight[y * 3 + x] = atlas[(y + 1) * 7 + (x + 1)];
+            }
+        }
+        let tight_view = StridedImageView::new(&tight, 3, 2, 3).expect("valid tight view");
+
+        let strip_rect = IRect::new(0, 0, 6, 5);
+        for &(ox, oy) in &[(-1, -1), (0, 0), (2, 1), (4, 4), (-10, 0)] {
+            let mut strided_buf = [Rgb565(0x1111); 30];
+            let mut tight_buf = [Rgb565(0x1111); 30];
+
+            let mut s_strip = StripBuffer::new(strip_rect, &mut strided_buf).unwrap();
+            s_strip.blit_strided(ox, oy, sub);
+
+            let mut t_strip = StripBuffer::new(strip_rect, &mut tight_buf).unwrap();
+            t_strip.blit_strided(ox, oy, tight_view);
+
+            assert_eq!(strided_buf, tight_buf, "mismatch at origin ({ox}, {oy})");
+            assert!(
+                strided_buf.iter().all(|&p| p != PAD),
+                "padding pixel leaked at origin ({ox}, {oy})"
+            );
         }
     }
 }
