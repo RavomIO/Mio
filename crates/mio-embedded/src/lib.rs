@@ -567,3 +567,5 @@ pub use draw_target::{CanvasDrawTarget, CanvasTarget, DrawArea, DrawPoint, DrawS
 
 pub mod eg_sink;
 pub use eg_sink::{EgDrawTarget, EgPoint, EgRect, EgSink, EgSize};
+
+pub use surface::{Canvas, ClippedCanvas, MonoPageBuffer, StripBuffer, TranslatedCanvas};

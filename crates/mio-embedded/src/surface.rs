@@ -980,6 +980,166 @@ impl<C: Canvas + ?Sized> Canvas for ClippedCanvas<'_, C> {
     }
 }
 
+#[inline]
+fn translate_rect(rect: IRect, dx: i32, dy: i32) -> IRect {
+    if rect.is_empty() {
+        return IRect::EMPTY;
+    }
+    IRect {
+        x0: rect.x0.saturating_add(dx),
+        y0: rect.y0.saturating_add(dy),
+        x1: rect.x1.saturating_add(dx),
+        y1: rect.y1.saturating_add(dy),
+    }
+}
+
+/// Origin-shifted sub-canvas view over any [`Canvas`].
+///
+/// Unlike [`ClippedCanvas`], which preserves parent coordinates, `TranslatedCanvas` maps local
+/// `(x, y)` to parent `(x + origin.0, y + origin.1)`. Use [`Self::new`] for pure translation
+/// (`DrawTargetExt::translated`) or [`Self::cropped`] to both clip to `area` and reset the local
+/// origin to `(area.x0, area.y0)` (`DrawTargetExt::cropped`).
+pub struct TranslatedCanvas<'a, C: Canvas + ?Sized> {
+    inner: &'a mut C,
+    origin: (i32, i32),
+    /// Effective clip rectangle in parent coordinates.
+    clip: IRect,
+}
+
+impl<'a, C: Canvas + ?Sized> TranslatedCanvas<'a, C> {
+    /// Creates a translated view where local `(0, 0)` maps to parent `origin`.
+    ///
+    /// Keeps `inner.clip_rect()` as the active clip region (expressed in local coordinates when
+    /// queried via [`Canvas::clip_rect`]).
+    #[inline]
+    pub fn new(inner: &'a mut C, origin: (i32, i32)) -> Self {
+        let clip = inner.clip_rect();
+        Self {
+            inner,
+            origin,
+            clip,
+        }
+    }
+
+    /// Creates a cropped view clipped to `area` with local `(0, 0)` reset to `(area.x0, area.y0)`.
+    #[inline]
+    pub fn cropped(inner: &'a mut C, area: IRect) -> Self {
+        let clip = inner.clip_rect().intersect(area);
+        Self {
+            inner,
+            origin: (area.x0, area.y0),
+            clip,
+        }
+    }
+
+    /// Returns the `(ox, oy)` origin offset in parent coordinates.
+    #[inline]
+    pub const fn origin(&self) -> (i32, i32) {
+        self.origin
+    }
+
+    #[inline]
+    fn to_parent(&self, x: i32, y: i32) -> Option<(i32, i32)> {
+        Some((x.checked_add(self.origin.0)?, y.checked_add(self.origin.1)?))
+    }
+}
+
+impl<C: Canvas + ?Sized> Canvas for TranslatedCanvas<'_, C> {
+    #[inline]
+    fn clip_rect(&self) -> IRect {
+        if self.clip.is_empty() {
+            return IRect::EMPTY;
+        }
+        IRect {
+            x0: self.clip.x0.saturating_sub(self.origin.0),
+            y0: self.clip.y0.saturating_sub(self.origin.1),
+            x1: self.clip.x1.saturating_sub(self.origin.0),
+            y1: self.clip.y1.saturating_sub(self.origin.1),
+        }
+    }
+
+    fn clear(&mut self, color: Color) {
+        if !self.clip.is_empty() {
+            self.inner.fill_rect(self.clip, color);
+        }
+    }
+
+    #[inline]
+    fn set_pixel(&mut self, x: i32, y: i32, color: Color) {
+        if let Some((px, py)) = self.to_parent(x, y)
+            && self.clip.contains(px, py)
+        {
+            self.inner.set_pixel(px, py, color);
+        }
+    }
+
+    #[inline]
+    fn blend_pixel(&mut self, x: i32, y: i32, fg: Color, alpha: u8) {
+        if let Some((px, py)) = self.to_parent(x, y)
+            && self.clip.contains(px, py)
+        {
+            self.inner.blend_pixel(px, py, fg, alpha);
+        }
+    }
+
+    fn blend_alpha_mask(
+        &mut self,
+        pos: (i32, i32),
+        width: usize,
+        height: usize,
+        bpp: u8,
+        packed: &[u8],
+        fg: Color,
+    ) {
+        if width == 0 || height == 0 || self.clip.is_empty() {
+            return;
+        }
+        let Some((px, py)) = self.to_parent(pos.0, pos.1) else {
+            return;
+        };
+        if self.clip == self.inner.clip_rect() {
+            self.inner
+                .blend_alpha_mask((px, py), width, height, bpp, packed, fg);
+        } else {
+            self.inner
+                .blend_alpha_mask_clipped((px, py), width, height, bpp, packed, fg, self.clip);
+        }
+    }
+
+    fn blend_alpha_mask_clipped(
+        &mut self,
+        pos: (i32, i32),
+        width: usize,
+        height: usize,
+        bpp: u8,
+        packed: &[u8],
+        fg: Color,
+        clip: IRect,
+    ) {
+        if width == 0 || height == 0 || self.clip.is_empty() {
+            return;
+        }
+        let Some((px, py)) = self.to_parent(pos.0, pos.1) else {
+            return;
+        };
+        let parent_clip = translate_rect(clip, self.origin.0, self.origin.1);
+        let effective = self.clip.intersect(parent_clip);
+        if effective.is_empty() {
+            return;
+        }
+        self.inner
+            .blend_alpha_mask_clipped((px, py), width, height, bpp, packed, fg, effective);
+    }
+
+    fn fill_rect(&mut self, rect: IRect, color: Color) {
+        let parent_rect = translate_rect(rect, self.origin.0, self.origin.1);
+        let clipped = parent_rect.intersect(self.clip);
+        if !clipped.is_empty() {
+            self.inner.fill_rect(clipped, color);
+        }
+    }
+}
+
 #[cfg(test)]
 mod mask_tests {
     use super::*;
@@ -1615,5 +1775,190 @@ mod mask_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod translated_canvas_tests {
+    use super::*;
+    use crate::Rgb565;
+
+    struct BatchSpy<'a, C: Canvas + ?Sized> {
+        inner: &'a mut C,
+        fill_rect_calls: usize,
+        mask_calls: usize,
+        mask_clipped_calls: usize,
+    }
+
+    impl<'a, C: Canvas + ?Sized> BatchSpy<'a, C> {
+        fn new(inner: &'a mut C) -> Self {
+            Self {
+                inner,
+                fill_rect_calls: 0,
+                mask_calls: 0,
+                mask_clipped_calls: 0,
+            }
+        }
+    }
+
+    impl<C: Canvas + ?Sized> Canvas for BatchSpy<'_, C> {
+        fn clip_rect(&self) -> IRect {
+            self.inner.clip_rect()
+        }
+
+        fn clear(&mut self, color: Color) {
+            self.inner.clear(color);
+        }
+
+        fn set_pixel(&mut self, x: i32, y: i32, color: Color) {
+            self.inner.set_pixel(x, y, color);
+        }
+
+        fn blend_pixel(&mut self, x: i32, y: i32, fg: Color, alpha: u8) {
+            self.inner.blend_pixel(x, y, fg, alpha);
+        }
+
+        fn fill_rect(&mut self, rect: IRect, color: Color) {
+            self.fill_rect_calls += 1;
+            self.inner.fill_rect(rect, color);
+        }
+
+        fn blend_alpha_mask(
+            &mut self,
+            pos: (i32, i32),
+            width: usize,
+            height: usize,
+            bpp: u8,
+            packed: &[u8],
+            fg: Color,
+        ) {
+            self.mask_calls += 1;
+            self.inner
+                .blend_alpha_mask(pos, width, height, bpp, packed, fg);
+        }
+
+        fn blend_alpha_mask_clipped(
+            &mut self,
+            pos: (i32, i32),
+            width: usize,
+            height: usize,
+            bpp: u8,
+            packed: &[u8],
+            fg: Color,
+            clip: IRect,
+        ) {
+            self.mask_clipped_calls += 1;
+            self.inner
+                .blend_alpha_mask_clipped(pos, width, height, bpp, packed, fg, clip);
+        }
+    }
+
+    #[test]
+    fn clip_then_translate_vs_translate_then_clip_match_explicit_coords() {
+        let bounds = IRect::new(0, 0, 12, 10);
+        let red = Color::rgb(255, 0, 0);
+        let blue = Color::rgb(0, 0, 255);
+
+        // 1. Clip to (2, 1, 6, 5) in parent coords, then translate origin to (3, 2).
+        let mut actual_buf = [Rgb565(0); 120];
+        let mut ref_buf = [Rgb565(0); 120];
+        {
+            let mut strip = StripBuffer::new(bounds, &mut actual_buf).unwrap();
+            let mut clipped = ClippedCanvas::new(&mut strip, IRect::new(2, 1, 6, 5));
+            let mut tr = TranslatedCanvas::new(&mut clipped, (3, 2));
+            assert_eq!(tr.clip_rect(), IRect::new(-1, -1, 6, 5));
+            tr.set_pixel(-1, -1, red); // parent (2, 1)
+            tr.set_pixel(5, 4, red); // parent (8, 6) -> clipped out
+            tr.fill_rect(IRect::new(0, 0, 10, 10), blue); // parent (3,2)..(8,6)
+        }
+        {
+            let mut strip = StripBuffer::new(bounds, &mut ref_buf).unwrap();
+            strip.set_pixel(2, 1, red);
+            strip.fill_rect(IRect::new(3, 2, 5, 4), blue);
+        }
+        assert_eq!(actual_buf, ref_buf);
+
+        // 2. Translate origin to (3, 2) first, then clip to local (1, 1, 4, 3) => parent (4, 3, 4, 3).
+        let mut actual_buf = [Rgb565(0); 120];
+        let mut ref_buf = [Rgb565(0); 120];
+        {
+            let mut strip = StripBuffer::new(bounds, &mut actual_buf).unwrap();
+            let mut tr = TranslatedCanvas::new(&mut strip, (3, 2));
+            let mut clipped = ClippedCanvas::new(&mut tr, IRect::new(1, 1, 4, 3));
+            assert_eq!(clipped.clip_rect(), IRect::new(1, 1, 4, 3));
+            clipped.set_pixel(0, 0, red); // clipped out
+            clipped.set_pixel(1, 1, red); // parent (4, 3)
+            clipped.fill_rect(IRect::new(0, 0, 10, 10), blue); // parent (4,3)..(8,6)
+        }
+        {
+            let mut strip = StripBuffer::new(bounds, &mut ref_buf).unwrap();
+            strip.fill_rect(IRect::new(4, 3, 4, 3), blue);
+        }
+        assert_eq!(actual_buf, ref_buf);
+    }
+
+    #[test]
+    fn cropped_negative_origin_and_empty_intersection_are_safe() {
+        let bounds = IRect::new(0, 0, 8, 6);
+        let green = Color::rgb(0, 255, 0);
+
+        // Cropped partially off-screen with negative origin.
+        let mut actual_buf = [Rgb565(0); 48];
+        let mut ref_buf = [Rgb565(0); 48];
+        {
+            let mut strip = StripBuffer::new(bounds, &mut actual_buf).unwrap();
+            let mut cropped = TranslatedCanvas::cropped(&mut strip, IRect::new(-2, -1, 5, 4));
+            assert_eq!(cropped.origin(), (-2, -1));
+            assert_eq!(cropped.clip_rect(), IRect::new(2, 1, 3, 3));
+            cropped.set_pixel(0, 0, green); // parent (-2, -1), ignored
+            cropped.set_pixel(2, 1, green); // parent (0, 0)
+            cropped.fill_rect(IRect::new(0, 0, 10, 10), green); // parent (0,0)..(3,3)
+        }
+        {
+            let mut strip = StripBuffer::new(bounds, &mut ref_buf).unwrap();
+            strip.fill_rect(IRect::new(0, 0, 3, 3), green);
+        }
+        assert_eq!(actual_buf, ref_buf);
+
+        // Empty intersection writes nothing.
+        let mut empty_buf = [Rgb565(0x1234); 48];
+        let expected = empty_buf;
+        {
+            let mut strip = StripBuffer::new(bounds, &mut empty_buf).unwrap();
+            let mut cropped = TranslatedCanvas::cropped(&mut strip, IRect::new(20, 20, 4, 4));
+            assert!(cropped.clip_rect().is_empty());
+            cropped.clear(green);
+            cropped.set_pixel(0, 0, green);
+            cropped.fill_rect(IRect::new(0, 0, 4, 4), green);
+            cropped.blend_alpha_mask((0, 0), 2, 2, 8, &[0xff; 4], green);
+        }
+        assert_eq!(empty_buf, expected);
+    }
+
+    #[test]
+    fn batch_paths_remain_reachable_through_translated_canvas() {
+        let bounds = IRect::new(0, 0, 8, 8);
+        let mut buf = [Rgb565(0); 64];
+        let mut strip = StripBuffer::new(bounds, &mut buf).unwrap();
+        let mut spy = BatchSpy::new(&mut strip);
+
+        {
+            let mut tr = TranslatedCanvas::new(&mut spy, (2, 1));
+            tr.fill_rect(IRect::new(0, 0, 3, 2), Color::WHITE);
+            tr.blend_alpha_mask((1, 1), 2, 2, 8, &[0xff; 4], Color::WHITE);
+            tr.blend_alpha_mask_clipped(
+                (1, 1),
+                2,
+                2,
+                8,
+                &[0xff; 4],
+                Color::WHITE,
+                IRect::new(1, 1, 1, 2),
+            );
+        }
+
+        assert_eq!(spy.fill_rect_calls, 1);
+        assert_eq!(spy.mask_calls, 1);
+        assert_eq!(spy.mask_clipped_calls, 1);
     }
 }
