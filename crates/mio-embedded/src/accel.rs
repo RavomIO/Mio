@@ -283,6 +283,11 @@ impl<P: Pixel, A: HwAccel2d<P>> Canvas for AcceleratedStripBuffer<'_, P, A> {
         self.strip.blend_pixel(x, y, fg, alpha);
     }
 
+    #[inline]
+    fn draw_hline_span(&mut self, x: i32, y: i32, len: i32, color: Color, alpha: u8) {
+        self.strip.draw_hline_span(x, y, len, color, alpha);
+    }
+
     fn fill_rect(&mut self, rect: IRect, color: Color) {
         let sr = self.strip.rect();
         let clipped = rect.intersect(sr);
