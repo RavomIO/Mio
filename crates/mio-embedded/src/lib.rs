@@ -286,3 +286,6 @@ pub use ui::{App, Axis, ButtonVariant, DialogAction, Input, Response, SpinnerClo
 
 pub mod stroke_cache;
 pub use stroke_cache::{CacheOutcome, StrokeCacheStats, StrokeGenCache, StrokeMaskKey};
+
+pub mod reorder;
+pub use reorder::{ReorderKey, ReorderLift, ReorderMove, ReorderSession, apply_reorder_move};
