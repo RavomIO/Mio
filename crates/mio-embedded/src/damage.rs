@@ -440,6 +440,9 @@ impl<const N: usize> CanvasDamage<N> {
         }
         self.local_rects.clear();
         emitted
+    }
+}
+
 /// Caller-managed version key for a reusable static region (e.g. background or icon group).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
