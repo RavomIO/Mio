@@ -1,4 +1,5 @@
 mod check;
+mod contrast;
 mod project;
 mod terminal;
 
@@ -24,6 +25,7 @@ const AFTER_HELP: &str = "\
   无板与无窗口验证（适合本地与 CI）
     mio-ui check [--json]        检查内置字形覆盖、许可资源与静态缓冲预算
     mio-ui replay [case] [--json] 运行固定输入与时钟回放，比对业务状态与像素摘要
+    mio-ui contrast [--json]     模拟原色、RGB565 与单色阈值下的主题对比度与易消失标记
 
   资源烘焙
     mio-ui bake-icons --out <dir> <Icon:Size>...  使用 SSAA 预烘焙 8-bpp 图标掩码
@@ -91,6 +93,21 @@ enum Action {
         /// 图标规格列表，格式 `<IconName>:<Size>`（例如 `Bluetooth:18 ChevronUp:16`）
         #[arg(required = true)]
         specs: Vec<String>,
+    },
+    /// 模拟原色、RGB565 量化和单色阈值下的主题对比度与易消失状态标记
+    Contrast {
+        /// 选择内置主题样例（默认 all）
+        #[arg(long, value_enum, default_value_t = contrast::ThemeSelection::All)]
+        theme: contrast::ThemeSelection,
+        /// 单色亮度阈值（BT.601，0..=255，默认 128）
+        #[arg(long, default_value_t = contrast::DEFAULT_MONO_THRESHOLD)]
+        threshold: u8,
+        /// 低对比度告警阈值（WCAG 2.x 比率，默认 4.5）
+        #[arg(long, default_value_t = contrast::DEFAULT_MIN_RATIO)]
+        min_ratio: f64,
+        /// 以带版本号的 JSON 文档输出结果
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -828,7 +845,28 @@ fn run_cli() -> Result<()> {
             gamma,
             specs,
         } => run_bake_icons(out, ss, gamma, specs),
+        Action::Contrast {
+            theme,
+            threshold,
+            min_ratio,
+            json,
+        } => run_contrast(theme, threshold, min_ratio, json),
     }
+}
+
+fn run_contrast(
+    theme: contrast::ThemeSelection,
+    threshold: u8,
+    min_ratio: f64,
+    json: bool,
+) -> Result<()> {
+    let report = contrast::build_report(theme, threshold, min_ratio)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print!("{}", contrast::format_text_report(&report));
+    }
+    Ok(())
 }
 
 fn main() -> ExitCode {
