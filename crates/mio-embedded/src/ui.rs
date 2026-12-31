@@ -164,6 +164,8 @@ impl CheckState {
         }
         changed
     }
+}
+
 /// A single read-only key/value pair for [`Ui::description_list`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DescriptionItem<'a> {
@@ -5512,8 +5514,11 @@ mod select_menu_tests {
         assert_eq!(outcome, SelectMenuOutcome::Confirmed(102));
         assert_eq!(menu.selected(), Some(102));
         assert!(!menu.is_open());
+    }
+}
+
 #[cfg(test)]
-mod tests {
+mod description_list_tests {
     use super::*;
     use crate::pixel::Rgb565;
     use crate::surface::StripBuffer;
