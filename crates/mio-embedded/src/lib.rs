@@ -401,3 +401,6 @@ pub use chart::{
     ChartCursor, ChartViewport, ColumnBucket, CursorMove, RingSeries, SampleId, SampleLookup,
     downsample_columns,
 };
+
+pub mod spinbox;
+pub use spinbox::{MAX_SPINBOX_DIGITS, Spinbox};
