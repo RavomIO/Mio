@@ -160,6 +160,142 @@ pub fn draw_text_line<C: Canvas + ?Sized>(
     font.draw_line_dyn(&mut wrap, x, y, text, fg, bg)
 }
 
+/// Draws a box-drawing or block-element character filling the entire `cell` line box so that
+/// strokes connect seamlessly across adjacent rows even when line height exceeds glyph ink height.
+///
+/// Returns `true` if `ch` was rendered as a box-drawing/block symbol, or `false` otherwise.
+pub fn draw_box_drawing_cell<C: Canvas + ?Sized>(
+    canvas: &mut C,
+    cell: IRect,
+    ch: char,
+    fg: Color,
+) -> bool {
+    if cell.is_empty() {
+        return matches!(
+            ch,
+            '─' | '│'
+                | '┌'
+                | '┐'
+                | '└'
+                | '┘'
+                | '├'
+                | '┤'
+                | '┬'
+                | '┴'
+                | '┼'
+                | '▀'
+                | '▄'
+                | '█'
+                | '▌'
+                | '▐'
+        );
+    }
+
+    let x0 = cell.x0;
+    let y0 = cell.y0;
+    let w = cell.width();
+    let h = cell.height();
+    let cx = x0 + w / 2;
+    let cy = y0 + h / 2;
+
+    let (up, down, left, right) = match ch {
+        '─' => (false, false, true, true),
+        '│' => (true, true, false, false),
+        '┌' => (false, true, false, true),
+        '┐' => (false, true, true, false),
+        '└' => (true, false, false, true),
+        '┘' => (true, false, true, false),
+        '├' => (true, true, false, true),
+        '┤' => (true, true, true, false),
+        '┬' => (false, true, true, true),
+        '┴' => (true, false, true, true),
+        '┼' => (true, true, true, true),
+        '█' => {
+            canvas.fill_rect(cell, fg);
+            return true;
+        }
+        '▀' => {
+            canvas.fill_rect(IRect::new(x0, y0, w, (h / 2).max(1)), fg);
+            return true;
+        }
+        '▄' => {
+            let top = y0 + h / 2;
+            canvas.fill_rect(IRect::new(x0, top, w, (cell.y1 - top).max(1)), fg);
+            return true;
+        }
+        '▌' => {
+            canvas.fill_rect(IRect::new(x0, y0, (w / 2).max(1), h), fg);
+            return true;
+        }
+        '▐' => {
+            let left_x = x0 + w / 2;
+            canvas.fill_rect(IRect::new(left_x, y0, (cell.x1 - left_x).max(1), h), fg);
+            return true;
+        }
+        _ => return false,
+    };
+
+    if up {
+        canvas.fill_rect(IRect::new(cx, y0, 1, (cy - y0) + 1), fg);
+    }
+    if down {
+        canvas.fill_rect(IRect::new(cx, cy, 1, cell.y1 - cy), fg);
+    }
+    if left {
+        canvas.fill_rect(IRect::new(x0, cy, (cx - x0) + 1, 1), fg);
+    }
+    if right {
+        canvas.fill_rect(IRect::new(cx, cy, cell.x1 - cx, 1), fg);
+    }
+    true
+}
+
+/// Draws a single line of fixed-cell text with optional seamless box-drawing/block rendering.
+///
+/// When `box_drawing` is `false`, this delegates directly to [`draw_text_line`] so output matches
+/// the original font path identically. When `true`, recognized box-drawing and block symbols fill
+/// the full `(char_advance, line_height)` cell while regular characters keep their normal baseline.
+pub fn draw_text_line_with_box_drawing<C: Canvas + ?Sized>(
+    font: &dyn TextFont,
+    canvas: &mut C,
+    pos: (i32, i32),
+    text: &str,
+    fg: Color,
+    bg: Option<Color>,
+    box_drawing: bool,
+) -> IRect {
+    let (x, y) = pos;
+    if !box_drawing {
+        return draw_text_line(font, canvas, x, y, text, fg, bg);
+    }
+
+    let lh = font.line_height();
+    let clip = canvas.clip_rect();
+    let mut cursor_x = x;
+    let mut buf = [0u8; 4];
+
+    for ch in text.chars() {
+        if ch == '\n' {
+            break;
+        }
+        let adv = font.char_advance(ch);
+        let cell = IRect::new(cursor_x, y, adv, lh);
+        if cell.x1 > clip.x0 && cell.x0 < clip.x1 && cell.y1 > clip.y0 && cell.y0 < clip.y1 {
+            if let Some(bg_c) = bg {
+                canvas.fill_rect(cell, bg_c);
+            }
+            if !draw_box_drawing_cell(canvas, cell, ch, fg) {
+                let s = ch.encode_utf8(&mut buf);
+                let mut wrap = DynCanvasWrap(canvas);
+                font.draw_line_dyn(&mut wrap, cursor_x, y, s, fg, None);
+            }
+        }
+        cursor_x += adv;
+    }
+
+    IRect::new(x, y, (cursor_x - x).max(0), lh)
+}
+
 /// Returns `true` for CJK ideographs, Kana, Hangul, fullwidth punctuation, and Emoji where a line
 /// break is permitted immediately after (or before) the character without requiring ASCII spaces.
 #[inline]
@@ -1271,6 +1407,101 @@ mod tests {
                 let mut strip = StripBuffer::new(strip_rect, &mut buf).unwrap();
                 let drawn = draw_text_line(f, &mut strip, 1, 1, "AA", fg, None);
                 assert_eq!(drawn, IRect::new(1, 1, 10, 8));
+    fn box_drawing_3_row_cross_is_seamless_on_mono_page_and_rgb565_strips() {
+        use crate::pixel::Pixel;
+        use crate::surface::MonoPageBuffer;
+
+        // Tall line box (10px) exceeding Font5x7 ink height (7px) to verify vertical continuity.
+        struct TallCellFont;
+        impl TextFont for TallCellFont {
+            fn line_height(&self) -> i32 {
+                10
+            }
+            fn ascent(&self) -> i32 {
+                7
+            }
+            fn char_advance(&self, _ch: char) -> i32 {
+                6
+            }
+            fn draw_line_dyn(
+                &self,
+                canvas: &mut dyn Canvas,
+                x: i32,
+                y: i32,
+                text: &str,
+                fg: Color,
+                bg: Option<Color>,
+            ) -> IRect {
+                FONT_5X7.draw_line_dyn(canvas, x, y, text, fg, bg)
+            }
+        }
+
+        let font = TallCellFont;
+        let rows = ["┌─┬─┐", "├─┼─┤", "└─┴─┘"];
+        let lh = font.line_height();
+        let cw = font.char_advance('─');
+        let fg = Color::WHITE;
+        let fg565 = Rgb565::from_color(fg);
+        let bg565 = Rgb565(0);
+
+        // 1) Monochrome page buffer (32x32 -> 4 pages of 8 rows)
+        let mut mono_buf = [0u8; 32 * 4];
+        for page in 0u8..4 {
+            let py = (page as i32) * 8;
+            let rect = IRect::new(0, py, 32, 8);
+            let mut mono = MonoPageBuffer::new(page, rect, &mut mono_buf[(page as usize) * 32..][..32]).unwrap();
+            for (r, line) in rows.iter().enumerate() {
+                draw_text_line_with_box_drawing(
+                    &font,
+                    &mut mono,
+                    (0, (r as i32) * lh),
+                    line,
+                    fg,
+                    None,
+                    true,
+                );
+            }
+        }
+        let mono_on = |x: i32, y: i32| -> bool {
+            let page = (y / 8) as usize;
+            let bit = (y % 8) as u8;
+            (mono_buf[page * 32 + x as usize] >> bit) & 1 != 0
+        };
+
+        // 2) RGB565 strip buffers (2 strips of height 15 covering y = 0..30)
+        let mut strip_pixels = [bg565; 32 * 30];
+        for strip_idx in 0..2 {
+            let sy = strip_idx * 15;
+            let rect = IRect::new(0, sy, 32, 15);
+            let mut strip = StripBuffer::new(rect, &mut strip_pixels[(sy as usize) * 32..][..32 * 15]).unwrap();
+            for (r, line) in rows.iter().enumerate() {
+                draw_text_line_with_box_drawing(
+                    &font,
+                    &mut strip,
+                    (0, (r as i32) * lh),
+                    line,
+                    fg,
+                    None,
+                    true,
+                );
+            }
+        }
+        let rgb_on = |x: i32, y: i32| -> bool { strip_pixels[(y as usize) * 32 + x as usize] == fg565 };
+
+        // Vertical strokes at columns 0, 2, 4 must be continuous from top center (y=5) to bottom center (y=25).
+        for col in [0i32, 2, 4] {
+            let cx = col * cw + cw / 2;
+            for y in (lh / 2)..=(2 * lh + lh / 2) {
+                assert!(mono_on(cx, y), "mono vertical gap at ({cx}, {y})");
+                assert!(rgb_on(cx, y), "rgb565 vertical gap at ({cx}, {y})");
+            }
+        }
+        // Horizontal strokes at rows 0, 1, 2 must be continuous from left center to right center.
+        for row in 0..3i32 {
+            let cy = row * lh + lh / 2;
+            for x in (cw / 2)..=(4 * cw + cw / 2) {
+                assert!(mono_on(x, cy), "mono horizontal gap at ({x}, {cy})");
+                assert!(rgb_on(x, cy), "rgb565 horizontal gap at ({x}, {cy})");
             }
         }
     }
@@ -1383,5 +1614,20 @@ mod tests {
             }
         }
         assert!(changed > 0);
+    fn box_drawing_disabled_matches_original_font_path() {
+        let rect = IRect::new(0, 0, 48, 12);
+        let fg = Color::WHITE;
+        let bg = Rgb565(0x1020);
+        let mut a = [bg; 48 * 12];
+        let mut b = [bg; 48 * 12];
+        {
+            let mut sa = StripBuffer::new(rect, &mut a).unwrap();
+            draw_text_line(&FONT_5X7, &mut sa, 2, 2, "A┌┼┐B", fg, None);
+        }
+        {
+            let mut sb = StripBuffer::new(rect, &mut b).unwrap();
+            draw_text_line_with_box_drawing(&FONT_5X7, &mut sb, (2, 2), "A┌┼┐B", fg, None, false);
+        }
+        assert_eq!(a, b);
     }
 }
