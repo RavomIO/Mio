@@ -103,6 +103,66 @@ pub use tricolor::{
 pub use ui::{App, Axis, ButtonVariant, DialogAction, Input, Response, StatusState, Style, Theme, Tone, Ui};
 pub use vlist_draft::{DraftEntry, DraftError, DraftStore, RowKey};
 
+/// Nine anchor points on an [`IRect`]'s exclusive bounds `[x0, x1) × [y0, y1)`.
+///
+/// Along each axis with origin `start` and clamped non-negative extent `len`:
+/// - `Left` / `Top`: `start`
+/// - `Center`: `start + len / 2` (floor midpoint)
+/// - `Right` / `Bottom`: `start + len` (the exclusive right/bottom edge)
+///
+/// Because [`IRect::from_anchor`] places the start edge at `anchor - len / 2` for
+/// centered axes, repeatedly calling [`IRect::resized`] with the same anchor
+/// preserves the anchor coordinate exactly without accumulating rounding drift.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum AnchorPoint {
+    #[default]
+    TopLeft,
+    TopCenter,
+    TopRight,
+    CenterLeft,
+    Center,
+    CenterRight,
+    BottomLeft,
+    BottomCenter,
+    BottomRight,
+}
+
+impl AnchorPoint {
+    /// All nine anchor points in row-major order.
+    pub const ALL: [Self; 9] = [
+        Self::TopLeft,
+        Self::TopCenter,
+        Self::TopRight,
+        Self::CenterLeft,
+        Self::Center,
+        Self::CenterRight,
+        Self::BottomLeft,
+        Self::BottomCenter,
+        Self::BottomRight,
+    ];
+
+    /// Horizontal offset inside `[0, width]` using floor midpoint for `Center`.
+    #[inline]
+    const fn offset_x(self, width: i32) -> i32 {
+        match self {
+            Self::TopLeft | Self::CenterLeft | Self::BottomLeft => 0,
+            Self::TopCenter | Self::Center | Self::BottomCenter => width / 2,
+            Self::TopRight | Self::CenterRight | Self::BottomRight => width,
+        }
+    }
+
+    /// Vertical offset inside `[0, height]` using floor midpoint for `Center`.
+    #[inline]
+    const fn offset_y(self, height: i32) -> i32 {
+        match self {
+            Self::TopLeft | Self::TopCenter | Self::TopRight => 0,
+            Self::CenterLeft | Self::Center | Self::CenterRight => height / 2,
+            Self::BottomLeft | Self::BottomCenter | Self::BottomRight => height,
+        }
+    }
+}
+
 /// Physical pixel bounds, exclusive right and bottom.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -247,6 +307,77 @@ impl IRect {
         let x1 = edge(old.max(new));
         (self.y0 < self.y1 && x0 < x1).then_some(Self { x0, x1, ..self })
     }
+
+    /// Returns the coordinate of `anchor` on this rectangle's exclusive bounds.
+    ///
+    /// For empty rectangles, the collapsed axis has extent `0`, so all anchors along
+    /// that axis return `x0` / `y0`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mio_embedded::{AnchorPoint, IRect};
+    ///
+    /// let r = IRect::new(10, 20, 5, 4);
+    /// assert_eq!(r.anchor_point(AnchorPoint::TopLeft), (10, 20));
+    /// assert_eq!(r.anchor_point(AnchorPoint::Center), (12, 22));
+    /// assert_eq!(r.anchor_point(AnchorPoint::BottomRight), (15, 24));
+    /// ```
+    #[inline]
+    pub const fn anchor_point(self, anchor: AnchorPoint) -> (i32, i32) {
+        (
+            self.x0.saturating_add(anchor.offset_x(self.width())),
+            self.y0.saturating_add(anchor.offset_y(self.height())),
+        )
+    }
+
+    /// Creates a rectangle of size `(w, h)` whose `anchor` lies at `point`.
+    ///
+    /// Negative `w` or `h` are clamped to `0`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mio_embedded::{AnchorPoint, IRect};
+    ///
+    /// let r = IRect::from_anchor((12, 22), 5, 4, AnchorPoint::Center);
+    /// assert_eq!(r, IRect::new(10, 20, 5, 4));
+    /// assert_eq!(r.anchor_point(AnchorPoint::Center), (12, 22));
+    /// ```
+    #[inline]
+    pub const fn from_anchor(point: (i32, i32), w: i32, h: i32, anchor: AnchorPoint) -> Self {
+        let w = if w < 0 { 0 } else { w };
+        let h = if h < 0 { 0 } else { h };
+        let x0 = point.0.saturating_sub(anchor.offset_x(w));
+        let y0 = point.1.saturating_sub(anchor.offset_y(h));
+        Self::new(x0, y0, w, h)
+    }
+
+    /// Resizes this rectangle to `(w, h)` while keeping `anchor` fixed.
+    ///
+    /// Repeatedly resizing with the same `anchor` across odd and even dimensions
+    /// never accumulates rounding drift.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mio_embedded::{AnchorPoint, IRect};
+    ///
+    /// let r = IRect::new(10, 20, 5, 4);
+    /// let grown = r.resized(8, 7, AnchorPoint::Center);
+    /// assert_eq!(grown, IRect::new(8, 19, 8, 7));
+    /// assert_eq!(grown.anchor_point(AnchorPoint::Center), r.anchor_point(AnchorPoint::Center));
+    /// ```
+    #[inline]
+    pub const fn resized(self, w: i32, h: i32, anchor: AnchorPoint) -> Self {
+        Self::from_anchor(self.anchor_point(anchor), w, h, anchor)
+    }
+
+    /// Moves this rectangle so that its `anchor` lies at `point`, keeping its size.
+    #[inline]
+    pub const fn placed_at(self, point: (i32, i32), anchor: AnchorPoint) -> Self {
+        Self::from_anchor(point, self.width(), self.height(), anchor)
+    }
 }
 
 #[cfg(test)]
@@ -290,6 +421,55 @@ mod tests {
             }
         }
         assert_eq!(rect.bar_damage(252, u32::MAX), None);
+    }
+
+    #[test]
+    fn anchor_points_odd_even_negative_and_empty() {
+        for &origin_x in &[-10, -5, -1, 0, 1, 7] {
+            for &origin_y in &[-9, -2, 0, 3] {
+                for w in 0..=6 {
+                    for h in 0..=6 {
+                        let rect = IRect::new(origin_x, origin_y, w, h);
+                        for anchor in AnchorPoint::ALL {
+                            let pt = rect.anchor_point(anchor);
+                            let rebuilt = IRect::from_anchor(pt, w, h, anchor);
+                            assert_eq!(rebuilt, rect);
+                            assert_eq!(rect.placed_at(pt, anchor), rect);
+                        }
+                    }
+                }
+            }
+        }
+
+        let inverted = IRect {
+            x0: 10,
+            y0: 20,
+            x1: 5,
+            y1: 12,
+        };
+        assert!(inverted.is_empty());
+        for anchor in AnchorPoint::ALL {
+            assert_eq!(inverted.anchor_point(anchor), (10, 20));
+            assert_eq!(IRect::EMPTY.anchor_point(anchor), (0, 0));
+        }
+    }
+
+    #[test]
+    fn anchor_resize_has_no_drift() {
+        let sizes = [(0, 0), (1, 1), (2, 3), (5, 4), (8, 7), (3, 6), (4, 5), (1, 2)];
+        let start = IRect::new(-7, 13, 5, 4);
+        for anchor in AnchorPoint::ALL {
+            let expected = start.anchor_point(anchor);
+            let mut cur = start;
+            for _ in 0..4 {
+                for &(w, h) in &sizes {
+                    cur = cur.resized(w, h, anchor);
+                    assert_eq!(cur.width(), w);
+                    assert_eq!(cur.height(), h);
+                    assert_eq!(cur.anchor_point(anchor), expected);
+                }
+            }
+        }
     }
 }
 
