@@ -821,3 +821,9 @@ pub use stack::{LayerRole, StackItem, StackLayout};
 
 pub mod scroll;
 pub use scroll::{ScrollViewport, scroll_into_view_offset};
+
+pub mod rtl;
+pub use rtl::{
+    LayoutDirection, LogicalEdges, MirrorPolicy, PhysicalEdges, is_directional_icon,
+    mirrored_icon_pair, resolve_directional_icon,
+};
