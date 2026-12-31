@@ -87,6 +87,53 @@ impl<const N: usize, const B: usize> Frame<N, B> {
             }
         }
     }
+
+    /// Replay in painter order with a `(dx, dy)` origin offset and target `clip`
+    /// intersected with `canvas.clip_rect()`.
+    ///
+    /// Commands whose translated bounds fall outside the effective clip are skipped,
+    /// and partially clipped masks are routed through [`Canvas::blend_alpha_mask_clipped`].
+    pub fn replay_at(&self, canvas: &mut dyn Canvas, offset: (i32, i32), clip: IRect) {
+        let effective = clip.intersect(canvas.clip_rect());
+        if effective.is_empty() {
+            return;
+        }
+        let (dx, dy) = offset;
+        let shifted_bounds = IRect {
+            x0: self.bounds.x0.saturating_add(dx),
+            y0: self.bounds.y0.saturating_add(dy),
+            x1: self.bounds.x1.saturating_add(dx),
+            y1: self.bounds.y1.saturating_add(dy),
+        };
+        if shifted_bounds.intersect(effective).is_empty() {
+            return;
+        }
+        for cmd in &self.commands[..self.count] {
+            let r = IRect {
+                x0: cmd.rect.x0.saturating_add(dx),
+                y0: cmd.rect.y0.saturating_add(dy),
+                x1: cmd.rect.x1.saturating_add(dx),
+                y1: cmd.rect.y1.saturating_add(dy),
+            };
+            let clipped = r.intersect(effective);
+            if clipped.is_empty() {
+                continue;
+            }
+            match cmd.op {
+                Op::Fill => canvas.fill_rect(clipped, cmd.color),
+                Op::Blend(a) => canvas.blend_pixel(r.x0, r.y0, cmd.color, a),
+                Op::Mask { bpp, start, end } => canvas.blend_alpha_mask_clipped(
+                    (r.x0, r.y0),
+                    r.width() as usize,
+                    r.height() as usize,
+                    bpp,
+                    &self.masks[start..end],
+                    cmd.color,
+                    effective,
+                ),
+            }
+        }
+    }
 }
 
 struct Recorder<'a, const N: usize, const B: usize> {
@@ -193,5 +240,54 @@ mod tests {
             )),
             Err(CapacityError::MaskBytes)
         ));
+    }
+
+    #[test]
+    fn replay_at_matches_rerecord_for_offsets_clip_and_unaligned_mask() {
+        // 5x3 4bpp tightly-packed mask (15 nibbles = 8 bytes, non-byte-aligned rows).
+        const MASK_4BPP: [u8; 8] = [0xF8, 0x41, 0x0A, 0x5C, 0x3E, 0x72, 0x9F, 0x60];
+        let local_bounds = IRect::new(0, 0, 12, 8);
+        let draw_at = |c: &mut dyn Canvas, ox: i32, oy: i32| {
+            c.fill_rect(IRect::new(ox, oy, 12, 8), Color::rgb(20, 40, 80));
+            c.blend_pixel(ox + 3, oy + 2, Color::WHITE, 128);
+            c.blend_alpha_mask((ox + 1, oy + 1), 5, 3, 4, &MASK_4BPP, Color::rgb(250, 180, 30));
+        };
+        let frame = Frame::<16, 64>::record(local_bounds, |c| draw_at(c, 0, 0)).unwrap();
+        let screen = IRect::new(0, 0, 24, 16);
+
+        // Positive offset, negative offset, and partial target clip inside screen.
+        let cases = [
+            ((5, 3), IRect::new(6, 4, 9, 6)),
+            ((-3, -2), IRect::new(0, 0, 10, 6)),
+            ((20, 12), IRect::new(0, 0, 24, 16)),
+        ];
+        for (offset, clip) in cases {
+            let mut replayed = [Rgb565::BLACK; 24 * 16];
+            let mut rerecorded = [Rgb565::BLACK; 24 * 16];
+            {
+                let mut sb = StripBuffer::new(screen, &mut replayed).unwrap();
+                frame.replay_at(&mut sb, offset, clip);
+            }
+            {
+                let mut sb = StripBuffer::new(screen, &mut rerecorded).unwrap();
+                let target_frame =
+                    Frame::<16, 64>::record(clip, |c| draw_at(c, offset.0, offset.1)).unwrap();
+                target_frame.replay_at(&mut sb, (0, 0), clip);
+            }
+            assert_eq!(replayed, rerecorded, "offset={offset:?} clip={clip:?}");
+        }
+
+        // Completely offscreen replay must not touch the destination buffer.
+        let mut offscreen = [Rgb565::WHITE; 24 * 16];
+        {
+            let mut sb = StripBuffer::new(screen, &mut offscreen).unwrap();
+            frame.replay_at(&mut sb, (40, 40), screen);
+            frame.replay_at(&mut sb, (-40, -40), screen);
+            frame.replay_at(&mut sb, (0, 0), IRect::new(30, 30, 5, 5));
+        }
+        assert!(offscreen.iter().all(|&px| px == Rgb565::WHITE));
+
+        // Reuse keeps command storage constant across multiple placements.
+        assert_eq!(frame.usage(), (3, MASK_4BPP.len()));
     }
 }
