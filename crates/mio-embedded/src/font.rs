@@ -113,6 +113,147 @@ pub fn draw_text_line<C: Canvas + ?Sized>(
     font.draw_line_dyn(&mut wrap, x, y, text, fg, bg)
 }
 
+/// Vertical anchor used to align an inline element without font metrics
+/// (such as an icon or badge) against a shared text baseline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum BaselineAnchor {
+    /// Aligns the element's bottom edge to the baseline (`ascent = height`).
+    Bottom,
+    /// Aligns the element's vertical center to the baseline (`ascent = height / 2`).
+    Center,
+    /// Aligns the element's top edge to the baseline (`ascent = 0`).
+    Top,
+    /// Custom baseline offset measured downward from the element's top edge.
+    Offset(i32),
+}
+
+impl BaselineAnchor {
+    /// Computes the element's ascent above the baseline for a given element height.
+    #[inline]
+    pub const fn ascent_for(self, height: i32) -> i32 {
+        let h = if height > 0 { height } else { 0 };
+        match self {
+            Self::Bottom => h,
+            Self::Center => h / 2,
+            Self::Top => 0,
+            Self::Offset(off) => off,
+        }
+    }
+}
+
+/// Vertical metrics of an inline element relative to its own top edge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct InlineMetrics {
+    /// Distance from the element's top edge down to its baseline.
+    pub ascent: i32,
+    /// Distance from the baseline down to the element's bottom edge.
+    pub descent: i32,
+}
+
+impl InlineMetrics {
+    /// Creates inline metrics from explicit ascent and descent values.
+    #[inline]
+    pub const fn new(ascent: i32, descent: i32) -> Self {
+        Self { ascent, descent }
+    }
+
+    /// Extracts inline metrics from any [`TextFont`].
+    #[inline]
+    pub fn from_font(font: &dyn TextFont) -> Self {
+        let ascent = font.ascent();
+        let raw_descent = font.line_height().saturating_sub(ascent);
+        let descent = if raw_descent > 0 { raw_descent } else { 0 };
+        Self { ascent, descent }
+    }
+
+    /// Computes inline metrics for a graphic element without font metrics using `anchor`.
+    #[inline]
+    pub const fn from_graphic(height: i32, anchor: BaselineAnchor) -> Self {
+        let h = if height > 0 { height } else { 0 };
+        let ascent = anchor.ascent_for(h);
+        let descent = h.saturating_sub(ascent);
+        Self { ascent, descent }
+    }
+
+    /// Total element height (`ascent + descent`).
+    #[inline]
+    pub const fn height(self) -> i32 {
+        self.ascent.saturating_add(self.descent)
+    }
+
+    /// Top Y coordinate that places this element's baseline at `baseline_y`.
+    #[inline]
+    pub const fn align_y(self, baseline_y: i32) -> i32 {
+        baseline_y.saturating_sub(self.ascent)
+    }
+}
+
+/// Shared baseline and vertical line-box metrics for a row of mixed inline elements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct BaselineLineMetrics {
+    /// Maximum ascent above the shared baseline across all elements.
+    pub max_ascent: i32,
+    /// Maximum descent below the shared baseline across all elements.
+    pub max_descent: i32,
+    /// First-line baseline Y offset from the top of the line box (`== max_ascent`).
+    pub baseline_offset: i32,
+    /// Total line-box height required so no element is clipped (`max_ascent + max_descent`).
+    pub line_height: i32,
+}
+
+impl BaselineLineMetrics {
+    /// Computes shared baseline metrics for a slice of inline elements without allocation.
+    #[inline]
+    pub const fn from_slice(items: &[InlineMetrics]) -> Self {
+        let mut max_ascent = 0i32;
+        let mut max_descent = 0i32;
+        let mut i = 0;
+        while i < items.len() {
+            let item = items[i];
+            if item.ascent > max_ascent {
+                max_ascent = item.ascent;
+            }
+            if item.descent > max_descent {
+                max_descent = item.descent;
+            }
+            i += 1;
+        }
+        Self {
+            max_ascent,
+            max_descent,
+            baseline_offset: max_ascent,
+            line_height: max_ascent.saturating_add(max_descent),
+        }
+    }
+
+    /// Shared baseline Y coordinate when the line box starts at `line_top`.
+    #[inline]
+    pub const fn baseline_y(self, line_top: i32) -> i32 {
+        line_top.saturating_add(self.baseline_offset)
+    }
+
+    /// Top Y coordinate for `item` so its baseline aligns with the shared line baseline.
+    #[inline]
+    pub const fn item_y(self, line_top: i32, item: InlineMetrics) -> i32 {
+        self.baseline_y(line_top).saturating_sub(item.ascent)
+    }
+
+    /// Top whitespace above `item` inside the shared line box.
+    #[inline]
+    pub const fn top_padding(self, item: InlineMetrics) -> i32 {
+        self.max_ascent.saturating_sub(item.ascent)
+    }
+
+    /// Bottom whitespace below `item` inside the shared line box.
+    #[inline]
+    pub const fn bottom_padding(self, item: InlineMetrics) -> i32 {
+        self.max_descent.saturating_sub(item.descent)
+    }
+}
+
 /// Returns `true` for CJK ideographs, Kana, Hangul, fullwidth punctuation, and Emoji where a line
 /// break is permitted immediately after (or before) the character without requiring ASCII spaces.
 #[inline]
@@ -838,5 +979,60 @@ mod tests {
             }
             assert_eq!(wrapped_fast, wrapped_ref);
         }
+    }
+
+    #[test]
+    fn baseline_align_temperature_and_unit_with_font_swap() {
+        let icon_bottom = InlineMetrics::from_graphic(12, BaselineAnchor::Bottom);
+        let icon_center = InlineMetrics::from_graphic(12, BaselineAnchor::Center);
+        let icon_top = InlineMetrics::from_graphic(12, BaselineAnchor::Top);
+        let icon_custom = InlineMetrics::from_graphic(12, BaselineAnchor::Offset(9));
+        assert_eq!((icon_bottom.ascent, icon_bottom.descent), (12, 0));
+        assert_eq!((icon_center.ascent, icon_center.descent), (6, 6));
+        assert_eq!((icon_top.ascent, icon_top.descent), (0, 12));
+        assert_eq!((icon_custom.ascent, icon_custom.descent), (9, 3));
+
+        // Temperature value ("23.5") in 20px font + unit ("°C") in 12px font + bottom-anchored icon
+        let line_top = 10;
+        let value = InlineMetrics::from_font(&crate::FONT_CJK_20_4BPP);
+        let unit = InlineMetrics::from_font(&crate::FONT_CJK_12_1BPP);
+        let items = [icon_bottom, value, unit];
+        let metrics = BaselineLineMetrics::from_slice(&items);
+        let baseline = metrics.baseline_y(line_top);
+
+        assert_eq!(metrics.baseline_offset, metrics.max_ascent);
+        assert_eq!(metrics.line_height, metrics.max_ascent + metrics.max_descent);
+        for item in items {
+            let y = metrics.item_y(line_top, item);
+            assert_eq!(y + item.ascent, baseline);
+            assert_eq!(metrics.top_padding(item), y - line_top);
+            assert_eq!(
+                metrics.bottom_padding(item),
+                (line_top + metrics.line_height) - (y + item.height())
+            );
+            assert!(y >= line_top, "element top clipped");
+            assert!(
+                y + item.height() <= line_top + metrics.line_height,
+                "element bottom clipped"
+            );
+        }
+
+        // Swap unit font to 15px and value font to 5x7; recomputed line box must still fit all glyphs.
+        let swapped = [
+            icon_center,
+            InlineMetrics::from_font(&FONT_5X7),
+            InlineMetrics::from_font(&FONT_CJK_15_4BPP),
+        ];
+        let swapped_metrics = BaselineLineMetrics::from_slice(&swapped);
+        for item in swapped {
+            let y = swapped_metrics.item_y(line_top, item);
+            assert!(y >= line_top);
+            assert!(y + item.height() <= line_top + swapped_metrics.line_height);
+        }
+
+        assert_eq!(
+            BaselineLineMetrics::from_slice(&[]),
+            BaselineLineMetrics::default()
+        );
     }
 }
