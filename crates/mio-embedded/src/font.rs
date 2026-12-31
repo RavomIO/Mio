@@ -2087,6 +2087,9 @@ mod tests {
         assert_eq!(w0.hits, 0);
         assert_eq!(w8.lookups, w0.lookups);
         assert_eq!(w32.lookups, w0.lookups);
+    }
+
+    #[test]
     fn wrapped_text_cache_matches_iter_and_invalidates_precisely() {
         let font = &FONT_5X7;
         let cases: &[(&str, i32)] = &[
