@@ -638,6 +638,9 @@ mod tests {
             let inner_rect = rect.inset(border, border);
             let inner = outer.inset(border).normalized(inner_rect.w, inner_rect.h);
             assert_pairs_fit(inner, inner_rect.w, inner_rect.h);
+        }
+    }
+
     #[test]
     fn transform_full_circle_contains_all_corners_and_padding() {
         let needle = Rect::new(40.0, 10.0, 4.0, 30.0);
@@ -722,6 +725,9 @@ mod tests {
             assert!(cur.bottom_left <= prev.bottom_left + 1e-6);
             prev = cur;
         }
+    }
+
+    #[test]
     fn frame_damage_covers_prev_and_curr_with_clipping_and_scale() {
         let icon = Rect::new(-8.0, -8.0, 16.0, 16.0);
         let prev = Transform2D::rotate_scale_around(0.0, 0.0, 0.0, 1.5, 1.0);
