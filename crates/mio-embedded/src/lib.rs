@@ -57,7 +57,7 @@ pub use pal::{
 pub use pixel::{Color, Mono1, Pixel, Rgb565, Xrgb8888};
 pub use render::{DisplaySink, FrameStats, MonoPageSink, render_mono_pages, render_strips};
 pub use surface::{Canvas, ClippedCanvas, MonoPageBuffer, StripBuffer};
-pub use text::FixedText;
+pub use text::{EditRejectReason, FixedText, NewlinePolicy, SingleLineEditor, TextSelection};
 pub use tier::{
     AccelDmaBackend, BudgetError, LowRamMonoPageBackend, LowRamStripBackend, RenderBackend,
     RenderProfile, RenderTier, TierFrameStats,
