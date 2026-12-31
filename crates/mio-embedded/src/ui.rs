@@ -2824,6 +2824,146 @@ fn draw_gauge_arc<C: Canvas + ?Sized>(
     }
 }
 
+/// Tail-follow and history-protection state for streaming or ring-buffered logs.
+///
+/// Tracks whether the viewport stays anchored to the newest row, accumulates
+/// unread rows while the user browses history, and keeps `scroll_offset` valid
+/// when a ring buffer evicts its oldest entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct LogFollowState {
+    scroll_offset: usize,
+    visible_rows: usize,
+    len: usize,
+    evicted_total: u64,
+    following: bool,
+    unread_count: usize,
+}
+
+impl LogFollowState {
+    /// Creates a new tail-following log state with the given viewport height in rows.
+    pub const fn new(visible_rows: usize) -> Self {
+        Self {
+            scroll_offset: 0,
+            visible_rows,
+            len: 0,
+            evicted_total: 0,
+            following: true,
+            unread_count: 0,
+        }
+    }
+
+    /// Current top row index within the live window (`0..len`).
+    #[inline]
+    pub const fn scroll_offset(&self) -> usize {
+        self.scroll_offset
+    }
+
+    /// Returns `true` when the viewport automatically tracks newly appended rows.
+    #[inline]
+    pub const fn following(&self) -> bool {
+        self.following
+    }
+
+    /// Number of rows appended while tail-following was paused.
+    #[inline]
+    pub const fn unread_count(&self) -> usize {
+        self.unread_count
+    }
+
+    /// Configured viewport height in rows.
+    #[inline]
+    pub const fn visible_rows(&self) -> usize {
+        self.visible_rows
+    }
+
+    /// Maximum valid `scroll_offset` for `len` live rows and `visible_rows` viewport height.
+    #[inline]
+    pub const fn max_scroll(len: usize, visible_rows: usize) -> usize {
+        len.saturating_sub(visible_rows)
+    }
+
+    /// Updates the viewport height in rows, keeping the offset anchored or clamped.
+    pub fn set_visible_rows(&mut self, visible_rows: usize) {
+        self.visible_rows = visible_rows;
+        let max = Self::max_scroll(self.len, self.visible_rows);
+        if self.following || self.scroll_offset > max {
+            self.scroll_offset = max;
+        }
+    }
+
+    /// Synchronizes state with the backing log window.
+    ///
+    /// - `len`: current number of live rows available in the buffer.
+    /// - `evicted_total`: cumulative number of oldest rows evicted so far.
+    pub fn sync(&mut self, len: usize, evicted_total: u64) {
+        let evicted_delta = evicted_total.saturating_sub(self.evicted_total);
+        let prev_total = (self.len as u64).saturating_add(self.evicted_total);
+        let curr_total = (len as u64).saturating_add(evicted_total);
+        let appended = curr_total.saturating_sub(prev_total);
+
+        self.len = len;
+        self.evicted_total = evicted_total;
+
+        let max = Self::max_scroll(len, self.visible_rows);
+        if self.following {
+            self.scroll_offset = max;
+            self.unread_count = 0;
+        } else {
+            let evicted_usize = evicted_delta.min(usize::MAX as u64) as usize;
+            let appended_usize = appended.min(usize::MAX as u64) as usize;
+            self.scroll_offset = self.scroll_offset.saturating_sub(evicted_usize).min(max);
+            self.unread_count = self.unread_count.saturating_add(appended_usize);
+        }
+    }
+
+    /// Scrolls the viewport by `delta` rows (negative scrolls up into history).
+    ///
+    /// Any upward scroll immediately disables tail-following. Scrolling down to
+    /// the bottom re-enables tail-following and clears unread count.
+    pub fn scroll_by(&mut self, delta: isize) {
+        let max = Self::max_scroll(self.len, self.visible_rows);
+        if delta < 0 {
+            self.following = false;
+            let step = delta.unsigned_abs();
+            self.scroll_offset = self.scroll_offset.saturating_sub(step).min(max);
+        } else if delta > 0 {
+            let next = self
+                .scroll_offset
+                .saturating_add(delta as usize)
+                .min(max);
+            self.scroll_offset = next;
+            if next == max {
+                self.following = true;
+                self.unread_count = 0;
+            }
+        }
+    }
+
+    /// Moves the viewport to `offset`, clamped to the valid live window.
+    ///
+    /// Moving above the bottom disables tail-following; moving to the bottom
+    /// re-enables tail-following and clears unread count.
+    pub fn scroll_to(&mut self, offset: usize) {
+        let max = Self::max_scroll(self.len, self.visible_rows);
+        let next = offset.min(max);
+        self.scroll_offset = next;
+        if next < max {
+            self.following = false;
+        } else {
+            self.following = true;
+            self.unread_count = 0;
+        }
+    }
+
+    /// Explicitly jumps to the bottom, re-enabling tail-following and clearing unread count.
+    pub fn jump_to_bottom(&mut self) {
+        self.following = true;
+        self.unread_count = 0;
+        self.scroll_offset = Self::max_scroll(self.len, self.visible_rows);
+    }
+}
+
 fn clip_text_px<'a>(font: &dyn TextFont, s: &'a str, max_px: i32) -> &'a str {
     if max_px <= 0 {
         return "";
