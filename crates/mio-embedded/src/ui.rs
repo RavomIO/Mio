@@ -320,6 +320,8 @@ pub struct DescriptionListLayout {
     pub label_width: i32,
     pub value_width: i32,
     pub item_count: usize,
+}
+
 /// Validation error produced when committing a staged [`NumberInputDraft`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -5321,6 +5323,10 @@ mod slider_tick_tests {
         assert_eq!(ticks[count - 1].value, 10);
         for pair in ticks[..count].windows(2) {
             assert!(pair[0].x < pair[1].x, "columns must be strictly increasing");
+        }
+    }
+}
+
 #[cfg(test)]
 mod number_input_draft_tests {
     use super::{NumberInputDraft, NumberValidationError};
@@ -5330,6 +5336,11 @@ mod number_input_draft_tests {
             assert!(draft.push_char(ch), "expected '{ch}' to be accepted");
         }
     }
+}
+
+#[cfg(test)]
+mod slider_tip_tests {
+    use super::*;
 
     #[test]
     fn tip_clamps_to_left_and_right_bounds() {
@@ -6288,6 +6299,20 @@ mod dialog_layout_tests {
         };
         assert_eq!(act, DialogAction::Confirmed);
         assert!(!open);
+    }
+}
+
+#[cfg(test)]
+mod number_input_tests {
+    use super::{NumberInputDraft, NumberValidationError};
+
+    fn type_str<const N: usize>(draft: &mut NumberInputDraft<N>, s: &str) {
+        for ch in s.chars() {
+            assert!(draft.push_char(ch), "expected '{ch}' to be accepted");
+        }
+    }
+
+    #[test]
     fn allows_temporary_sign_and_decimal_point() {
         let mut value = 420i64; // 4.20
         let mut draft: NumberInputDraft = NumberInputDraft::new();
