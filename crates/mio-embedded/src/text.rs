@@ -504,6 +504,8 @@ pub fn align_style_spans(text: &str, raw_spans: &[StyleSpan], out: &mut [StyleSp
         }
     }
     count
+}
+
 /// Horizontal alignment of formatted digits inside fixed-width slots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DigitAlign {
