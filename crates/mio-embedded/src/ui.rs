@@ -1023,6 +1023,88 @@ pub enum Axis {
     Row,
 }
 
+/// Configuration for a single panel border edge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BorderSide {
+    pub width: u8,
+    pub color: Color,
+}
+
+impl BorderSide {
+    pub const NONE: Self = Self {
+        width: 0,
+        color: Color::TRANSPARENT,
+    };
+
+    #[inline]
+    pub const fn new(width: u8, color: Color) -> Self {
+        Self { width, color }
+    }
+}
+
+/// Per-side panel border widths and colors (horizontal edges own corners; no double-blending).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BorderSides {
+    pub top: BorderSide,
+    pub right: BorderSide,
+    pub bottom: BorderSide,
+    pub left: BorderSide,
+}
+
+impl BorderSides {
+    pub const NONE: Self = Self {
+        top: BorderSide::NONE,
+        right: BorderSide::NONE,
+        bottom: BorderSide::NONE,
+        left: BorderSide::NONE,
+    };
+
+    #[inline]
+    pub const fn all(width: u8, color: Color) -> Self {
+        let s = BorderSide::new(width, color);
+        Self { top: s, right: s, bottom: s, left: s }
+    }
+
+    #[inline]
+    pub const fn with_top(mut self, width: u8, color: Color) -> Self {
+        self.top = BorderSide::new(width, color);
+        self
+    }
+
+    #[inline]
+    pub const fn with_right(mut self, width: u8, color: Color) -> Self {
+        self.right = BorderSide::new(width, color);
+        self
+    }
+
+    #[inline]
+    pub const fn with_bottom(mut self, width: u8, color: Color) -> Self {
+        self.bottom = BorderSide::new(width, color);
+        self
+    }
+
+    #[inline]
+    pub const fn with_left(mut self, width: u8, color: Color) -> Self {
+        self.left = BorderSide::new(width, color);
+        self
+    }
+
+    #[inline]
+    pub fn clamped_pair(a: u8, b: u8, limit: i32) -> (i32, i32) {
+        if limit <= 0 {
+            return (0, 0);
+        }
+        let a = a as i32;
+        let b = b as i32;
+        if a + b <= limit {
+            return (a, b);
+        }
+        let ca = a.min(limit / 2);
+        let cb = b.min(limit - ca);
+        (ca, cb)
+    }
+}
+
 /// Chained layout & appearance style (`Style::column().p(8).gap(4).bg(...)`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Style {
@@ -1034,6 +1116,7 @@ pub struct Style {
     pub height: Option<i32>,
     pub bg: Option<Color>,
     pub border: Option<Color>,
+    pub border_sides: Option<BorderSides>,
     pub fg: Option<Color>,
     pub rounded: u8,
 }
@@ -1050,9 +1133,16 @@ impl Style {
             height: None,
             bg: None,
             border: None,
+            border_sides: None,
             fg: None,
             rounded: 0,
         }
+    }
+
+    #[inline]
+    pub const fn border_sides(mut self, sides: BorderSides) -> Self {
+        self.border_sides = Some(sides);
+        self
     }
 
     /// Vertical column container style (matches `cpui::Style::column()`).
@@ -1389,6 +1479,41 @@ impl<'a, C: Canvas + ?Sized> Ui<'a, C> {
         }
         self.has_child = true;
         rect
+    }
+
+    fn paint_box_with_sides(
+        &mut self,
+        rect: IRect,
+        bg: Option<Color>,
+        border: Option<Color>,
+        border_sides: Option<BorderSides>,
+        rounded: u8,
+    ) {
+        if let Some(sides) = border_sides {
+            if let Some(bg_c) = bg {
+                self.canvas.fill_rect(rect, bg_c);
+            }
+            let (ct, cb) = BorderSides::clamped_pair(sides.top.width, sides.bottom.width, rect.height());
+            let (cl, cr) = BorderSides::clamped_pair(sides.left.width, sides.right.width, rect.width());
+            if ct > 0 {
+                self.canvas.fill_rect(IRect::new(rect.x0, rect.y0, rect.width(), ct), sides.top.color);
+            }
+            if cb > 0 {
+                self.canvas.fill_rect(IRect::new(rect.x0, rect.y1 - cb, rect.width(), cb), sides.bottom.color);
+            }
+            let inner_y0 = rect.y0 + ct;
+            let inner_h = rect.height() - ct - cb;
+            if inner_h > 0 {
+                if cl > 0 {
+                    self.canvas.fill_rect(IRect::new(rect.x0, inner_y0, cl, inner_h), sides.left.color);
+                }
+                if cr > 0 {
+                    self.canvas.fill_rect(IRect::new(rect.x1 - cr, inner_y0, cr, inner_h), sides.right.color);
+                }
+            }
+        } else {
+            self.paint_box(rect, bg, border, rounded);
+        }
     }
 
     fn paint_box(&mut self, rect: IRect, bg: Option<Color>, border: Option<Color>, rounded: u8) {
@@ -7473,5 +7598,63 @@ mod sticky_header_tests {
             ui2.grouped_list(&sections, 12, None, 12, 12, 50, Some(100));
         assert!(!state2.header_damage.contains(20, 18));
         assert_eq!(clicked_visible, Some((0, 1)));
+    }
+}
+
+#[cfg(test)]
+mod border_sides_tests {
+    use super::*;
+    use crate::pixel::Color;
+    use crate::surface::Canvas;
+
+    struct CountCanvas {
+        w: i32,
+        h: i32,
+        writes: [usize; 16 * 16],
+    }
+
+    impl CountCanvas {
+        fn new(w: i32, h: i32) -> Self {
+            Self { w, h, writes: [0; 16 * 16] }
+        }
+    }
+
+    impl Canvas for CountCanvas {
+        fn clip_rect(&self) -> IRect { IRect::new(0, 0, self.w, self.h) }
+        fn clear(&mut self, c: Color) {
+            self.fill_rect(self.clip_rect(), c);
+        }
+        fn set_pixel(&mut self, x: i32, y: i32, _c: Color) {
+            if x >= 0 && y >= 0 && x < self.w && y < self.h {
+                self.writes[(y * self.w + x) as usize] += 1;
+            }
+        }
+        fn blend_pixel(&mut self, x: i32, y: i32, c: Color, _alpha: u8) {
+            self.set_pixel(x, y, c);
+        }
+        fn fill_rect(&mut self, r: IRect, _c: Color) {
+            let r = r.intersect(self.clip_rect());
+            for y in r.y0..r.y1 {
+                for x in r.x0..r.x1 {
+                    self.writes[(y * self.w + x) as usize] += 1;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn oversized_borders_clamp_without_double_write() {
+        let mut c = CountCanvas::new(6, 5);
+        let sides = BorderSides::NONE
+            .with_top(10, Color::rgba(255, 0, 0, 128))
+            .with_bottom(10, Color::rgba(0, 0, 255, 128))
+            .with_left(10, Color::rgba(0, 255, 0, 128))
+            .with_right(10, Color::rgba(255, 255, 0, 128));
+        let rect = IRect::new(0, 0, 6, 5);
+        Ui::new(&mut c, rect, Theme::DARK, Input::default())
+            .paint_box_with_sides(rect, None, None, Some(sides), 0);
+        for &w in &c.writes[..(6 * 5)] {
+            assert_eq!(w, 1, "expected every pixel written exactly once, got {w}");
+        }
     }
 }
