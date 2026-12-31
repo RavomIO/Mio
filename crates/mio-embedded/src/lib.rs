@@ -833,3 +833,6 @@ pub mod toast;
 pub use toast::{
     MAX_TOAST_TITLE_BYTES, PushOutcome, ToastItem, ToastQueue, ToastSeverity, ToastStats,
 };
+
+pub mod telemetry;
+pub use telemetry::{TelemetrySlot, TelemetryState, TelemetryStatus};
