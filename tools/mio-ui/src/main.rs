@@ -1,3 +1,4 @@
+mod anim;
 mod atlas;
 mod svg_import;
 mod prune;
