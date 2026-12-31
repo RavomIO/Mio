@@ -12,6 +12,8 @@
 use crate::IRect;
 use crate::damage::DamageList;
 
+mod arclen;
+pub use arclen::ArcLengthPath;
 mod fixed;
 pub use fixed::{
     FixedEasing, FixedGlide, FixedScalarTransition, FixedTransition, Q16_ONE, Q16_ONE_I32,

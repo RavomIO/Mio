@@ -45,10 +45,10 @@ pub use icon::{
     rasterize_icon_ssaa,
 };
 pub use motion::{
-    AnimContext, AnimKey, Animator, CircularReveal, CircularTransition, CurtainTransition,
-    DiffCrossfade, DirectionalWipe, Easing, FixedEasing, FixedGlide, FixedScalarTransition,
-    FixedTransition, Glide, Motion, Q16_ONE, RasterFade, Transition, WipeDirection, WipeStep,
-    apply_soft_leading_edge, lerp_i32_q16, mix_rgb565, q16_mul,
+    AnimContext, AnimKey, Animator, ArcLengthPath, CircularReveal, CircularTransition,
+    CurtainTransition, DiffCrossfade, DirectionalWipe, Easing, FixedEasing, FixedGlide,
+    FixedScalarTransition, FixedTransition, Glide, Motion, Q16_ONE, RasterFade, Transition,
+    WipeDirection, WipeStep, apply_soft_leading_edge, lerp_i32_q16, mix_rgb565, q16_mul,
 };
 pub use pal::{
     AgentContext, AgentState, Clock, EmbeddedPal, FrameInput, GestureDirection, GestureKind,
