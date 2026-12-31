@@ -6,6 +6,7 @@ pub mod damage;
 pub mod declarative;
 pub mod font;
 pub mod frame;
+pub mod grid_edit;
 mod geometry;
 #[cfg(feature = "embedded")]
 pub mod hal;
@@ -40,6 +41,7 @@ pub use font::{
     draw_text_line, draw_text_wrapped, is_cjk_breakable, measure_text_wrapped,
 };
 pub use geometry::{Corners, Rect};
+pub use grid_edit::{GridEditor, GridEvent, GridMode, GridOutcome};
 pub use icon::{
     draw_icon, draw_icon_aa, draw_icon_rotated, draw_icon_rotated_aa, draw_shapes_rotated_aa,
     rasterize_icon_ssaa,
