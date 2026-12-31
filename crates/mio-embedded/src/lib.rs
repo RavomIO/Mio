@@ -543,3 +543,8 @@ pub mod meter;
 pub use meter::{MeterSpec, MeterStatus, RangeRole, RangeSemantics};
 
 pub mod menu_nav;
+
+pub mod landmark;
+pub use landmark::{
+    LandmarkAction, LandmarkEntry, LandmarkMap, LandmarkRole, MAX_LANDMARK_LABEL, MAX_LANDMARKS,
+};
