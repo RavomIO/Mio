@@ -1,3 +1,4 @@
+mod components;
 mod deps;
 mod codegen;
 mod contrast;
