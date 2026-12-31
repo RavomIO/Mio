@@ -22,6 +22,7 @@ pub mod surface;
 pub mod text;
 pub mod tier;
 pub mod ui;
+pub mod waveform;
 
 pub use accel::{
     AccelStats, AcceleratedStripBuffer, AsyncDisplaySink, ChromArt2dSim, DmaFrameStats, HwAccel2d,
@@ -63,6 +64,9 @@ pub use tier::{
     RenderProfile, RenderTier, TierFrameStats,
 };
 pub use ui::{App, Axis, ButtonVariant, DialogAction, Input, Response, StatusState, Style, Theme, Tone, Ui};
+pub use waveform::{
+    ColumnMinMax, WaveformMode, WaveformRing, WaveformStats, draw_waveform_columns,
+};
 
 /// Physical pixel bounds, exclusive right and bottom.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
