@@ -2587,6 +2587,187 @@ impl<'a, C: Canvas + ?Sized> Ui<'a, C> {
         )
     }
 
+    /// Virtualized grouped list with pinned and push-off sticky section headers.
+    ///
+    /// Tracks only the active (pinned / being pushed out) header and the next header entering
+    /// the viewport. Items occluded by the sticky header do not receive pointer clicks, and
+    /// `StickyHeaderState::header_damage` reports the extra screen-space region drawn by the
+    /// header overlay.
+    #[allow(clippy::too_many_arguments)]
+    pub fn grouped_list(
+        &mut self,
+        sections: &[ListSection<'_>],
+        scroll_px: i32,
+        selected: Option<(usize, usize)>,
+        header_height: i32,
+        item_height: i32,
+        viewport_height: i32,
+        width: Option<i32>,
+    ) -> (Response, Option<(usize, usize)>, StickyHeaderState) {
+        let _key = self.next_widget_key(b"grouped_list");
+        let avail = self.available_rect();
+        let w = width.unwrap_or_else(|| avail.width());
+        let h = viewport_height.max(1);
+        let rect = self.alloc_rect(w, h);
+
+        self.canvas.fill_rect(rect, self.theme.surface);
+        self.canvas.stroke_rect(rect, 1, self.theme.border);
+
+        let inner = IRect {
+            x0: rect.x0 + 1,
+            y0: rect.y0 + 1,
+            x1: (rect.x1 - 1).max(rect.x0 + 1),
+            y1: (rect.y1 - 1).max(rect.y0 + 1),
+        };
+        let header_h = header_height.max(1);
+        let item_h = item_height.max(1);
+        let scroll = scroll_px.max(0);
+
+        let mut total_px = 0i32;
+        for sec in sections {
+            total_px = total_px
+                .saturating_add(header_h)
+                .saturating_add((sec.items.len() as i32).saturating_mul(item_h));
+        }
+
+        let has_scrollbar = total_px > inner.height() && inner.width() > 16;
+        let content_w = if has_scrollbar {
+            inner.width() - 3
+        } else {
+            inner.width()
+        };
+        let content_inner = IRect::new(inner.x0, inner.y0, content_w, inner.height());
+
+        let sticky = compute_sticky_headers(
+            sections,
+            scroll,
+            inner.height(),
+            header_h,
+            item_h,
+            content_inner,
+        );
+
+        let mut clipped = ClippedCanvas::new(self.canvas, content_inner);
+        let mut clicked_item = None;
+
+        // First pass: draw visible rows and in-flow headers (skipping active/next which are
+        // drawn exclusively by the sticky header pass so headers are never duplicated).
+        let mut sec_y = 0i32;
+        for (sec_idx, sec) in sections.iter().enumerate() {
+            let sec_end = sec_y
+                .saturating_add(header_h)
+                .saturating_add((sec.items.len() as i32).saturating_mul(item_h));
+
+            if sec_end <= scroll {
+                sec_y = sec_end;
+                continue;
+            }
+            if sec_y >= scroll.saturating_add(inner.height()) {
+                break;
+            }
+
+            let is_sticky_managed =
+                sticky.active_section == Some(sec_idx) || sticky.next_section == Some(sec_idx);
+            if !is_sticky_managed {
+                let hdr_rect = IRect::new(content_inner.x0, content_inner.y0 + sec_y - scroll, content_w, header_h);
+                if !hdr_rect.intersect(content_inner).is_empty() {
+                    clipped.fill_rect(hdr_rect, self.theme.bg);
+                    let ty = hdr_rect.y0 + (hdr_rect.height() - self.font.line_height()).max(0) / 2;
+                    let text = clip_text_px(self.font, sec.title, (hdr_rect.width() - 6).max(0));
+                    draw_text_line(self.font, &mut clipped, hdr_rect.x0 + 3, ty, text, self.theme.text, None);
+                }
+            }
+
+            let items_start_y = sec_y.saturating_add(header_h);
+            for (row_idx, &raw_item) in sec.items.iter().enumerate() {
+                let row_y_abs = items_start_y.saturating_add((row_idx as i32).saturating_mul(item_h));
+                let row_y = content_inner.y0 + row_y_abs - scroll;
+                let row_rect = IRect::new(content_inner.x0, row_y, content_w, item_h - 1);
+                let hit_rect = row_rect.intersect(content_inner);
+                if hit_rect.is_empty() {
+                    continue;
+                }
+
+                // Occluded region under sticky header must not receive clicks.
+                if self.input.pointer_clicked
+                    && self.input.pointer.is_some_and(|(px, py)| {
+                        hit_rect.contains(px, py) && !sticky.header_damage.contains(px, py)
+                    })
+                {
+                    clicked_item = Some((sec_idx, row_idx));
+                }
+
+                let is_sel = selected == Some((sec_idx, row_idx));
+                if is_sel {
+                    clipped.fill_rect(row_rect, self.theme.accent);
+                }
+                let fg = if is_sel {
+                    self.theme.accent_text
+                } else {
+                    self.theme.text
+                };
+                let ty = row_rect.y0 + (row_rect.height() - self.font.line_height()).max(0) / 2;
+                let text = clip_text_px(self.font, raw_item, (row_rect.width() - 6).max(0));
+                draw_text_line(self.font, &mut clipped, row_rect.x0 + 3, ty, text, fg, None);
+            }
+
+            sec_y = sec_end;
+        }
+
+        // Second pass: draw active sticky header and next header (if visible).
+        if let Some(active_idx) = sticky.active_section {
+            let sec = &sections[active_idx];
+            let hdr_rect = IRect::new(
+                content_inner.x0,
+                content_inner.y0 + sticky.active_y_offset,
+                content_w,
+                header_h,
+            );
+            clipped.fill_rect(hdr_rect, self.theme.bg);
+            let ty = hdr_rect.y0 + (hdr_rect.height() - self.font.line_height()).max(0) / 2;
+            let text = clip_text_px(self.font, sec.title, (hdr_rect.width() - 6).max(0));
+            draw_text_line(self.font, &mut clipped, hdr_rect.x0 + 3, ty, text, self.theme.text, None);
+        }
+
+        if let (Some(next_idx), Some(next_y_off)) = (sticky.next_section, sticky.next_y_offset) {
+            let sec = &sections[next_idx];
+            let hdr_rect = IRect::new(
+                content_inner.x0,
+                content_inner.y0 + next_y_off,
+                content_w,
+                header_h,
+            );
+            clipped.fill_rect(hdr_rect, self.theme.bg);
+            let ty = hdr_rect.y0 + (hdr_rect.height() - self.font.line_height()).max(0) / 2;
+            let text = clip_text_px(self.font, sec.title, (hdr_rect.width() - 6).max(0));
+            draw_text_line(self.font, &mut clipped, hdr_rect.x0 + 3, ty, text, self.theme.text, None);
+        }
+
+        if has_scrollbar {
+            let track_h = inner.height().max(4);
+            let thumb_h = ((track_h * track_h) / total_px.max(1)).clamp(4, track_h);
+            let max_scroll = (total_px - track_h).max(1);
+            let thumb_y = inner.y0
+                + ((scroll.clamp(0, max_scroll) * (track_h - thumb_h)) / max_scroll);
+            self.canvas.fill_rect(
+                IRect::new(inner.x1 - 2, thumb_y, 2, thumb_h),
+                self.theme.border,
+            );
+        }
+
+        (
+            Response {
+                rect,
+                clicked: clicked_item.is_some(),
+                changed: clicked_item.is_some(),
+                focused: false,
+                hovered: false,
+            },
+            clicked_item,
+            sticky,
+        )
+    }
+
     /// Floating notification toast overlay that smoothly slides in from the bottom edge of `screen`
     /// (`Motion::SPRING`) while `open == true` and slides back out when dismissed (matches `cpui::Toasts`).
     pub fn toast(&mut self, open: bool, tone: Tone, title: &str, screen: IRect) -> IRect {
@@ -2837,4 +3018,246 @@ fn clip_text_px<'a>(font: &dyn TextFont, s: &'a str, max_px: i32) -> &'a str {
         w += adv;
     }
     s
+}
+
+/// A single section in a grouped virtual list with a sticky/pushed header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct ListSection<'a> {
+    pub title: &'a str,
+    pub items: &'a [&'a str],
+}
+
+/// Sticky header layout state and extra draw bounds for one frame of [`Ui::grouped_list`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct StickyHeaderState {
+    /// Index of the active (pinned or being pushed out) section.
+    pub active_section: Option<usize>,
+    /// Index of the next section immediately following `active_section` (if any).
+    pub next_section: Option<usize>,
+    /// Y offset of the active header relative to the list inner top (`<= 0` when pushed up).
+    pub active_y_offset: i32,
+    /// Y offset of the next header relative to the list inner top (when visible in viewport).
+    pub next_y_offset: Option<i32>,
+    /// Screen-space rectangle covered by the sticky/pushed header overlay.
+    pub header_damage: IRect,
+}
+
+/// Computes the active pinned/pushed header and next header positions for a grouped list.
+///
+/// Only the current active header and the immediately following header are tracked.
+pub fn compute_sticky_headers(
+    sections: &[ListSection<'_>],
+    scroll_px: i32,
+    viewport_h: i32,
+    header_h: i32,
+    item_h: i32,
+    content_inner: IRect,
+) -> StickyHeaderState {
+    if sections.is_empty() || viewport_h <= 0 || header_h <= 0 {
+        return StickyHeaderState::default();
+    }
+    let scroll = scroll_px.max(0);
+    let item_h = item_h.max(1);
+
+    let mut sec_y = 0i32;
+    let mut active_idx = sections.len() - 1;
+    let mut active_next_y = None;
+
+    for (idx, sec) in sections.iter().enumerate() {
+        let sec_end = sec_y
+            .saturating_add(header_h)
+            .saturating_add((sec.items.len() as i32).saturating_mul(item_h));
+        if scroll < sec_end {
+            active_idx = idx;
+            active_next_y = if idx + 1 < sections.len() {
+                Some(sec_end)
+            } else {
+                None
+            };
+            break;
+        }
+        sec_y = sec_end;
+    }
+
+    let (next_section, active_y_offset, next_y_offset) = match active_next_y {
+        Some(next_abs_y) => {
+            let next_rel_y = next_abs_y - scroll;
+            let push_offset = if next_rel_y < header_h {
+                next_rel_y - header_h
+            } else {
+                0
+            };
+            let next_vis = (next_rel_y < viewport_h).then_some(next_rel_y);
+            (Some(active_idx + 1), push_offset, next_vis)
+        }
+        None => (None, 0, None),
+    };
+
+    let active_rect = IRect::new(
+        content_inner.x0,
+        content_inner.y0 + active_y_offset,
+        content_inner.width(),
+        header_h,
+    )
+    .intersect(content_inner);
+
+    let header_damage = if let Some(next_y_off) = next_y_offset {
+        if next_y_off < header_h {
+            let next_rect = IRect::new(
+                content_inner.x0,
+                content_inner.y0 + next_y_off,
+                content_inner.width(),
+                header_h,
+            )
+            .intersect(content_inner);
+            active_rect.union(next_rect)
+        } else {
+            active_rect
+        }
+    } else {
+        active_rect
+    };
+
+    StickyHeaderState {
+        active_section: Some(active_idx),
+        next_section,
+        active_y_offset,
+        next_y_offset,
+        header_damage,
+    }
+}
+
+#[cfg(test)]
+mod sticky_header_tests {
+    use super::*;
+    use crate::pixel::Rgb565;
+    use crate::surface::StripBuffer;
+
+    #[test]
+    fn sticky_header_short_group_and_empty_groups() {
+        let sections = [
+            ListSection {
+                title: "A",
+                items: &["a0"],
+            },
+            ListSection {
+                title: "B",
+                items: &[],
+            },
+            ListSection {
+                title: "C",
+                items: &[],
+            },
+            ListSection {
+                title: "D",
+                items: &["d0", "d1"],
+            },
+        ];
+        let inner = IRect::new(1, 1, 100, 60);
+        // Header=12, Item=10.
+        // A: [0, 22), B: [22, 34), C: [34, 46), D: [46, 78)
+
+        // At scroll=0: A is pinned at 0, B is next at 22 (visible, not pushing).
+        let s0 = compute_sticky_headers(&sections, 0, 60, 12, 10, inner);
+        assert_eq!(s0.active_section, Some(0));
+        assert_eq!(s0.active_y_offset, 0);
+        assert_eq!(s0.next_section, Some(1));
+        assert_eq!(s0.next_y_offset, Some(22));
+        assert_eq!(s0.header_damage, IRect::new(1, 1, 100, 12));
+
+        // At scroll=16: B is at rel_y=6, pushing A up by -6.
+        let s1 = compute_sticky_headers(&sections, 16, 60, 12, 10, inner);
+        assert_eq!(s1.active_section, Some(0));
+        assert_eq!(s1.active_y_offset, -6);
+        assert_eq!(s1.next_section, Some(1));
+        assert_eq!(s1.next_y_offset, Some(6));
+        // Union of A [1..7) and B [7..19) = [1..19), height 18.
+        assert_eq!(s1.header_damage, IRect::new(1, 1, 100, 18));
+
+        // At scroll=22: handoff complete, B is now active at 0, C is next at 12.
+        let s2 = compute_sticky_headers(&sections, 22, 60, 12, 10, inner);
+        assert_eq!(s2.active_section, Some(1));
+        assert_eq!(s2.active_y_offset, 0);
+        assert_eq!(s2.next_section, Some(2));
+        assert_eq!(s2.next_y_offset, Some(12));
+    }
+
+    #[test]
+    fn sticky_header_fast_jump_and_reverse_scroll() {
+        let sections = [
+            ListSection { title: "S0", items: &["0", "1"] },
+            ListSection { title: "S1", items: &["2", "3"] },
+            ListSection { title: "S2", items: &["4", "5"] },
+            ListSection { title: "S3", items: &["6", "7"] },
+        ];
+        // Each section = 10 (header) + 2*10 (items) = 30px
+        let inner = IRect::new(0, 0, 80, 40);
+
+        // Fast jump from top straight into S3 (scroll=95).
+        let s_fwd = compute_sticky_headers(&sections, 95, 40, 10, 10, inner);
+        assert_eq!(s_fwd.active_section, Some(3));
+        assert_eq!(s_fwd.next_section, None);
+        assert_eq!(s_fwd.active_y_offset, 0);
+
+        // Reverse scroll back to S1 handoff boundary (scroll=55 -> S2 at rel_y=5).
+        let s_rev = compute_sticky_headers(&sections, 55, 40, 10, 10, inner);
+        assert_eq!(s_rev.active_section, Some(1));
+        assert_eq!(s_rev.active_y_offset, -5);
+        assert_eq!(s_rev.next_section, Some(2));
+        assert_eq!(s_rev.next_y_offset, Some(5));
+
+        // Reverse scroll all the way back to top.
+        let s_top = compute_sticky_headers(&sections, 0, 40, 10, 10, inner);
+        assert_eq!(s_top.active_section, Some(0));
+        assert_eq!(s_top.active_y_offset, 0);
+        assert_eq!(s_top.next_section, Some(1));
+        assert_eq!(s_top.next_y_offset, Some(30));
+    }
+
+    #[test]
+    fn grouped_list_blocks_clicks_under_sticky_header() {
+        let sections = [
+            ListSection {
+                title: "Group A",
+                items: &["a0", "a1", "a2", "a3"],
+            },
+            ListSection {
+                title: "Group B",
+                items: &["b0", "b1"],
+            },
+        ];
+        let mut buf = [Rgb565(0); 120 * 60];
+        let theme = Theme::default();
+        let bounds = IRect::new(0, 0, 120, 60);
+
+        // Scroll 12px so item a0 is scrolled under the pinned header (header_h=12, item_h=12).
+        // Click at (20, 6) which is inside the sticky header damage rect.
+        let mut canvas = StripBuffer::new(bounds, &mut buf).unwrap();
+        let input_occluded = Input {
+            pointer: Some((20, 6)),
+            pointer_clicked: true,
+            ..Input::default()
+        };
+        let mut ui = Ui::new(&mut canvas, bounds, theme, input_occluded);
+        let (_, clicked_occluded, state) =
+            ui.grouped_list(&sections, 12, None, 12, 12, 50, Some(100));
+        assert_eq!(state.active_section, Some(0));
+        assert!(state.header_damage.contains(20, 6));
+        assert_eq!(clicked_occluded, None);
+
+        // Click at (20, 18) which is below the sticky header and hits row a1 (row_idx=1).
+        let mut canvas2 = StripBuffer::new(bounds, &mut buf).unwrap();
+        let input_visible = Input {
+            pointer: Some((20, 18)),
+            pointer_clicked: true,
+            ..Input::default()
+        };
+        let mut ui2 = Ui::new(&mut canvas2, bounds, theme, input_visible);
+        let (_, clicked_visible, state2) =
+            ui2.grouped_list(&sections, 12, None, 12, 12, 50, Some(100));
+        assert!(!state2.header_damage.contains(20, 18));
+        assert_eq!(clicked_visible, Some((0, 1)));
+    }
 }
