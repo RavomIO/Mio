@@ -408,3 +408,6 @@ pub use spinbox::{MAX_SPINBOX_DIGITS, Spinbox};
 pub use frame::{
     CapacityError, Frame, NodeId, SnapshotError, SnapshotInfo, SnapshotOptions, SubtreeRecorder,
 };
+
+pub mod model_diff;
+pub use model_diff::{DirtyRows, ModelChange, ModelTracker, VisibleRange};
