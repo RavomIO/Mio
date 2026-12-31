@@ -45,6 +45,7 @@ pub mod render_h_tiling;
 pub mod render_oled_coalesce;
 pub mod semantics_merge;
 pub mod surface;
+pub mod surface_indexed_bitmap;
 pub mod surface_draw_span;
 pub mod term_cell;
 pub mod text;
