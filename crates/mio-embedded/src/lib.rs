@@ -481,3 +481,6 @@ pub use aspect::{AspectAlign, AspectBox, AspectFitMode, AspectLayout};
 
 pub mod visibility;
 pub use visibility::{LatestValueSlot, VisibilityEvent, VisibilityScope, VisualComputeGate};
+
+pub mod trimmed_sprite;
+pub use trimmed_sprite::{TrimBounds, TrimStats, TrimmedSprite};
