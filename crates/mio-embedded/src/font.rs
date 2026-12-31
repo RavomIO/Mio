@@ -81,6 +81,26 @@ pub trait TextFont: Sync {
         0
     }
 
+    /// Returns `true` if this font provides an explicit glyph for `ch`.
+    fn has_glyph(&self, ch: char) -> bool {
+        let _ = ch;
+        false
+    }
+
+    /// Draws a single glyph at `(cursor_x, y)` and returns its horizontal advance in pixels.
+    fn draw_glyph_dyn(
+        &self,
+        canvas: &mut dyn Canvas,
+        cursor_x: i32,
+        y: i32,
+        ch: char,
+        fg: Color,
+    ) -> i32 {
+        let mut buf = [0u8; 4];
+        let s = ch.encode_utf8(&mut buf);
+        self.draw_line_dyn(canvas, cursor_x, y, s, fg, None).width()
+    }
+
     /// Measures a single line of UTF-8 text (`(width, height)` in physical pixels).
     fn measure_line(&self, text: &str) -> (i32, i32) {
         let mut w = 0i32;
@@ -794,6 +814,169 @@ impl<const N: usize> WrappedTextCache<N> {
     }
 }
 
+/// Default maximum number of fallback fonts in [`FontFallbackChain`].
+pub const MAX_FONT_FALLBACKS: usize = 4;
+
+/// Fixed-capacity bounded font fallback chain (`#![no_std]`, zero-heap).
+///
+/// Stores a primary font plus up to `N` fallback fonts (`1 + N` total).
+/// Measurement and rendering share [`Self::resolve_glyph`], baseline alignment
+/// (using `max(line_height)` and `max(ascent)` across active fonts), and the
+/// missing-glyph placeholder policy.
+pub struct FontFallbackChain<'a, const N: usize = MAX_FONT_FALLBACKS> {
+    primary: &'a dyn TextFont,
+    fallbacks: [Option<&'a dyn TextFont>; N],
+    fallback_len: usize,
+    line_height: i32,
+    ascent: i32,
+}
+
+impl<'a, const N: usize> FontFallbackChain<'a, N> {
+    /// Creates a new chain with only the primary font.
+    #[inline]
+    pub fn new(primary: &'a dyn TextFont) -> Self {
+        Self {
+            primary,
+            fallbacks: [None; N],
+            fallback_len: 0,
+            line_height: primary.line_height(),
+            ascent: primary.ascent(),
+        }
+    }
+
+    /// Creates a new chain from a primary font and up to `N` fallback fonts.
+    pub fn with_fallbacks(primary: &'a dyn TextFont, fallbacks: &[&'a dyn TextFont]) -> Self {
+        let mut chain = Self::new(primary);
+        for &fb in fallbacks.iter().take(N) {
+            chain.push_fallback(fb);
+        }
+        chain
+    }
+
+    /// Appends a fallback font if capacity remains. Returns `false` when full.
+    pub fn push_fallback(&mut self, font: &'a dyn TextFont) -> bool {
+        if self.fallback_len >= N {
+            return false;
+        }
+        self.fallbacks[self.fallback_len] = Some(font);
+        self.fallback_len += 1;
+        self.line_height = self.line_height.max(font.line_height());
+        self.ascent = self.ascent.max(font.ascent());
+        true
+    }
+
+    /// Total number of active fonts in the chain (primary + fallbacks).
+    #[inline]
+    pub fn len(&self) -> usize {
+        1 + self.fallback_len
+    }
+
+    /// Always `false` because a primary font is required.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        false
+    }
+
+    /// Worst-case number of font lookups per character (`1 + fallback_len`).
+    #[inline]
+    pub fn max_lookups(&self) -> usize {
+        self.len()
+    }
+
+    /// Resolves `ch` against the primary font then each fallback in order.
+    ///
+    /// Returns `(matched_font, lookups_performed)`.
+    pub fn resolve_glyph(&self, ch: char) -> (Option<&'a dyn TextFont>, usize) {
+        if self.primary.has_glyph(ch) {
+            return (Some(self.primary), 1);
+        }
+        let mut lookups = 1usize;
+        for slot in &self.fallbacks[..self.fallback_len] {
+            if let Some(font) = *slot {
+                lookups += 1;
+                if font.has_glyph(ch) {
+                    return (Some(font), lookups);
+                }
+            }
+        }
+        (None, lookups)
+    }
+
+    #[inline]
+    fn glyph_y_offset(&self, font: &dyn TextFont, y: i32) -> i32 {
+        y + (self.ascent - font.ascent()).max(0)
+    }
+
+    #[inline]
+    fn missing_advance(&self, ch: char) -> i32 {
+        if ch.is_ascii() {
+            FONT_5X7.advance_x()
+        } else {
+            self.line_height
+        }
+    }
+}
+
+impl<const N: usize> TextFont for FontFallbackChain<'_, N> {
+    #[inline]
+    fn line_height(&self) -> i32 {
+        self.line_height
+    }
+
+    #[inline]
+    fn ascent(&self) -> i32 {
+        self.ascent
+    }
+
+    #[inline]
+    fn has_glyph(&self, ch: char) -> bool {
+        self.resolve_glyph(ch).0.is_some()
+    }
+
+    fn char_advance(&self, ch: char) -> i32 {
+        if let (Some(font), _) = self.resolve_glyph(ch) {
+            font.char_advance(ch)
+        } else {
+            self.missing_advance(ch)
+        }
+    }
+
+    fn draw_line_dyn(
+        &self,
+        canvas: &mut dyn Canvas,
+        x: i32,
+        y: i32,
+        text: &str,
+        fg: Color,
+        bg: Option<Color>,
+    ) -> IRect {
+        let lh = self.line_height;
+        if let Some(bg_c) = bg {
+            let (tw, _) = self.measure_line(text);
+            canvas.fill_rect(IRect::new(x, y, tw, lh), bg_c);
+        }
+        let mut cursor_x = x;
+        for ch in text.chars() {
+            if ch == '\n' {
+                break;
+            }
+            if let (Some(font), _) = self.resolve_glyph(ch) {
+                let gy = self.glyph_y_offset(font, y);
+                cursor_x += font.draw_glyph_dyn(canvas, cursor_x, gy, ch, fg);
+            } else if ch.is_ascii() {
+                let gy = self.glyph_y_offset(&FONT_5X7, y);
+                FONT_5X7.draw_char(canvas, cursor_x, gy, ch, fg, None);
+                cursor_x += FONT_5X7.advance_x();
+            } else {
+                let box_sz = (lh - 2).max(6);
+                canvas.stroke_rect(IRect::new(cursor_x + 1, y + 1, box_sz - 2, box_sz), 1, fg);
+                cursor_x += lh;
+            }
+        }
+        IRect::new(x, y, (cursor_x - x).max(0), lh)
+    }
+}
+
 /// Glyph descriptor inside an offline-packed [`PackedFont`] (`lv_font_conv`-equivalent format).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PackedGlyph {
@@ -1085,6 +1268,45 @@ impl TextFont for PackedFont {
     }
 
     #[inline]
+    fn has_glyph(&self, ch: char) -> bool {
+        self.lookup(ch).is_some()
+    }
+
+    fn draw_glyph_dyn(
+        &self,
+        canvas: &mut dyn Canvas,
+        cursor_x: i32,
+        y: i32,
+        ch: char,
+        fg: Color,
+    ) -> i32 {
+        let Some(g) = self.lookup(ch) else {
+            return 0;
+        };
+        let clip = canvas.clip_rect();
+        let adv = g.advance_x as i32;
+        let gx = cursor_x + g.offset_x as i32;
+        let gy = y + g.offset_y as i32;
+        let gw = g.width as usize;
+        let gh = g.height as usize;
+        if gw > 0
+            && gh > 0
+            && gx + (gw as i32) > clip.x0
+            && gx < clip.x1
+            && gy + (gh as i32) > clip.y0
+            && gy < clip.y1
+        {
+            let total_bits = gw * gh * (self.bpp as usize);
+            let byte_len = total_bits.div_ceil(8);
+            let start = g.data_offset as usize;
+            if let Some(slice) = self.data.get(start..start + byte_len) {
+                canvas.blend_alpha_mask((gx, gy), gw, gh, self.bpp, slice, fg);
+            }
+        }
+        adv
+    }
+
+    #[inline]
     fn char_advance(&self, ch: char) -> i32 {
         if let Some(g) = self.lookup(ch) {
             g.advance_x as i32
@@ -1323,6 +1545,24 @@ impl TextFont for Font5x7 {
     #[inline]
     fn ascent(&self) -> i32 {
         7
+    }
+
+    #[inline]
+    fn has_glyph(&self, ch: char) -> bool {
+        let code = ch as u32;
+        (0x20..=0x7E).contains(&code)
+    }
+
+    fn draw_glyph_dyn(
+        &self,
+        canvas: &mut dyn Canvas,
+        cursor_x: i32,
+        y: i32,
+        ch: char,
+        fg: Color,
+    ) -> i32 {
+        self.draw_char(canvas, cursor_x, y, ch, fg, None);
+        self.advance_x()
     }
 
     #[inline]
@@ -2207,5 +2447,78 @@ mod tests {
         std::println!(
             "WrappedTextCache 100 frames (host): hit={hit_ns}ns, invalidate={miss_ns}ns"
         );
+    }
+
+    #[test]
+    fn font_fallback_chain_width_baseline_clip_and_lookup_bound() {
+        use crate::cjk_fonts::FONT_CJK_12_1BPP;
+
+        let fg = Color::rgb(0xff, 0xff, 0xff);
+        let bg = Rgb565(0x0000);
+        let strip_rect = IRect::new(0, 0, 128, 32);
+
+        // Primary: FONT_5X7 (ascent=7, line_height=7)
+        // Fallback 1: FONT_CJK_12_1BPP
+        // Fallback 2: FONT_CJK_15_4BPP
+        let chain =
+            FontFallbackChain::<2>::with_fallbacks(&FONT_5X7, &[&FONT_CJK_12_1BPP, &FONT_CJK_15_4BPP]);
+        assert_eq!(chain.len(), 3);
+        assert_eq!(chain.max_lookups(), 3);
+        assert!(!chain.is_empty());
+
+        // Chain metrics use max across active fonts for shared baseline alignment.
+        let expected_lh = TextFont::line_height(&FONT_5X7)
+            .max(FONT_CJK_12_1BPP.line_height())
+            .max(FONT_CJK_15_4BPP.line_height());
+        let expected_ascent = FONT_5X7
+            .ascent()
+            .max(FONT_CJK_12_1BPP.ascent())
+            .max(FONT_CJK_15_4BPP.ascent());
+        assert_eq!(chain.line_height(), expected_lh);
+        assert_eq!(chain.ascent(), expected_ascent);
+
+        // Worst-case lookup counts: Latin hits primary (1), missing non-ASCII exhausts all (3).
+        assert_eq!(chain.resolve_glyph('A').1, 1);
+        assert!(chain.resolve_glyph('A').0.is_some());
+        assert!(chain.resolve_glyph('控').0.is_some());
+        assert!(chain.resolve_glyph('控').1 <= chain.max_lookups());
+        let (missing_font, missing_lookups) = chain.resolve_glyph('\u{1F680}');
+        assert!(missing_font.is_none());
+        assert_eq!(missing_lookups, chain.max_lookups());
+
+        // Mixed Latin, CJK, symbol, and all-missing text: measure_line == draw_text_line width.
+        let samples = ["Hi", "控制", "A控!", "A控\u{1F680}"];
+        for sample in samples {
+            let (mw, mh) = chain.measure_line(sample);
+            let mut buf = [bg; 128 * 32];
+            let mut strip = StripBuffer::new(strip_rect, &mut buf).unwrap();
+            let drawn = draw_text_line(&chain, &mut strip, 2, 4, sample, fg, None);
+            assert_eq!(drawn.width(), mw, "width mismatch for {sample:?}");
+            assert_eq!(drawn.height(), mh, "height mismatch for {sample:?}");
+        }
+
+        // Clipped draw still reports full logical advance width and respects clip bounds.
+        let mut buf = [bg; 128 * 32];
+        let clip = IRect::new(4, 6, 20, 10);
+        {
+            let mut strip = StripBuffer::new(strip_rect, &mut buf).unwrap();
+            let mut clipped = ClippedCanvas::new(&mut strip, clip);
+            let (mw, _) = chain.measure_line("A控\u{1F680}");
+            let r = draw_text_line(&chain, &mut clipped, 2, 4, "A控\u{1F680}", fg, None);
+            assert_eq!(r.width(), mw);
+        }
+        for py in 0..32 {
+            for px in 0..128 {
+                if !clip.contains(px, py) {
+                    assert_eq!(buf[(py * 128 + px) as usize], bg);
+                }
+            }
+        }
+
+        // Bounded capacity check: push_fallback rejects beyond N.
+        let mut bounded = FontFallbackChain::<1>::new(&FONT_5X7);
+        assert!(bounded.push_fallback(&FONT_CJK_12_1BPP));
+        assert!(!bounded.push_fallback(&FONT_CJK_15_4BPP));
+        assert_eq!(bounded.max_lookups(), 2);
     }
 }
