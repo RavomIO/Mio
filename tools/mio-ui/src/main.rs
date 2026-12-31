@@ -1,5 +1,6 @@
 mod check;
 mod project;
+mod prune;
 mod terminal;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -91,6 +92,18 @@ enum Action {
         /// 图标规格列表，格式 `<IconName>:<Size>`（例如 `Bluetooth:18 ChevronUp:16`）
         #[arg(required = true)]
         specs: Vec<String>,
+    },
+    /// 分析响应式分支并为锁定屏幕档位裁剪不可达节点与独占资源引用
+    Prune {
+        /// TOML 界面规格文件路径
+        #[arg(long)]
+        spec: PathBuf,
+        /// 锁定的显示档位（省略时保留通用模式，不裁剪任何分支）
+        #[arg(long, value_enum)]
+        profile: Option<DisplayProfile>,
+        /// 以带版本号的 JSON 文档输出结果
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -799,6 +812,34 @@ fn run_bake_icons(out: PathBuf, ss: u8, gamma: f32, specs: Vec<String>) -> Resul
     Ok(())
 }
 
+fn run_prune(spec_path: PathBuf, profile: Option<DisplayProfile>, json: bool) -> Result<()> {
+    let spec = prune::load_spec(&spec_path)?;
+    let locked = profile.map(DisplayProfile::as_str);
+    let report = prune::prune_spec(&spec, locked);
+    if json {
+        println!("{}", serde_json::to_string(&report)?);
+    } else {
+        println!(
+            "spec: {} (mode: {}{})",
+            report.spec,
+            report.mode,
+            report
+                .profile
+                .as_deref()
+                .map(|p| format!(", profile: {p}"))
+                .unwrap_or_default()
+        );
+        println!(
+            "nodes: retained={}, pruned={}",
+            report.retained_nodes, report.pruned_nodes
+        );
+        println!("retained_icons: {}", report.retained_icons.join(", "));
+        println!("pruned_icons: {}", report.pruned_icons.join(", "));
+        println!("retained_actions: {}", report.retained_actions.join(", "));
+    }
+    Ok(())
+}
+
 fn run_cli() -> Result<()> {
     match Cli::parse().command {
         Action::New {
@@ -828,6 +869,11 @@ fn run_cli() -> Result<()> {
             gamma,
             specs,
         } => run_bake_icons(out, ss, gamma, specs),
+        Action::Prune {
+            spec,
+            profile,
+            json,
+        } => run_prune(spec, profile, json),
     }
 }
 
