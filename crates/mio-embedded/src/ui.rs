@@ -51,6 +51,95 @@ pub enum Tone {
 }
 
 /// Visual prominence variant for [`Ui::button_variant`] and [`Ui::icon_button`] (matches `cpui::ButtonVariant`).
+/// Activation strategy for [`Ui::tabs_with_state`].
+///
+/// Mirrors the W3C WAI-ARIA APG tabs pattern:
+/// - [`TabActivation::Automatic`] activates a tab as soon as it receives focus.
+/// - [`TabActivation::Manual`] separates focus movement from activation so expensive
+///   tab content is only built when explicitly confirmed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum TabActivation {
+    /// Moving focus immediately activates the focused tab.
+    #[default]
+    Automatic,
+    /// Moving focus only updates `focused`; `active` changes on confirm/click.
+    Manual,
+}
+
+/// Separate focus and active state for a tab strip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct TabsState {
+    /// Currently focused tab index.
+    pub focused: usize,
+    /// Currently active (displayed) tab index.
+    pub active: usize,
+    /// Activation policy selected by the application.
+    pub activation: TabActivation,
+}
+
+impl TabsState {
+    /// Creates a new tab state with both `focused` and `active` set to `active`.
+    #[inline]
+    pub const fn new(active: usize, activation: TabActivation) -> Self {
+        Self {
+            focused: active,
+            active,
+            activation,
+        }
+    }
+
+    /// Clamps `focused` and `active` to `0..len` after items are added or removed.
+    ///
+    /// Returns `true` when `active` had to fall back to the last remaining tab.
+    pub fn reconcile(&mut self, len: usize) -> bool {
+        let max_idx = len.saturating_sub(1);
+        let prev_active = self.active;
+        if self.active > max_idx {
+            self.active = max_idx;
+        }
+        if self.focused > max_idx {
+            self.focused = max_idx;
+        }
+        self.active != prev_active && len > 0
+    }
+
+    /// Moves focus to `idx` (clamped to `0..len`).
+    ///
+    /// In [`TabActivation::Automatic`] mode this also activates `idx` and returns
+    /// `true` if `active` changed. In [`TabActivation::Manual`] mode it leaves
+    /// `active` unchanged and returns `false`.
+    pub fn focus(&mut self, idx: usize, len: usize) -> bool {
+        let target = idx.min(len.saturating_sub(1));
+        self.focused = target;
+        if self.activation == TabActivation::Automatic && self.active != target {
+            self.active = target;
+            return true;
+        }
+        false
+    }
+
+    /// Confirms the currently focused tab, making it active.
+    ///
+    /// Returns `true` if `active` changed.
+    pub fn confirm(&mut self, len: usize) -> bool {
+        let target = self.focused.min(len.saturating_sub(1));
+        self.focused = target;
+        if self.active != target {
+            self.active = target;
+            return true;
+        }
+        false
+    }
+
+    /// Cancels a pending focus change and restores `focused` to `active`.
+    #[inline]
+    pub fn cancel(&mut self) {
+        self.focused = self.active;
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum ButtonVariant {
@@ -1662,6 +1751,105 @@ impl<'a, C: Canvas + ?Sized> Ui<'a, C> {
         let sel = (*selected).min(titles.len().saturating_sub(1));
         let sel_x0 = outer.x0 + (sel as i32) * tab_w;
         let sel_x1 = if sel + 1 == titles.len() {
+            outer.x1
+        } else {
+            sel_x0 + tab_w
+        };
+        let (ind_x, ind_w) = match self.anim.as_deref_mut() {
+            Some(a) => {
+                let ix = a.step_length(key, 0, sel_x0 as f32, Motion::REVEAL, Some(outer));
+                let iw = a.step_length(
+                    key,
+                    1,
+                    (sel_x1 - sel_x0) as f32,
+                    Motion::REVEAL,
+                    Some(outer),
+                );
+                ((ix + 0.5) as i32, (iw + 0.5) as i32)
+            }
+            None => (sel_x0, sel_x1 - sel_x0),
+        };
+        self.canvas
+            .fill_rect(IRect::new(ind_x, outer.y1 - 2, ind_w, 2), self.theme.accent);
+
+        Response {
+            rect: outer,
+            clicked: any_clicked,
+            changed,
+            focused: any_focused,
+            hovered: any_hovered,
+        }
+    }
+
+    /// Top navigation tab bar with separate `focused` and `active` state and configurable
+    /// [`TabActivation`] policy (APG automatic vs manual activation).
+    pub fn tabs_with_state(
+        &mut self,
+        titles: &[&str],
+        state: &mut TabsState,
+        width: i32,
+        height: i32,
+    ) -> Response {
+        let key = self.next_widget_key(b"tabs");
+        let len = titles.len();
+        let count = len.max(1) as i32;
+        let outer = self.alloc_rect(width, height);
+        self.canvas
+            .draw_hline(outer.x0, outer.y1 - 1, outer.width(), self.theme.border);
+
+        let mut changed = state.reconcile(len);
+        let tab_w = width / count;
+        let mut any_clicked = false;
+        let mut any_focused = false;
+        let mut any_hovered = false;
+
+        let vis_tabs = !outer.intersect(self.canvas.clip_rect()).is_empty();
+        for (idx, &title) in titles.iter().enumerate() {
+            let x0 = outer.x0 + (idx as i32) * tab_w;
+            let x1 = if idx + 1 == len {
+                outer.x1
+            } else {
+                x0 + tab_w
+            };
+            let cell = IRect {
+                x0,
+                y0: outer.y0,
+                x1,
+                y1: outer.y1 - 1,
+            };
+            let (focused, hovered, clicked) = self.next_focus_hit(cell);
+            any_focused |= focused;
+            any_hovered |= hovered;
+            if focused {
+                changed |= state.focus(idx, len);
+            }
+            if clicked {
+                any_clicked = true;
+                state.focused = idx;
+                changed |= state.confirm(len);
+            }
+
+            if vis_tabs {
+                let is_sel = state.active == idx;
+                let (bg, fg) = if focused || hovered {
+                    (self.theme.accent, self.theme.accent_text)
+                } else if is_sel {
+                    (self.theme.surface, self.theme.text)
+                } else {
+                    (self.theme.bg, self.theme.muted_text)
+                };
+                self.canvas.fill_rect(cell, bg);
+                let (tw, th) = self.font.measure_line(title);
+                let tx = cell.x0 + (cell.width() - tw) / 2;
+                let ty = cell.y0 + (cell.height() - th) / 2;
+                draw_text_line(self.font, self.canvas, tx, ty, title, fg, None);
+            }
+        }
+
+        // Gliding 2px bottom indicator bar tracks `state.active` (not `state.focused`).
+        let sel = state.active.min(len.saturating_sub(1));
+        let sel_x0 = outer.x0 + (sel as i32) * tab_w;
+        let sel_x1 = if sel + 1 == len {
             outer.x1
         } else {
             sel_x0 + tab_w
