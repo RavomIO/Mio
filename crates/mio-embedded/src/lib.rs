@@ -14,6 +14,14 @@ pub mod declarative;
 pub mod dnd;
 pub mod font;
 pub mod frame;
+pub mod frame_subtree_record;
+pub mod frame_diff;
+pub mod frame_fill_merge;
+pub mod frame_blit_offset;
+pub mod frame_overflow;
+pub mod frame_occlusion_cull;
+pub mod frame_mask_dedup;
+pub mod frame_strip_index;
 mod geometry;
 pub mod gesture_arena;
 #[cfg(feature = "embedded")]
