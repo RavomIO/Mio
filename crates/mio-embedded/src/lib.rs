@@ -555,3 +555,6 @@ pub use live_region::{
     AlertChannel, AlertChannelDiag, AlertNotification, AlertReason, AlertSeverity,
     LiveRegionError, LiveRegionSink, NullLiveRegionSink,
 };
+
+pub mod feed;
+pub use feed::{BoundaryState, FeedAction, FeedBoundary, FeedState};
