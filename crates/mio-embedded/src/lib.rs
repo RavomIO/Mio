@@ -384,3 +384,8 @@ pub use keyboard::{KeyAction, KeyCap, KeyEventOutcome, KeyboardLayout, SoftKeybo
 
 pub mod roller;
 pub use roller::{Roller, RollerRow};
+
+pub mod tileview;
+pub use tileview::{
+    TileAllowedDirs, TileDir, TileError, TileId, TileNeighbors, TileTransition, TileView,
+};
