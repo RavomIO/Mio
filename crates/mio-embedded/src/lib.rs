@@ -313,3 +313,9 @@ pub use color_picker::{
 
 pub mod arc_progress;
 pub use arc_progress::{ArcProgress, atan2_deg10, sin_cos_deg10_q16};
+
+pub mod timeline;
+pub use timeline::{
+    TimelineColors, TimelineConfig, TimelineEvent, TimelineRenderStats, TimelineSource,
+    TimelineState, draw_timeline,
+};
