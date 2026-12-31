@@ -840,6 +840,8 @@ impl PackedFont {
                 && a.offset_y == b.offset_y
                 && a.advance_x == b.advance_x
         })
+    }
+
     /// Looks up `ch` using a caller-owned fixed-capacity [`GlyphCache`].
     #[inline]
     pub fn lookup_cached<const N: usize>(
@@ -1781,6 +1783,9 @@ mod tests {
             draw_text_line_with_box_drawing(&FONT_5X7, &mut sb, (2, 2), "A┌┼┐B", fg, None, false);
         }
         assert_eq!(a, b);
+    }
+
+    #[test]
     fn glyph_cache_isolates_fonts_and_missing_glyphs() {
         use crate::cjk_fonts::{FONT_CJK_12_1BPP, FONT_CJK_15_4BPP, FONT_CJK_20_4BPP};
 
