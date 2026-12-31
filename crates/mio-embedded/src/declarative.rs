@@ -476,6 +476,26 @@ pub enum SpecError {
     Parse { line: usize, kind: ParseErrorKind },
 }
 
+/// Single node replacement operation for atomic batch edits on [`UiSpec`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NodePatch<'a> {
+    pub id: &'a str,
+    pub kind: NodeKind,
+    pub visibility: Option<VisibilityMask>,
+}
+
+impl<'a> NodePatch<'a> {
+    /// Creates a new [`NodePatch`].
+    #[inline]
+    pub const fn new(id: &'a str, kind: NodeKind, visibility: Option<VisibilityMask>) -> Self {
+        Self {
+            id,
+            kind,
+            visibility,
+        }
+    }
+}
+
 /// Summary of a declarative [`UiSpec::render`] pass for cross-screen verification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RenderSummary {
@@ -496,6 +516,65 @@ pub struct UiSpec {
     pub bar_fg_override: Option<Color>,
     nodes: [UiNode; MAX_UI_NODES],
     len: usize,
+}
+
+fn validate_spec_nodes(version: u16, nodes: &[UiNode]) -> Result<(), SpecError> {
+    if version != UI_SPEC_VERSION {
+        return Err(SpecError::UnsupportedVersion(version));
+    }
+    if nodes.is_empty() {
+        return Err(SpecError::EmptySpec);
+    }
+    if nodes[0].parent.is_some() || !nodes[0].kind.is_container() {
+        return Err(SpecError::InvalidRoot);
+    }
+
+    for (i, node) in nodes.iter().enumerate() {
+        if i > 0 {
+            let Some(p) = node.parent else {
+                return Err(SpecError::InvalidParent(i));
+            };
+            let p_idx = p as usize;
+            if p_idx >= i {
+                return Err(SpecError::InvalidParent(i));
+            }
+            if !nodes[p_idx].kind.is_container() {
+                return Err(SpecError::NonContainerParent(p_idx));
+            }
+        }
+
+        if !node.id.is_empty()
+            && nodes[(i + 1)..]
+                .iter()
+                .any(|other| other.id.as_str() == node.id.as_str())
+        {
+            return Err(SpecError::DuplicateId);
+        }
+
+        match node.kind {
+            NodeKind::Container { layout } => {
+                for constraint in [layout.width, layout.height] {
+                    match constraint {
+                        SizeConstraint::Percent(p) if p > 100 => {
+                            return Err(SpecError::InvalidPercent(p));
+                        }
+                        SizeConstraint::Clamp { min, max } if min < 0 || min > max => {
+                            return Err(SpecError::InvalidClamp);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            NodeKind::ProgressBar { percent, .. } if percent > 100 => {
+                return Err(SpecError::InvalidPercent(percent));
+            }
+            NodeKind::Spacer { size } if size < 0 => {
+                return Err(SpecError::InvalidSpacer);
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 impl Default for UiSpec {
@@ -589,65 +668,55 @@ impl UiSpec {
         self.validate()
     }
 
+    /// Atomically applies a batch of [`NodePatch`] replacements using a caller-supplied
+    /// `scratch` buffer.
+    ///
+    /// All patches are applied to a temporary copy in `scratch` and validated as a whole before
+    /// committing to `self`. If `scratch` is smaller than `self.len()`, any patch fails, or final
+    /// validation fails, `self` is left completely unchanged.
+    ///
+    /// Returns the number of applied patches on success. Callers should trigger a single
+    /// invalidation only when `Ok(count)` is returned with `count > 0`.
+    pub fn replace_nodes_atomic(
+        &mut self,
+        patches: &[NodePatch<'_>],
+        scratch: &mut [UiNode],
+    ) -> Result<usize, SpecError> {
+        if scratch.len() < self.len {
+            return Err(SpecError::BufferTooSmall);
+        }
+        let active = &mut scratch[..self.len];
+        active.copy_from_slice(&self.nodes[..self.len]);
+
+        for patch in patches {
+            if patch.id.is_empty() {
+                return Err(SpecError::NotFound);
+            }
+            let idx = active
+                .iter()
+                .position(|n| n.id.as_str() == patch.id)
+                .ok_or(SpecError::NotFound)?;
+            let old_kind = active[idx].kind;
+            if old_kind.is_container() && !patch.kind.is_container() {
+                let has_children = active.iter().any(|n| n.parent == Some(idx as u8));
+                if has_children {
+                    return Err(SpecError::NonContainerParent(idx));
+                }
+            }
+            active[idx].kind = patch.kind;
+            if let Some(vis) = patch.visibility {
+                active[idx].visibility = vis;
+            }
+        }
+
+        validate_spec_nodes(self.version, active)?;
+        self.nodes[..self.len].copy_from_slice(active);
+        Ok(patches.len())
+    }
+
     /// Validates structural invariants, parent references, ID uniqueness, and value ranges.
     pub fn validate(&self) -> Result<(), SpecError> {
-        if self.version != UI_SPEC_VERSION {
-            return Err(SpecError::UnsupportedVersion(self.version));
-        }
-        if self.len == 0 {
-            return Err(SpecError::EmptySpec);
-        }
-        if self.nodes[0].parent.is_some() || !self.nodes[0].kind.is_container() {
-            return Err(SpecError::InvalidRoot);
-        }
-
-        for i in 0..self.len {
-            let node = &self.nodes[i];
-            if i > 0 {
-                let Some(p) = node.parent else {
-                    return Err(SpecError::InvalidParent(i));
-                };
-                let p_idx = p as usize;
-                if p_idx >= i {
-                    return Err(SpecError::InvalidParent(i));
-                }
-                if !self.nodes[p_idx].kind.is_container() {
-                    return Err(SpecError::NonContainerParent(p_idx));
-                }
-            }
-
-            if !node.id.is_empty()
-                && self.nodes[(i + 1)..self.len]
-                    .iter()
-                    .any(|other| other.id.as_str() == node.id.as_str())
-            {
-                return Err(SpecError::DuplicateId);
-            }
-
-            match node.kind {
-                NodeKind::Container { layout } => {
-                    for constraint in [layout.width, layout.height] {
-                        match constraint {
-                            SizeConstraint::Percent(p) if p > 100 => {
-                                return Err(SpecError::InvalidPercent(p));
-                            }
-                            SizeConstraint::Clamp { min, max } if min < 0 || min > max => {
-                                return Err(SpecError::InvalidClamp);
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                NodeKind::ProgressBar { percent, .. } if percent > 100 => {
-                    return Err(SpecError::InvalidPercent(percent));
-                }
-                NodeKind::Spacer { size } if size < 0 => {
-                    return Err(SpecError::InvalidSpacer);
-                }
-                _ => {}
-            }
-        }
-        Ok(())
+        validate_spec_nodes(self.version, &self.nodes[..self.len])
     }
 
     /// Parses a structured declarative UI DSL string and validates the resulting [`UiSpec`].
@@ -1482,5 +1551,137 @@ kind = divider
         assert!(!desktop_summary.overflowed);
         assert!(desktop_summary.content_bounds.width() <= 480);
         assert!(desktop_summary.content_bounds.height() <= 320);
+    }
+
+    #[test]
+    fn replace_nodes_atomic_preserves_old_spec_on_second_failure() {
+        let mut spec = UiSpec::parse_dsl(SAMPLE_DSL).unwrap();
+        let snapshot = spec;
+        let mut scratch = [UiNode::default(); MAX_UI_NODES];
+
+        let patches = [
+            NodePatch::new(
+                "prog",
+                NodeKind::ProgressBar {
+                    percent: 88,
+                    framed: true,
+                },
+                None,
+            ),
+            NodePatch::new(
+                "missing",
+                NodeKind::Spacer { size: 4 },
+                None,
+            ),
+        ];
+
+        assert_eq!(
+            spec.replace_nodes_atomic(&patches, &mut scratch),
+            Err(SpecError::NotFound)
+        );
+        // First patch must NOT have taken effect.
+        assert_eq!(spec, snapshot);
+    }
+
+    #[test]
+    fn replace_nodes_atomic_checks_parent_child_duplicate_id_and_capacity() {
+        let mut spec = UiSpec::parse_dsl(SAMPLE_DSL).unwrap();
+        let snapshot = spec;
+
+        // Capacity boundary: scratch smaller than spec.len() fails without mutating.
+        let mut tiny = [UiNode::default(); 6];
+        assert!(spec.len() > tiny.len());
+        let valid_patch = [NodePatch::new(
+            "prog",
+            NodeKind::ProgressBar {
+                percent: 50,
+                framed: false,
+            },
+            None,
+        )];
+        assert_eq!(
+            spec.replace_nodes_atomic(&valid_patch, &mut tiny),
+            Err(SpecError::BufferTooSmall)
+        );
+        assert_eq!(spec, snapshot);
+
+        // Parent-child invariant: cannot turn a container with children into a leaf.
+        let mut scratch = [UiNode::default(); MAX_UI_NODES];
+        let bad_parent = [
+            NodePatch::new(
+                "prog",
+                NodeKind::ProgressBar {
+                    percent: 50,
+                    framed: true,
+                },
+                None,
+            ),
+            NodePatch::new("root", NodeKind::Spacer { size: 1 }, None),
+        ];
+        assert_eq!(
+            spec.replace_nodes_atomic(&bad_parent, &mut scratch),
+            Err(SpecError::NonContainerParent(0))
+        );
+        assert_eq!(spec, snapshot);
+
+        // Duplicate ID in the spec is rejected by final validation without committing.
+        let mut dup_spec = spec;
+        let dup_node = UiNode {
+            id: dup_spec.nodes[1].id,
+            parent: Some(0),
+            visibility: VisibilityMask::ALL,
+            kind: NodeKind::Spacer { size: 1 },
+        };
+        dup_spec.push_node(dup_node).unwrap();
+        let dup_snapshot = dup_spec;
+        assert_eq!(
+            dup_spec.replace_nodes_atomic(&valid_patch, &mut scratch),
+            Err(SpecError::DuplicateId)
+        );
+        assert_eq!(dup_spec, dup_snapshot);
+    }
+
+    #[test]
+    fn replace_nodes_atomic_commits_all_and_invalidates_once() {
+        let mut spec = UiSpec::parse_dsl(SAMPLE_DSL).unwrap();
+        let mut exact_scratch = [UiNode::default(); 7];
+        assert_eq!(spec.len(), exact_scratch.len());
+
+        let patches = [
+            NodePatch::new(
+                "prog",
+                NodeKind::ProgressBar {
+                    percent: 77,
+                    framed: false,
+                },
+                None,
+            ),
+            NodePatch::new(
+                "prog",
+                NodeKind::ProgressBar {
+                    percent: 91,
+                    framed: true,
+                },
+                Some(VisibilityMask::MEDIUM_AND_UP),
+            ),
+        ];
+
+        let mut invalidations = 0usize;
+        if let Ok(applied) = spec.replace_nodes_atomic(&patches, &mut exact_scratch)
+            && applied > 0
+        {
+            invalidations += 1;
+        }
+
+        assert_eq!(invalidations, 1);
+        let prog = spec.get_node("prog").unwrap();
+        assert_eq!(
+            prog.kind,
+            NodeKind::ProgressBar {
+                percent: 91,
+                framed: true,
+            }
+        );
+        assert_eq!(prog.visibility, VisibilityMask::MEDIUM_AND_UP);
     }
 }
