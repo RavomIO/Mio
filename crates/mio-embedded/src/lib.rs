@@ -12,6 +12,7 @@ pub mod hal;
 pub mod icon;
 #[cfg(all(feature = "linux-fb", target_os = "linux"))]
 pub mod linux_fb;
+pub mod marquee;
 pub mod motion;
 #[cfg(feature = "os")]
 pub mod os;
@@ -43,6 +44,10 @@ pub use geometry::{Corners, Rect};
 pub use icon::{
     draw_icon, draw_icon_aa, draw_icon_rotated, draw_icon_rotated_aa, draw_shapes_rotated_aa,
     rasterize_icon_ssaa,
+};
+pub use marquee::{
+    MarqueeConfig, MarqueePhase, MarqueeState, MarqueeUpdate, draw_marquee,
+    truncate_prefix_for_width,
 };
 pub use motion::{
     AnimContext, AnimKey, Animator, CircularReveal, CircularTransition, CurtainTransition,
