@@ -1407,6 +1407,11 @@ mod tests {
                 let mut strip = StripBuffer::new(strip_rect, &mut buf).unwrap();
                 let drawn = draw_text_line(f, &mut strip, 1, 1, "AA", fg, None);
                 assert_eq!(drawn, IRect::new(1, 1, 10, 8));
+            }
+        }
+    }
+
+    #[test]
     fn box_drawing_3_row_cross_is_seamless_on_mono_page_and_rgb565_strips() {
         use crate::pixel::Pixel;
         use crate::surface::MonoPageBuffer;
@@ -1614,6 +1619,9 @@ mod tests {
             }
         }
         assert!(changed > 0);
+    }
+
+    #[test]
     fn box_drawing_disabled_matches_original_font_path() {
         let rect = IRect::new(0, 0, 48, 12);
         let fg = Color::WHITE;
