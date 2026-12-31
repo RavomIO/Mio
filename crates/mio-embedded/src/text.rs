@@ -200,6 +200,110 @@ impl<const N: usize> FixedText<N> {
         }
         self
     }
+
+    /// Atomically appends a UTF-8 string slice; returns `false` and leaves the buffer
+    /// unchanged if remaining capacity is insufficient.
+    #[inline]
+    pub fn try_push_str(&mut self, s: &str) -> bool {
+        if s.len() > N.saturating_sub(self.len) {
+            return false;
+        }
+        let end = self.len + s.len();
+        self.buf[self.len..end].copy_from_slice(s.as_bytes());
+        self.len = end;
+        true
+    }
+
+    /// Atomically appends a single Unicode character; returns `false` and leaves the
+    /// buffer unchanged if remaining capacity is insufficient.
+    #[inline]
+    pub fn try_push_char(&mut self, ch: char) -> bool {
+        let mut tmp = [0u8; 4];
+        self.try_push_str(ch.encode_utf8(&mut tmp))
+    }
+
+    /// Atomically appends a single ASCII byte (`0x00..=0x7F`); returns `false` and
+    /// leaves the buffer unchanged if the byte is non-ASCII or capacity is full.
+    #[inline]
+    pub fn try_push_ascii(&mut self, byte: u8) -> bool {
+        if !byte.is_ascii() || self.len >= N {
+            return false;
+        }
+        self.buf[self.len] = byte;
+        self.len += 1;
+        true
+    }
+
+    /// Atomically appends an unsigned 32-bit decimal integer; returns `false` and
+    /// leaves the buffer unchanged if remaining capacity is insufficient.
+    pub fn try_push_u32(&mut self, mut value: u32) -> bool {
+        let mut digits = [0u8; 10];
+        let mut idx = digits.len();
+        loop {
+            idx -= 1;
+            digits[idx] = b'0' + (value % 10) as u8;
+            value /= 10;
+            if value == 0 {
+                break;
+            }
+        }
+        let slice = &digits[idx..];
+        if slice.len() > N.saturating_sub(self.len) {
+            return false;
+        }
+        let end = self.len + slice.len();
+        self.buf[self.len..end].copy_from_slice(slice);
+        self.len = end;
+        true
+    }
+
+    /// Atomically appends a signed 32-bit decimal integer; returns `false` and
+    /// leaves the buffer unchanged if remaining capacity is insufficient.
+    pub fn try_push_i32(&mut self, value: i32) -> bool {
+        self.try_append(|t| {
+            let sign_ok = if value < 0 {
+                t.try_push_ascii(b'-')
+            } else {
+                true
+            };
+            sign_ok && t.try_push_u32(value.unsigned_abs())
+        })
+    }
+
+    /// Atomically appends a fixed-point tenths value followed by a UTF-8 unit string
+    /// (e.g. `(-425, "°C")` -> `"-42.5°C"`). Returns `false` and leaves the buffer
+    /// unchanged if the combined text does not fit.
+    pub fn try_push_fixed_1dp_unit(&mut self, tenths: i32, unit: &str) -> bool {
+        self.try_append(|t| {
+            let sign_ok = if tenths < 0 {
+                t.try_push_ascii(b'-')
+            } else {
+                true
+            };
+            let abs = tenths.unsigned_abs();
+            sign_ok
+                && t.try_push_u32(abs / 10)
+                && t.try_push_ascii(b'.')
+                && t.try_push_ascii(b'0' + (abs % 10) as u8)
+                && t.try_push_str(unit)
+        })
+    }
+
+    /// Atomically runs `f` against this buffer, rolling back `len` and returning `false`
+    /// if `f` returns `false`.
+    #[inline]
+    pub fn try_append<F>(&mut self, f: F) -> bool
+    where
+        F: FnOnce(&mut Self) -> bool,
+    {
+        let saved_len = self.len;
+        if f(self) {
+            true
+        } else {
+            self.len = saved_len;
+            false
+        }
+    }
 }
 
 impl<const N: usize> fmt::Write for FixedText<N> {
