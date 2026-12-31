@@ -136,15 +136,82 @@ pub const fn is_cjk_breakable(ch: char) -> bool {
         || (u >= 0x1F300 && u <= 0x1FAFF)
 }
 
+/// Returns `true` for CJK closing/trailing punctuation prohibited at the start of a wrapped line
+/// (避头 / line-start forbidden characters).
+#[inline]
+pub const fn is_cjk_no_line_start(ch: char) -> bool {
+    matches!(
+        ch,
+        '、' | '。'
+            | '〃'
+            | '々'
+            | '〉'
+            | '》'
+            | '」'
+            | '』'
+            | '】'
+            | '〕'
+            | '〗'
+            | '〙'
+            | '〛'
+            | '〜'
+            | '，'
+            | '．'
+            | '：'
+            | '；'
+            | '？'
+            | '！'
+            | '）'
+            | '］'
+            | '｝'
+            | '｠'
+            | '’'
+            | '”'
+            | '…'
+            | '—'
+            | '·'
+    )
+}
+
+/// Returns `true` for CJK opening punctuation prohibited at the end of a wrapped line
+/// (避尾 / line-end forbidden characters).
+#[inline]
+pub const fn is_cjk_no_line_end(ch: char) -> bool {
+    matches!(
+        ch,
+        '〈' | '《'
+            | '「'
+            | '『'
+            | '【'
+            | '〔'
+            | '〖'
+            | '〘'
+            | '〚'
+            | '（'
+            | '［'
+            | '｛'
+            | '｟'
+            | '‘'
+            | '“'
+    )
+}
+
+/// Maximum number of characters to look back when applying CJK kinsoku (避头尾) rules.
+const KINSOKU_LOOKBACK: usize = 4;
+
 /// Zero-heap iterator yielding wrapped UTF-8 line slices fitting within `max_width` pixels.
 ///
 /// Honors explicit `\n`, breaks on ASCII spaces for Latin words, breaks cleanly between CJK
 /// ideographs / fullwidth punctuation, and falls back to character-level breaking if a single
 /// unspaced token exceeds `max_width`.
+///
+/// Optionally enables bounded CJK punctuation line-start/line-end (避头尾 / kinsoku) rules via
+/// [`WrappedLineIter::with_kinsoku`].
 pub struct WrappedLineIter<'a> {
     font: &'a dyn TextFont,
     rem: &'a str,
     max_width: i32,
+    kinsoku: bool,
     done: bool,
 }
 
@@ -155,8 +222,60 @@ impl<'a> WrappedLineIter<'a> {
             font,
             rem: text,
             max_width: max_width.max(1),
+            kinsoku: false,
             done: text.is_empty(),
         }
+    }
+
+    /// Enables or disables bounded CJK punctuation kinsoku (避头尾) lookback.
+    #[inline]
+    pub fn with_kinsoku(mut self, enabled: bool) -> Self {
+        self.kinsoku = enabled;
+        self
+    }
+
+    /// Adjusts a proposed break `(end_b, next_b)` using bounded lookback to avoid leaving
+    /// opening punctuation at line end or closing punctuation at line start.
+    /// Always guarantees strict forward progress (`end_b > 0` or `next_b > 0`).
+    fn apply_kinsoku(&self, end_b: usize, next_b: usize) -> (usize, usize) {
+        if !self.kinsoku || end_b == 0 {
+            return (end_b, next_b);
+        }
+
+        let left_ch = self.rem[..end_b].chars().next_back();
+        let right_ch = self.rem[next_b..].chars().next();
+
+        let bad_left = left_ch.is_some_and(is_cjk_no_line_end);
+        let bad_right = right_ch.is_some_and(is_cjk_no_line_start);
+        if !bad_left && !bad_right {
+            return (end_b, next_b);
+        }
+
+        let mut cand = end_b;
+        for _ in 0..KINSOKU_LOOKBACK {
+            let Some((prev_idx, prev_ch)) = self.rem[..cand].char_indices().next_back() else {
+                break;
+            };
+            if prev_idx == 0 {
+                break;
+            }
+            let Some((_, left)) = self.rem[..prev_idx].char_indices().next_back() else {
+                break;
+            };
+            let valid_pair = !is_cjk_no_line_end(left) && !is_cjk_no_line_start(prev_ch);
+            let breakable = is_cjk_breakable(left)
+                || left == ' '
+                || left == '\t'
+                || is_cjk_breakable(prev_ch);
+            if valid_pair && breakable {
+                return (prev_idx, prev_idx);
+            }
+            cand = prev_idx;
+        }
+
+        // No valid break found within bounded lookback: fall back to original break
+        // to guarantee strict forward progress.
+        (end_b, next_b)
     }
 }
 
@@ -199,6 +318,7 @@ impl<'a> Iterator for WrappedLineIter<'a> {
                     return Some(line);
                 }
                 if let Some((end_b, next_b)) = last_break_end {
+                    let (end_b, next_b) = self.apply_kinsoku(end_b, next_b);
                     let line = &self.rem[..end_b];
                     self.rem = &self.rem[next_b..];
                     if self.rem.is_empty() {
@@ -207,8 +327,9 @@ impl<'a> Iterator for WrappedLineIter<'a> {
                     return Some(line);
                 }
                 // Single token wider than max_width: break at current char boundary
-                let line = &self.rem[..byte_idx];
-                self.rem = &self.rem[byte_idx..];
+                let (end_b, next_b) = self.apply_kinsoku(byte_idx, byte_idx);
+                let line = &self.rem[..end_b];
+                self.rem = &self.rem[next_b..];
                 return Some(line);
             }
 
