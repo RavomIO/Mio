@@ -21,6 +21,7 @@ pub mod render;
 pub mod surface;
 pub mod text;
 pub mod tier;
+pub mod tricolor;
 pub mod ui;
 
 pub use accel::{
@@ -63,6 +64,10 @@ pub use text::FixedText;
 pub use tier::{
     AccelDmaBackend, BudgetError, LowRamMonoPageBackend, LowRamStripBackend, RenderBackend,
     RenderProfile, RenderTier, TierFrameStats,
+};
+pub use tricolor::{
+    TricolorInk, TricolorPalette, TricolorSink, encode_tricolor_colors, encode_tricolor_strip,
+    planes_are_mutually_exclusive, render_tricolor_strips, row_stride_bytes,
 };
 pub use ui::{App, Axis, ButtonVariant, DialogAction, Input, Response, StatusState, Style, Theme, Tone, Ui};
 
