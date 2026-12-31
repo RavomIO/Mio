@@ -5868,6 +5868,9 @@ mod description_list_tests {
         assert_eq!(g1_a.rect, g1_b.rect);
         assert_eq!(g1_a.label_width, g1_b.label_width);
         assert_eq!(g2_a, g2_b);
+    }
+}
+
 #[cfg(test)]
 mod dialog_layout_tests {
     use super::*;
