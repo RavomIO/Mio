@@ -322,6 +322,264 @@ pub struct DescriptionListLayout {
     pub item_count: usize,
 }
 
+/// Validation error produced when committing a staged [`NumberInputDraft`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum NumberValidationError {
+    /// Draft is empty or contains only a sign/decimal point (e.g. `"-"`, `"."`, `"-."`).
+    Incomplete,
+    /// Draft contains invalid syntax, misplaced sign, extra dot, or overflows `i64`.
+    InvalidFormat,
+    /// Draft has more fractional digits than allowed by `decimals`.
+    TooManyDecimals,
+    /// Parsed value is outside `min..=max`.
+    OutOfRange,
+    /// Parsed value is not aligned with `min + k * step`.
+    InvalidStep,
+}
+
+/// Zero-heap staged editing buffer for `number_input`.
+///
+/// Allows temporary incomplete input such as `"-"`, `"."`, or `"-."` while editing,
+/// and validates syntax, decimal precision, range, and step before writing back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NumberInputDraft<const N: usize = 16> {
+    buf: [u8; N],
+    len: usize,
+    editing: bool,
+    last_error: Option<NumberValidationError>,
+}
+
+impl<const N: usize> Default for NumberInputDraft<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const N: usize> NumberInputDraft<N> {
+    /// Creates an empty, inactive draft buffer.
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            buf: [0u8; N],
+            len: 0,
+            editing: false,
+            last_error: None,
+        }
+    }
+
+    /// Marks the draft as actively editing and clears any previous error.
+    #[inline]
+    pub fn begin_edit(&mut self) {
+        self.editing = true;
+        self.last_error = None;
+    }
+
+    /// Returns `true` when the user is currently editing this draft.
+    #[inline]
+    pub const fn is_editing(&self) -> bool {
+        self.editing
+    }
+
+    /// Returns the current staged ASCII text.
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+
+    /// Returns the validation error from the most recent failed commit attempt, if any.
+    #[inline]
+    pub const fn last_error(&self) -> Option<NumberValidationError> {
+        self.last_error
+    }
+
+    /// Clears the staged text and any recorded validation error.
+    #[inline]
+    pub fn clear(&mut self) {
+        self.len = 0;
+        self.last_error = None;
+    }
+
+    /// Cancels editing, clearing the staged text and any validation error.
+    #[inline]
+    pub fn cancel(&mut self) {
+        self.len = 0;
+        self.editing = false;
+        self.last_error = None;
+    }
+
+    /// Appends one staged character (`'0'..='9'`, leading `'-'`, or a single `'.'`).
+    ///
+    /// Returns `true` if the character was accepted into the buffer.
+    pub fn push_char(&mut self, ch: char) -> bool {
+        if self.len >= N {
+            return false;
+        }
+        let accepted = match ch {
+            '0'..='9' => true,
+            '-' => self.len == 0,
+            '.' => !self.buf[..self.len].contains(&b'.'),
+            _ => false,
+        };
+        if !accepted {
+            return false;
+        }
+        self.buf[self.len] = ch as u8;
+        self.len += 1;
+        self.editing = true;
+        self.last_error = None;
+        true
+    }
+
+    /// Removes the last character from the staged buffer.
+    ///
+    /// Returns `true` if a character was removed.
+    pub fn backspace(&mut self) -> bool {
+        if self.len == 0 {
+            return false;
+        }
+        self.len -= 1;
+        self.editing = true;
+        self.last_error = None;
+        true
+    }
+
+    /// Validates and commits the draft as an exact scaled decimal (`value = parsed * 10^decimals`).
+    ///
+    /// On error, `*value` is left untouched and [`Self::last_error`] is updated.
+    /// On success, clears the draft, exits edit mode, and returns `Ok(true)` if `*value` changed.
+    pub fn commit_scaled(
+        &mut self,
+        value: &mut i64,
+        min: i64,
+        max: i64,
+        step: i64,
+        decimals: u8,
+    ) -> Result<bool, NumberValidationError> {
+        let parsed = match parse_scaled_i64(self.as_str(), decimals) {
+            Ok(v) => v,
+            Err(err) => {
+                self.last_error = Some(err);
+                return Err(err);
+            }
+        };
+        if parsed < min || parsed > max {
+            let err = NumberValidationError::OutOfRange;
+            self.last_error = Some(err);
+            return Err(err);
+        }
+        if step > 0 {
+            let diff = match parsed.checked_sub(min) {
+                Some(d) => d,
+                None => {
+                    let err = NumberValidationError::InvalidStep;
+                    self.last_error = Some(err);
+                    return Err(err);
+                }
+            };
+            if diff % step != 0 {
+                let err = NumberValidationError::InvalidStep;
+                self.last_error = Some(err);
+                return Err(err);
+            }
+        }
+        let changed = *value != parsed;
+        if changed {
+            *value = parsed;
+        }
+        self.cancel();
+        Ok(changed)
+    }
+
+    /// Validates and commits the draft as an `i32` within `range` and aligned to `step`.
+    pub fn commit_i32(
+        &mut self,
+        value: &mut i32,
+        range: RangeInclusive<i32>,
+        step: i32,
+    ) -> Result<bool, NumberValidationError> {
+        let mut cur = i64::from(*value);
+        let min = i64::from(*range.start());
+        let max = i64::from(*range.end());
+        let step = i64::from(step.max(0));
+        let changed = self.commit_scaled(&mut cur, min, max, step, 0)?;
+        if changed {
+            let next = i32::try_from(cur).map_err(|_| {
+                let err = NumberValidationError::OutOfRange;
+                self.last_error = Some(err);
+                err
+            })?;
+            *value = next;
+        }
+        Ok(changed)
+    }
+}
+
+fn parse_scaled_i64(input: &str, decimals: u8) -> Result<i64, NumberValidationError> {
+    if input.is_empty() || input == "-" || input == "." || input == "-." {
+        return Err(NumberValidationError::Incomplete);
+    }
+    let bytes = input.as_bytes();
+    let (neg, mut idx) = if bytes[0] == b'-' {
+        (true, 1)
+    } else {
+        (false, 0)
+    };
+    let mut int_digits = 0usize;
+    let mut frac_digits = 0u8;
+    let mut seen_dot = false;
+    let mut acc: i64 = 0;
+    let mut has_any_digit = false;
+
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        idx += 1;
+        match b {
+            b'0'..=b'9' => {
+                has_any_digit = true;
+                let digit = i64::from(b - b'0');
+                if seen_dot {
+                    if frac_digits >= decimals {
+                        return Err(NumberValidationError::TooManyDecimals);
+                    }
+                    frac_digits += 1;
+                } else {
+                    int_digits += 1;
+                }
+                acc = acc
+                    .checked_mul(10)
+                    .and_then(|v| v.checked_add(digit))
+                    .ok_or(NumberValidationError::InvalidFormat)?;
+            }
+            b'.' => {
+                if seen_dot {
+                    return Err(NumberValidationError::InvalidFormat);
+                }
+                seen_dot = true;
+            }
+            _ => return Err(NumberValidationError::InvalidFormat),
+        }
+    }
+
+    if !has_any_digit || (int_digits == 0 && !seen_dot) {
+        return Err(NumberValidationError::Incomplete);
+    }
+
+    while frac_digits < decimals {
+        acc = acc
+            .checked_mul(10)
+            .ok_or(NumberValidationError::InvalidFormat)?;
+        frac_digits += 1;
+    }
+
+    if neg {
+        acc = acc
+            .checked_neg()
+            .ok_or(NumberValidationError::InvalidFormat)?;
+    }
+    Ok(acc)
+}
+
 /// Result returned by [`Ui::dialog`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -3424,6 +3682,74 @@ impl<'a, C: Canvas + ?Sized> Ui<'a, C> {
         }
     }
 
+    /// Stepper number input (`[-] 42 [+]`) backed by a staged [`NumberInputDraft`].
+    ///
+    /// While `draft.is_editing()` is true, the staged text (including temporary `"-"` or `"."`)
+    /// is displayed without mutating `*value`. Stepper clicks cancel any active draft.
+    pub fn number_input_staged<const N: usize>(
+        &mut self,
+        value: &mut i32,
+        range: RangeInclusive<i32>,
+        step: i32,
+        draft: &mut NumberInputDraft<N>,
+    ) -> Response {
+        let min = *range.start();
+        let max = *range.end();
+        let step = step.max(1);
+        *value = (*value).clamp(min, max);
+
+        let mut changed = false;
+        let mut any_clicked = false;
+        let mut any_focused = false;
+        let outer = self.row(Style::row().gap(2).h(13).w(66), |ui| {
+            let dec = ui.button("-", Style::new().w(15).h(13));
+            let mut num = FixedText::<16>::new();
+            if draft.is_editing() {
+                num.push_str(draft.as_str());
+            } else {
+                num.push_i32(*value);
+            }
+            let border = if draft.last_error().is_some() {
+                ui.theme.danger
+            } else if draft.is_editing() {
+                ui.theme.accent
+            } else {
+                ui.theme.border
+            };
+            ui.label_with(
+                num.as_str(),
+                Style::new()
+                    .w(32)
+                    .h(13)
+                    .px(3)
+                    .py(3)
+                    .bg(ui.theme.surface)
+                    .border(border),
+            );
+            let inc = ui.button("+", Style::new().w(15).h(13));
+            if dec.clicked() && *value > min {
+                draft.cancel();
+                *value = (*value - step).max(min);
+                changed = true;
+            }
+            if inc.clicked() && *value < max {
+                draft.cancel();
+                *value = (*value + step).min(max);
+                changed = true;
+            }
+            any_clicked = dec.clicked() || inc.clicked();
+            any_focused = dec.focused() || inc.focused();
+        });
+
+        Response {
+            rect: outer,
+            clicked: any_clicked,
+            changed,
+            focused: any_focused,
+            hovered: false,
+        }
+    }
+
     /// Compact 8-phase animated activity indicator (matches `cpui::Spinner`).
     ///
     /// When the attached [`AnimContext`] reports `reduced_motion() == true`, renders a static
@@ -4999,6 +5325,22 @@ mod slider_tick_tests {
             assert!(pair[0].x < pair[1].x, "columns must be strictly increasing");
         }
     }
+}
+
+#[cfg(test)]
+mod number_input_draft_tests {
+    use super::{NumberInputDraft, NumberValidationError};
+
+    fn type_str<const N: usize>(draft: &mut NumberInputDraft<N>, s: &str) {
+        for ch in s.chars() {
+            assert!(draft.push_char(ch), "expected '{ch}' to be accepted");
+        }
+    }
+}
+
+#[cfg(test)]
+mod slider_tip_tests {
+    use super::*;
 
     #[test]
     fn tip_clamps_to_left_and_right_bounds() {
@@ -5957,5 +6299,117 @@ mod dialog_layout_tests {
         };
         assert_eq!(act, DialogAction::Confirmed);
         assert!(!open);
+    }
+}
+
+#[cfg(test)]
+mod number_input_tests {
+    use super::{NumberInputDraft, NumberValidationError};
+
+    fn type_str<const N: usize>(draft: &mut NumberInputDraft<N>, s: &str) {
+        for ch in s.chars() {
+            assert!(draft.push_char(ch), "expected '{ch}' to be accepted");
+        }
+    }
+
+    #[test]
+    fn allows_temporary_sign_and_decimal_point() {
+        let mut value = 420i64; // 4.20
+        let mut draft: NumberInputDraft = NumberInputDraft::new();
+
+        draft.push_char('-');
+        assert!(draft.is_editing());
+        assert_eq!(draft.as_str(), "-");
+        assert_eq!(
+            draft.commit_scaled(&mut value, -1000, 1000, 5, 2),
+            Err(NumberValidationError::Incomplete)
+        );
+        assert_eq!(value, 420);
+
+        draft.clear();
+        draft.push_char('.');
+        assert_eq!(
+            draft.commit_scaled(&mut value, -1000, 1000, 5, 2),
+            Err(NumberValidationError::Incomplete)
+        );
+        assert_eq!(value, 420);
+
+        draft.clear();
+        type_str(&mut draft, "-.");
+        assert_eq!(
+            draft.commit_scaled(&mut value, -1000, 1000, 5, 2),
+            Err(NumberValidationError::Incomplete)
+        );
+        assert_eq!(value, 420);
+    }
+
+    #[test]
+    fn validates_negative_decimal_precision_range_and_step() {
+        let mut value = 0i64;
+        let mut draft: NumberInputDraft = NumberInputDraft::new();
+
+        // Too many decimal digits.
+        type_str(&mut draft, "1.234");
+        assert_eq!(
+            draft.commit_scaled(&mut value, -1000, 1000, 5, 2),
+            Err(NumberValidationError::TooManyDecimals)
+        );
+        assert_eq!(value, 0);
+
+        // Out of range.
+        draft.clear();
+        type_str(&mut draft, "12.00");
+        assert_eq!(
+            draft.commit_scaled(&mut value, -1000, 1000, 5, 2),
+            Err(NumberValidationError::OutOfRange)
+        );
+        assert_eq!(value, 0);
+
+        // Step mismatch (step = 0.05 -> 5).
+        draft.clear();
+        type_str(&mut draft, "-1.23");
+        assert_eq!(
+            draft.commit_scaled(&mut value, -1000, 1000, 5, 2),
+            Err(NumberValidationError::InvalidStep)
+        );
+        assert_eq!(value, 0);
+
+        // Valid negative decimal aligned to step emits a single change.
+        draft.clear();
+        type_str(&mut draft, "-1.25");
+        assert_eq!(draft.commit_scaled(&mut value, -1000, 1000, 5, 2), Ok(true));
+        assert_eq!(value, -125);
+        assert!(!draft.is_editing());
+        assert_eq!(draft.last_error(), None);
+
+        // Committing the same value again reports unchanged (Ok(false)).
+        type_str(&mut draft, "-1.25");
+        assert_eq!(draft.commit_scaled(&mut value, -1000, 1000, 5, 2), Ok(false));
+        assert_eq!(value, -125);
+    }
+
+    #[test]
+    fn backspace_clear_and_cancel_preserve_value() {
+        let mut value = 10i32;
+        let mut draft: NumberInputDraft = NumberInputDraft::new();
+
+        type_str(&mut draft, "25");
+        assert!(draft.backspace());
+        assert_eq!(draft.as_str(), "2");
+        assert!(draft.backspace());
+        assert_eq!(draft.as_str(), "");
+        assert!(!draft.backspace());
+        assert_eq!(
+            draft.commit_i32(&mut value, 0..=100, 5),
+            Err(NumberValidationError::Incomplete)
+        );
+        assert_eq!(value, 10);
+
+        type_str(&mut draft, "99");
+        draft.cancel();
+        assert!(!draft.is_editing());
+        assert_eq!(draft.as_str(), "");
+        assert_eq!(draft.last_error(), None);
+        assert_eq!(value, 10);
     }
 }
