@@ -6696,6 +6696,9 @@ impl<'a> TreeNav<'a> {
             return self.focus;
         }
         self.set_focus(branch)
+    }
+}
+
 /// A single section in a grouped virtual list with a sticky/pushed header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -6807,7 +6810,6 @@ pub fn compute_sticky_headers(
 
 #[cfg(test)]
 mod description_list_tests {
-mod sticky_header_tests {
     use super::*;
     use crate::pixel::Rgb565;
     use crate::surface::StripBuffer;
@@ -7338,6 +7340,16 @@ mod dry_layout_tests {
         assert!(form_value);
         assert_eq!(ui.canvas.draws, 0);
         assert_eq!(anim.ticks, 0);
+    }
+}
+
+#[cfg(test)]
+mod sticky_header_tests {
+    use super::*;
+    use crate::pixel::Rgb565;
+    use crate::surface::StripBuffer;
+
+    #[test]
     fn sticky_header_short_group_and_empty_groups() {
         let sections = [
             ListSection {
