@@ -1,4 +1,5 @@
 mod check;
+mod components;
 mod project;
 mod terminal;
 
@@ -91,6 +92,17 @@ enum Action {
         /// 图标规格列表，格式 `<IconName>:<Size>`（例如 `Bluetooth:18 ChevronUp:16`）
         #[arg(required = true)]
         specs: Vec<String>,
+    },
+    /// 展开带类型参数的声明式组件模板并检查参数、递归、局部键与 MAX_UI_NODES 上限
+    Expand {
+        /// 输入 JSON 文件路径
+        input: PathBuf,
+        /// 输出 JSON 文件路径（省略时打印到标准输出）
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// 节点上限（默认 mio_embedded::MAX_UI_NODES）
+        #[arg(long, default_value_t = mio_embedded::MAX_UI_NODES)]
+        max_nodes: usize,
     },
 }
 
@@ -828,7 +840,34 @@ fn run_cli() -> Result<()> {
             gamma,
             specs,
         } => run_bake_icons(out, ss, gamma, specs),
+        Action::Expand {
+            input,
+            out,
+            max_nodes,
+        } => run_expand(input, out, max_nodes),
     }
+}
+
+fn run_expand(input: PathBuf, out: Option<PathBuf>, max_nodes: usize) -> Result<()> {
+    let raw = fs::read_to_string(&input)
+        .with_context(|| format!("读取组件模板失败：{}", input.display()))?;
+    let doc: components::UiDocument = serde_json::from_str(&raw)
+        .with_context(|| format!("解析组件模板 JSON 失败：{}", input.display()))?;
+    let result = components::expand_document(&doc, max_nodes)?;
+    let encoded = serde_json::to_string_pretty(&result)?;
+    if let Some(out_path) = out {
+        fs::write(&out_path, encoded)
+            .with_context(|| format!("写入展开结果失败：{}", out_path.display()))?;
+        println!(
+            "expanded {} node(s) (limit {}) into {}",
+            result.estimated_nodes,
+            result.max_nodes,
+            out_path.display()
+        );
+    } else {
+        println!("{encoded}");
+    }
+    Ok(())
 }
 
 fn main() -> ExitCode {
