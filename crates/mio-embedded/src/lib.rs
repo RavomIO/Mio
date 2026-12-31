@@ -52,7 +52,8 @@ pub use motion::{
 };
 pub use pal::{
     AgentContext, AgentState, Clock, EmbeddedPal, FrameInput, GestureDirection, GestureKind,
-    InputSource, InputTracker, MergedInput, NullInput, Pal, PalError, PalEvent, VoiceIntent,
+    InputSource, InputTracker, MergedInput, MergedInputPolicy, NullInput, Pal, PalError, PalEvent,
+    VoiceIntent,
 };
 pub use pixel::{Color, Mono1, Pixel, Rgb565, Xrgb8888};
 pub use render::{DisplaySink, FrameStats, MonoPageSink, render_mono_pages, render_strips};

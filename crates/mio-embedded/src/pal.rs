@@ -527,20 +527,53 @@ impl InputSource for NullInput {
     }
 }
 
+/// Polling policy for [`MergedInput`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MergedInputPolicy {
+    /// Always polls `primary` before `secondary` (default, backward-compatible).
+    #[default]
+    PrimaryFirst,
+    /// Alternates preferred source after each delivered event to prevent starvation.
+    RoundRobin,
+    /// Polls `primary` at most `max_consecutive` times in a row before checking `secondary`.
+    /// A value of `0` is treated as `1`.
+    PrimaryQuota(u8),
+}
+
 /// Zero-allocation [`InputSource`] multiplexer combining two decoupled input sources
 /// (e.g. physical GPIO keypad + voice/NPU semantic event source).
 ///
-/// Polls `primary` first; when empty, polls `secondary`.
+/// Defaults to [`MergedInputPolicy::PrimaryFirst`], polling `primary` before `secondary`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MergedInput<A, B> {
     primary: A,
     secondary: B,
+    policy: MergedInputPolicy,
+    prefer_secondary: bool,
+    primary_streak: u8,
 }
 
 impl<A, B> MergedInput<A, B> {
     /// Creates a composite input source polling `primary` before `secondary`.
     pub const fn new(primary: A, secondary: B) -> Self {
-        Self { primary, secondary }
+        Self::with_policy(primary, secondary, MergedInputPolicy::PrimaryFirst)
+    }
+
+    /// Creates a composite input source with an explicit polling [`MergedInputPolicy`].
+    pub const fn with_policy(primary: A, secondary: B, policy: MergedInputPolicy) -> Self {
+        Self {
+            primary,
+            secondary,
+            policy,
+            prefer_secondary: false,
+            primary_streak: 0,
+        }
+    }
+
+    /// Returns the active polling policy.
+    #[inline]
+    pub const fn policy(&self) -> MergedInputPolicy {
+        self.policy
     }
 
     /// Borrows `(primary, secondary)`.
@@ -571,9 +604,58 @@ where
 
     #[inline]
     fn poll_event(&mut self) -> Result<Option<PalEvent>, Self::Error> {
-        if let Some(ev) = self.primary.poll_event()? {
-            return Ok(Some(ev));
+        match self.policy {
+            MergedInputPolicy::PrimaryFirst => {
+                if let Some(ev) = self.primary.poll_event()? {
+                    return Ok(Some(ev));
+                }
+                self.secondary.poll_event()
+            }
+            MergedInputPolicy::RoundRobin => {
+                if self.prefer_secondary {
+                    if let Some(ev) = self.secondary.poll_event()? {
+                        self.prefer_secondary = false;
+                        return Ok(Some(ev));
+                    }
+                    if let Some(ev) = self.primary.poll_event()? {
+                        self.prefer_secondary = true;
+                        return Ok(Some(ev));
+                    }
+                    Ok(None)
+                } else {
+                    if let Some(ev) = self.primary.poll_event()? {
+                        self.prefer_secondary = true;
+                        return Ok(Some(ev));
+                    }
+                    if let Some(ev) = self.secondary.poll_event()? {
+                        self.prefer_secondary = false;
+                        return Ok(Some(ev));
+                    }
+                    Ok(None)
+                }
+            }
+            MergedInputPolicy::PrimaryQuota(limit) => {
+                let quota = limit.max(1);
+                if self.primary_streak >= quota {
+                    if let Some(ev) = self.secondary.poll_event()? {
+                        self.primary_streak = 0;
+                        return Ok(Some(ev));
+                    }
+                    if let Some(ev) = self.primary.poll_event()? {
+                        self.primary_streak = quota;
+                        return Ok(Some(ev));
+                    }
+                    self.primary_streak = 0;
+                    Ok(None)
+                } else {
+                    if let Some(ev) = self.primary.poll_event()? {
+                        self.primary_streak = self.primary_streak.saturating_add(1);
+                        return Ok(Some(ev));
+                    }
+                    self.primary_streak = 0;
+                    self.secondary.poll_event()
+                }
+            }
         }
-        self.secondary.poll_event()
     }
 }
