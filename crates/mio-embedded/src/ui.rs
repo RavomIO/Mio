@@ -6130,6 +6130,272 @@ mod select_menu_tests {
     }
 }
 
+/// Row descriptor borrowed by [`TreeNav`] without copying the full tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct TreeRow {
+    /// Parent row index, or `None` for root rows.
+    pub parent: Option<usize>,
+    /// Depth level in the hierarchy (0 for root rows).
+    pub depth: u16,
+    /// Whether this row is a branch that can have children.
+    pub has_children: bool,
+    /// Whether this branch row is currently expanded.
+    pub expanded: bool,
+}
+
+/// Error returned when a borrowed row table exceeds [`TreeNav`] limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum TreeNavError {
+    /// Row count exceeds the configured capacity limit.
+    CapacityExceeded { len: usize, max: usize },
+    /// Row ancestor chain exceeds the maximum supported depth or contains a cycle/bad parent.
+    DepthExceeded { row: usize, max_depth: usize },
+}
+
+/// Keyboard navigation command handled by [`TreeNav`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum TreeNavKey {
+    Up,
+    Down,
+    Left,
+    Right,
+    Home,
+    End,
+}
+
+/// Action returned by [`TreeNav::handle_key`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum TreeNavAction {
+    /// No state change.
+    None,
+    /// Focus moved to the given visible row index.
+    Focus(usize),
+    /// Caller should expand the given branch row index.
+    Expand(usize),
+    /// Caller should collapse the given branch row index.
+    Collapse(usize),
+}
+
+/// Zero-heap keyboard controller for [`Ui::tree_item`].
+///
+/// Borrows the caller's `&[TreeRow]` table directly without allocating or
+/// copying the tree, ensuring focus always stays on a visible row.
+#[derive(Debug, Clone, Copy)]
+pub struct TreeNav<'a> {
+    rows: &'a [TreeRow],
+    focus: usize,
+    max_depth: usize,
+}
+
+impl<'a> TreeNav<'a> {
+    /// Default maximum supported nesting depth.
+    pub const DEFAULT_MAX_DEPTH: usize = 32;
+
+    /// Extra memory overhead per row descriptor in bytes.
+    pub const RECORD_BYTES: usize = core::mem::size_of::<TreeRow>();
+
+    /// Creates a new controller borrowing `rows`, validating capacity and depth limits.
+    pub fn new(
+        rows: &'a [TreeRow],
+        max_rows: usize,
+        max_depth: usize,
+    ) -> Result<Self, TreeNavError> {
+        if rows.len() > max_rows {
+            return Err(TreeNavError::CapacityExceeded {
+                len: rows.len(),
+                max: max_rows,
+            });
+        }
+        for (idx, row) in rows.iter().enumerate() {
+            let mut cur = row.parent;
+            let mut depth = 0usize;
+            while let Some(p) = cur {
+                depth += 1;
+                if depth > max_depth || p >= rows.len() {
+                    return Err(TreeNavError::DepthExceeded {
+                        row: idx,
+                        max_depth,
+                    });
+                }
+                cur = rows[p].parent;
+            }
+        }
+        let mut nav = Self {
+            rows,
+            focus: 0,
+            max_depth,
+        };
+        if let Some(first) = nav.first_visible() {
+            nav.focus = first;
+        }
+        Ok(nav)
+    }
+
+    /// Returns the currently focused row index.
+    #[inline]
+    pub fn focus(&self) -> usize {
+        self.focus
+    }
+
+    /// Returns the extra record size in bytes per row.
+    #[inline]
+    pub const fn extra_bytes_per_row() -> usize {
+        Self::RECORD_BYTES
+    }
+
+    /// Returns `true` if `row` is in bounds and all of its ancestors are expanded.
+    pub fn is_visible(&self, row: usize) -> bool {
+        if row >= self.rows.len() {
+            return false;
+        }
+        let mut cur = self.rows[row].parent;
+        let mut steps = 0usize;
+        while let Some(p) = cur {
+            steps += 1;
+            if steps > self.max_depth || p >= self.rows.len() || !self.rows[p].expanded {
+                return false;
+            }
+            cur = self.rows[p].parent;
+        }
+        true
+    }
+
+    /// Moves focus to `row` if visible, or promotes it to the nearest visible ancestor.
+    pub fn set_focus(&mut self, row: usize) -> usize {
+        if self.rows.is_empty() {
+            self.focus = 0;
+            return 0;
+        }
+        let mut cur = row.min(self.rows.len() - 1);
+        let mut steps = 0usize;
+        while !self.is_visible(cur) && steps <= self.max_depth {
+            if let Some(p) = self.rows[cur].parent {
+                cur = p;
+                steps += 1;
+            } else {
+                break;
+            }
+        }
+        if !self.is_visible(cur) {
+            cur = self.first_visible().unwrap_or(0);
+        }
+        self.focus = cur;
+        cur
+    }
+
+    /// Returns the first visible row index, if any.
+    pub fn first_visible(&self) -> Option<usize> {
+        (0..self.rows.len()).find(|&i| self.is_visible(i))
+    }
+
+    /// Returns the last visible row index, if any.
+    pub fn last_visible(&self) -> Option<usize> {
+        (0..self.rows.len()).rev().find(|&i| self.is_visible(i))
+    }
+
+    /// Returns the next visible row index after `from`.
+    pub fn next_visible(&self, from: usize) -> Option<usize> {
+        let start = from.saturating_add(1);
+        (start..self.rows.len()).find(|&i| self.is_visible(i))
+    }
+
+    /// Returns the previous visible row index before `from`.
+    pub fn prev_visible(&self, from: usize) -> Option<usize> {
+        (0..from.min(self.rows.len()))
+            .rev()
+            .find(|&i| self.is_visible(i))
+    }
+
+    /// Counts the total number of currently visible rows.
+    pub fn visible_count(&self) -> usize {
+        (0..self.rows.len()).filter(|&i| self.is_visible(i)).count()
+    }
+
+    /// Handles a keyboard navigation command on the currently focused row.
+    pub fn handle_key(&mut self, key: TreeNavKey) -> TreeNavAction {
+        if self.rows.is_empty() {
+            return TreeNavAction::None;
+        }
+        if !self.is_visible(self.focus) {
+            self.set_focus(self.focus);
+        }
+        match key {
+            TreeNavKey::Up => {
+                if let Some(prev) = self.prev_visible(self.focus) {
+                    self.focus = prev;
+                    TreeNavAction::Focus(prev)
+                } else {
+                    TreeNavAction::None
+                }
+            }
+            TreeNavKey::Down => {
+                if let Some(next) = self.next_visible(self.focus) {
+                    self.focus = next;
+                    TreeNavAction::Focus(next)
+                } else {
+                    TreeNavAction::None
+                }
+            }
+            TreeNavKey::Home => {
+                if let Some(first) = self.first_visible() {
+                    self.focus = first;
+                    TreeNavAction::Focus(first)
+                } else {
+                    TreeNavAction::None
+                }
+            }
+            TreeNavKey::End => {
+                if let Some(last) = self.last_visible() {
+                    self.focus = last;
+                    TreeNavAction::Focus(last)
+                } else {
+                    TreeNavAction::None
+                }
+            }
+            TreeNavKey::Right => {
+                let cur = self.rows[self.focus];
+                if cur.has_children && !cur.expanded {
+                    TreeNavAction::Expand(self.focus)
+                } else if cur.has_children && cur.expanded {
+                    if let Some(child) = ((self.focus + 1)..self.rows.len())
+                        .find(|&i| self.rows[i].parent == Some(self.focus) && self.is_visible(i))
+                    {
+                        self.focus = child;
+                        TreeNavAction::Focus(child)
+                    } else {
+                        TreeNavAction::None
+                    }
+                } else {
+                    TreeNavAction::None
+                }
+            }
+            TreeNavKey::Left => {
+                let cur = self.rows[self.focus];
+                if cur.has_children && cur.expanded {
+                    TreeNavAction::Collapse(self.focus)
+                } else if let Some(parent) = cur.parent {
+                    self.focus = parent;
+                    TreeNavAction::Focus(parent)
+                } else {
+                    TreeNavAction::None
+                }
+            }
+        }
+    }
+
+    /// Ensures focus remains visible after collapsing an ancestor branch.
+    pub fn on_branch_collapsed(&mut self, branch: usize) -> usize {
+        if self.is_visible(self.focus) {
+            return self.focus;
+        }
+        self.set_focus(branch)
+    }
+}
+
 #[cfg(test)]
 mod description_list_tests {
     use super::*;
@@ -6411,5 +6677,85 @@ mod number_input_tests {
         assert_eq!(draft.as_str(), "");
         assert_eq!(draft.last_error(), None);
         assert_eq!(value, 10);
+    }
+}
+
+#[cfg(test)]
+mod tree_nav_tests {
+    use super::*;
+
+    fn row(parent: Option<usize>, depth: u16, has_children: bool, expanded: bool) -> TreeRow {
+        TreeRow {
+            parent,
+            depth,
+            has_children,
+            expanded,
+        }
+    }
+
+    #[test]
+    fn tree_nav_expand_enter_skip_hidden_and_home_end() {
+        let mut rows = [
+            row(None, 0, true, false),   // 0: src (collapsed)
+            row(Some(0), 1, true, true), // 1: ui (hidden because 0 collapsed)
+            row(Some(1), 2, false, false), // 2: tree.rs
+            row(None, 0, false, false),  // 3: Cargo.toml
+        ];
+
+        let mut nav = TreeNav::new(&rows, 16, 8).unwrap();
+        assert_eq!(nav.focus(), 0);
+        assert_eq!(nav.visible_count(), 2);
+        // Down skips hidden subtree (1, 2) and lands on 3.
+        assert_eq!(nav.handle_key(TreeNavKey::Down), TreeNavAction::Focus(3));
+        assert_eq!(nav.handle_key(TreeNavKey::Home), TreeNavAction::Focus(0));
+        // Right on collapsed branch requests Expand.
+        assert_eq!(nav.handle_key(TreeNavKey::Right), TreeNavAction::Expand(0));
+
+        rows[0].expanded = true;
+        let mut nav = TreeNav::new(&rows, 16, 8).unwrap();
+        assert_eq!(nav.visible_count(), 4);
+        assert_eq!(nav.handle_key(TreeNavKey::Right), TreeNavAction::Focus(1));
+        assert_eq!(nav.handle_key(TreeNavKey::Right), TreeNavAction::Focus(2));
+        assert_eq!(nav.handle_key(TreeNavKey::End), TreeNavAction::Focus(3));
+        assert_eq!(nav.handle_key(TreeNavKey::Up), TreeNavAction::Focus(2));
+        assert!(nav.is_visible(nav.focus()));
+    }
+
+    #[test]
+    fn tree_nav_collapse_ancestor_keeps_focus_visible() {
+        let mut rows = [
+            row(None, 0, true, true),
+            row(Some(0), 1, true, true),
+            row(Some(1), 2, false, false),
+        ];
+        // Collapse root (0) while focus was on deep leaf (2).
+        rows[0].expanded = false;
+        let mut nav = TreeNav::new(&rows, 16, 8).unwrap();
+        nav.focus = 2;
+        let new_focus = nav.on_branch_collapsed(0);
+        assert_eq!(new_focus, 0);
+        assert!(nav.is_visible(new_focus));
+    }
+
+    #[test]
+    fn tree_nav_reports_capacity_depth_and_record_size() {
+        let rows = [
+            row(None, 0, true, true),
+            row(Some(0), 1, true, true),
+            row(Some(1), 2, true, true),
+            row(Some(2), 3, false, false),
+        ];
+        assert_eq!(
+            TreeNav::new(&rows, 2, 8).unwrap_err(),
+            TreeNavError::CapacityExceeded { len: 4, max: 2 }
+        );
+        assert_eq!(
+            TreeNav::new(&rows, 16, 2).unwrap_err(),
+            TreeNavError::DepthExceeded {
+                row: 3,
+                max_depth: 2
+            }
+        );
+        assert!(TreeNav::extra_bytes_per_row() > 0);
     }
 }
