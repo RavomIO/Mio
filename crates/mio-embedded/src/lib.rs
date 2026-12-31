@@ -102,9 +102,9 @@ pub use surface::{
     Canvas, ClippedCanvas, MonoBitOrder, MonoPageBuffer, MonoPolarity, MonoRowBuffer, StripBuffer,
 };
 pub use text::{
-    DigitAlign, FixedText, STYLE_SPAN_FORMAT_VERSION, StyleSpan, StyleSpanError, StyleSpanTable,
-    TabularDigits, align_style_spans, align_to_cluster_start, collect_cluster_starts,
-    is_cluster_continuation,
+    DigitAlign, EditRejectReason, FixedText, NewlinePolicy, STYLE_SPAN_FORMAT_VERSION,
+    SingleLineEditor, StyleSpan, StyleSpanError, StyleSpanTable, TabularDigits, TextSelection,
+    align_style_spans, align_to_cluster_start, collect_cluster_starts, is_cluster_continuation,
 };
 
 pub use tier::{
