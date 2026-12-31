@@ -62,6 +62,18 @@ impl<C: Canvas + ?Sized> Canvas for DynCanvasWrap<'_, C> {
     }
 }
 
+/// Unicode soft hyphen (`U+00AD`): invisible break opportunity that renders `'-'` only when broken.
+pub const SOFT_HYPHEN: char = '\u{00AD}';
+
+/// Unicode zero-width space (`U+200B`): invisible break opportunity with zero advance.
+pub const ZERO_WIDTH_SPACE: char = '\u{200B}';
+
+/// Returns `true` for invisible line-break hint characters (`U+00AD`, `U+200B`).
+#[inline]
+pub const fn is_zero_width_break_hint(ch: char) -> bool {
+    ch == SOFT_HYPHEN || ch == ZERO_WIDTH_SPACE
+}
+
 /// Object-safe `#![no_std]` proportional, multi-size, anti-aliased & CJK-capable font interface.
 ///
 /// Implemented by both [`Font5x7`] (`7px` 1-bpp ASCII) and [`PackedFont`] (`1/2/4/8 bpp` CJK & multi-size).
@@ -114,6 +126,9 @@ pub trait TextFont: Sync {
         for ch in text.chars() {
             if ch == '\n' {
                 break;
+            }
+            if is_zero_width_break_hint(ch) {
+                continue;
             }
             if let Some(p) = prev {
                 w += self.kern_pair(p, ch);
@@ -544,6 +559,15 @@ const KINSOKU_LOOKBACK: usize = 4;
 /// ideographs / fullwidth punctuation, and falls back to character-level breaking if a single
 /// unspaced token exceeds `max_width`.
 ///
+/// A single wrapped line produced by [`WrappedLineIter::next_line`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WrappedLine<'a> {
+    /// UTF-8 slice for this line (excluding any consumed break delimiter).
+    pub text: &'a str,
+    /// `true` when this line broke at a soft hyphen (`U+00AD`) and should render a trailing `'-'`.
+    pub trailing_hyphen: bool,
+}
+
 /// Optionally enables bounded CJK punctuation line-start/line-end (避头尾 / kinsoku) rules via
 /// [`WrappedLineIter::with_kinsoku`].
 pub struct WrappedLineIter<'a> {
@@ -616,12 +640,9 @@ impl<'a> WrappedLineIter<'a> {
         // to guarantee strict forward progress.
         (end_b, next_b)
     }
-}
 
-impl<'a> Iterator for WrappedLineIter<'a> {
-    type Item = &'a str;
-
-    fn next(&mut self) -> Option<Self::Item> {
+    /// Returns the next wrapped line along with whether it ended at a soft hyphen (`U+00AD`).
+    pub fn next_line(&mut self) -> Option<WrappedLine<'a>> {
         if self.done {
             return None;
         }
@@ -632,9 +653,10 @@ impl<'a> Iterator for WrappedLineIter<'a> {
 
         let mut width = 0i32;
         let mut prev: Option<char> = None;
-        let mut last_break_end: Option<(usize, usize)> = None;
+        let mut has_visible = false;
+        let mut last_break_end: Option<(usize, usize, bool)> = None;
 
-        for (chars_in_line, (byte_idx, ch)) in self.rem.char_indices().enumerate() {
+        for (byte_idx, ch) in self.rem.char_indices() {
             let ch_len = ch.len_utf8();
             if ch == '\n' {
                 let line = &self.rem[..byte_idx];
@@ -642,51 +664,83 @@ impl<'a> Iterator for WrappedLineIter<'a> {
                 if self.rem.is_empty() {
                     self.done = true;
                 }
-                return Some(line);
+                return Some(WrappedLine {
+                    text: line,
+                    trailing_hyphen: false,
+                });
+            }
+
+            if is_zero_width_break_hint(ch) {
+                if has_visible {
+                    last_break_end = Some((byte_idx, byte_idx + ch_len, ch == SOFT_HYPHEN));
+                }
+                continue;
             }
 
             let kern = prev.map(|p| self.font.kern_pair(p, ch)).unwrap_or(0);
             let adv = self.font.char_advance(ch) + kern;
-            if chars_in_line > 0 && width + adv > self.max_width {
+            if has_visible && width + adv > self.max_width {
                 if ch == ' ' || ch == '\t' {
                     let line = &self.rem[..byte_idx];
                     self.rem = self.rem[byte_idx + ch_len..].trim_start_matches(' ');
                     if self.rem.is_empty() {
                         self.done = true;
                     }
-                    return Some(line);
+                    return Some(WrappedLine {
+                        text: line,
+                        trailing_hyphen: false,
+                    });
                 }
-                if let Some((end_b, next_b)) = last_break_end {
+                if let Some((end_b, next_b, trailing_hyphen)) = last_break_end {
                     let (end_b, next_b) = self.apply_kinsoku(end_b, next_b);
                     let line = &self.rem[..end_b];
                     self.rem = &self.rem[next_b..];
                     if self.rem.is_empty() {
                         self.done = true;
                     }
-                    return Some(line);
+                    return Some(WrappedLine {
+                        text: line,
+                        trailing_hyphen,
+                    });
                 }
                 // Single token wider than max_width: break at current char boundary
                 let (end_b, next_b) = self.apply_kinsoku(byte_idx, byte_idx);
                 let line = &self.rem[..end_b];
                 self.rem = &self.rem[next_b..];
-                return Some(line);
+                return Some(WrappedLine {
+                    text: line,
+                    trailing_hyphen: false,
+                });
             }
 
             width += adv;
             prev = Some(ch);
+            has_visible = true;
 
             if ch == ' ' || ch == '\t' {
-                last_break_end = Some((byte_idx, byte_idx + ch_len));
+                last_break_end = Some((byte_idx, byte_idx + ch_len, false));
             } else if is_cjk_breakable(ch) {
                 let after = byte_idx + ch_len;
-                last_break_end = Some((after, after));
+                last_break_end = Some((after, after, false));
             }
         }
 
         let line = self.rem;
         self.rem = "";
         self.done = true;
-        Some(line)
+        Some(WrappedLine {
+            text: line,
+            trailing_hyphen: false,
+        })
+    }
+}
+
+impl<'a> Iterator for WrappedLineIter<'a> {
+    type Item = &'a str;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next_line().map(|line| line.text)
     }
 }
 
@@ -698,8 +752,12 @@ pub fn measure_text_wrapped(font: &dyn TextFont, text: &str, max_width: i32) -> 
     }
     let mut widest = 0i32;
     let mut lines = 0i32;
-    for line in WrappedLineIter::new(font, text, max_width) {
-        let (w, _) = font.measure_line(line);
+    let mut iter = WrappedLineIter::new(font, text, max_width);
+    while let Some(line) = iter.next_line() {
+        let (mut w, _) = font.measure_line(line.text);
+        if line.trailing_hyphen {
+            w += font.char_advance('-');
+        }
         if w > widest {
             widest = w;
         }
@@ -723,15 +781,24 @@ pub fn draw_text_wrapped<C: Canvas + ?Sized>(
     let mut cur_y = y;
     let mut widest = 0i32;
     let mut wrap = DynCanvasWrap(canvas);
+    let mut iter = WrappedLineIter::new(font, text, max_width);
 
-    for line in WrappedLineIter::new(font, text, max_width) {
+    while let Some(line) = iter.next_line() {
         if cur_y + lh > clip.y0 && cur_y < clip.y1 {
-            let r = font.draw_line_dyn(&mut wrap, x, cur_y, line, fg, None);
-            if r.width() > widest {
-                widest = r.width();
+            let r = font.draw_line_dyn(&mut wrap, x, cur_y, line.text, fg, None);
+            let mut line_w = r.width();
+            if line.trailing_hyphen {
+                let hr = font.draw_line_dyn(&mut wrap, x + line_w, cur_y, "-", fg, None);
+                line_w += hr.width();
+            }
+            if line_w > widest {
+                widest = line_w;
             }
         } else {
-            let (w, _) = font.measure_line(line);
+            let (mut w, _) = font.measure_line(line.text);
+            if line.trailing_hyphen {
+                w += font.char_advance('-');
+            }
             if w > widest {
                 widest = w;
             }
@@ -1455,6 +1522,9 @@ impl TextFont for PackedFont {
 
     #[inline]
     fn char_advance(&self, ch: char) -> i32 {
+        if is_zero_width_break_hint(ch) {
+            return 0;
+        }
         if let Some(g) = self.lookup(ch) {
             g.advance_x as i32
         } else if ch.is_ascii() {
@@ -1511,6 +1581,9 @@ impl TextFont for PackedFont {
         for ch in text.chars() {
             if ch == '\n' {
                 break;
+            }
+            if is_zero_width_break_hint(ch) {
+                continue;
             }
             if let Some(p) = prev {
                 cursor_x += self.kern_pair(p, ch);
@@ -1576,7 +1649,10 @@ pub trait BitmapFont {
 
     /// Measures a single-line ASCII/UTF-8 string's width and height in pixels.
     fn measure_str(&self, text: &str) -> (i32, i32) {
-        let count = text.chars().count() as i32;
+        let count = text
+            .chars()
+            .filter(|&ch| !is_zero_width_break_hint(ch))
+            .count() as i32;
         if count == 0 {
             return (0, self.glyph_height());
         }
@@ -1599,6 +1675,9 @@ pub trait BitmapFont {
         let h = self.glyph_height();
         let clip = canvas.clip_rect();
         for ch in text.chars() {
+            if is_zero_width_break_hint(ch) {
+                continue;
+            }
             // Fast horizontal reject against current strip/page clip rect.
             if cursor_x + adv > clip.x0 && cursor_x < clip.x1 && y + h > clip.y0 && y < clip.y1 {
                 self.draw_char(canvas, cursor_x, y, ch, fg, bg);
@@ -1713,8 +1792,12 @@ impl TextFont for Font5x7 {
     }
 
     #[inline]
-    fn char_advance(&self, _ch: char) -> i32 {
-        6
+    fn char_advance(&self, ch: char) -> i32 {
+        if is_zero_width_break_hint(ch) {
+            0
+        } else {
+            6
+        }
     }
 
     #[inline]
@@ -3107,5 +3190,133 @@ mod ellipsis_tests {
             None,
         );
         assert!(rect.width() <= 60, "drawn width {} > 60", rect.width());
+    }
+
+    #[test]
+    fn zero_width_break_hints_keep_wide_line_width_and_wrap_cleanly() {
+        let hinted = "ab\u{00AD}cd\u{200B}ef";
+        let plain = "abcdef";
+
+        // Wide line matches text with hints stripped on both Font5x7 and PackedFont.
+        assert_eq!(
+            FONT_5X7.measure_line(hinted),
+            FONT_5X7.measure_line(plain)
+        );
+        assert_eq!(
+            FONT_CJK_15_4BPP.measure_line(hinted),
+            FONT_CJK_15_4BPP.measure_line(plain)
+        );
+        assert_eq!(
+            measure_text_wrapped(&FONT_5X7, hinted, 200),
+            measure_text_wrapped(&FONT_5X7, plain, 200)
+        );
+
+        // Narrow line breaks at soft hyphen with trailing_hyphen = true.
+        let mut it = WrappedLineIter::new(&FONT_5X7, "foo\u{00AD}bar", 24);
+        assert_eq!(
+            it.next_line(),
+            Some(WrappedLine {
+                text: "foo",
+                trailing_hyphen: true
+            })
+        );
+        assert_eq!(
+            it.next_line(),
+            Some(WrappedLine {
+                text: "bar",
+                trailing_hyphen: false
+            })
+        );
+        assert_eq!(it.next_line(), None);
+
+        // Measure includes hyphen width only when soft hyphen break is selected.
+        let (w_wrapped, h_wrapped) = measure_text_wrapped(&FONT_5X7, "foo\u{00AD}bar", 24);
+        assert_eq!(h_wrapped, 2 * TextFont::line_height(&FONT_5X7));
+        let (foo_w, _) = FONT_5X7.measure_line("foo");
+        assert_eq!(w_wrapped, foo_w + FONT_5X7.char_advance('-'));
+
+        // Zero-width space breaks without trailing hyphen.
+        let mut it_zwsp = WrappedLineIter::new(&FONT_5X7, "foo\u{200B}bar", 24);
+        assert_eq!(
+            it_zwsp.next_line(),
+            Some(WrappedLine {
+                text: "foo",
+                trailing_hyphen: false
+            })
+        );
+        assert_eq!(
+            it_zwsp.next_line(),
+            Some(WrappedLine {
+                text: "bar",
+                trailing_hyphen: false
+            })
+        );
+        assert_eq!(it_zwsp.next_line(), None);
+
+        // Consecutive hints, leading/trailing hints still make forward progress.
+        let edge = "\u{200B}\u{00AD}ab\u{200B}\u{00AD}cd\u{00AD}\u{200B}";
+        let mut edge_it = WrappedLineIter::new(&FONT_5X7, edge, 18);
+        let first = edge_it.next_line().unwrap();
+        assert_eq!(first.text, "\u{200B}\u{00AD}ab\u{200B}");
+        assert!(first.trailing_hyphen);
+        let second = edge_it.next_line().unwrap();
+        assert_eq!(second.text, "cd\u{00AD}\u{200B}");
+        assert!(!second.trailing_hyphen);
+        assert_eq!(edge_it.next_line(), None);
+        assert_eq!(
+            FONT_5X7.measure_line(first.text),
+            FONT_5X7.measure_line("ab")
+        );
+        assert_eq!(
+            FONT_5X7.measure_line(second.text),
+            FONT_5X7.measure_line("cd")
+        );
+
+        // Font without a hyphen glyph (advance 0) still wraps and terminates.
+        struct NoHyphenFont;
+        impl TextFont for NoHyphenFont {
+            fn line_height(&self) -> i32 {
+                8
+            }
+            fn ascent(&self) -> i32 {
+                7
+            }
+            fn char_advance(&self, ch: char) -> i32 {
+                if ch == '-' || is_zero_width_break_hint(ch) {
+                    0
+                } else {
+                    6
+                }
+            }
+            fn draw_line_dyn(
+                &self,
+                _canvas: &mut dyn Canvas,
+                x: i32,
+                y: i32,
+                text: &str,
+                _fg: Color,
+                _bg: Option<Color>,
+            ) -> IRect {
+                let (w, h) = self.measure_line(text);
+                IRect::new(x, y, w, h)
+            }
+        }
+        let mut nh_it = WrappedLineIter::new(&NoHyphenFont, "ab\u{00AD}cd", 18);
+        assert_eq!(
+            nh_it.next_line(),
+            Some(WrappedLine {
+                text: "ab",
+                trailing_hyphen: true
+            })
+        );
+        assert_eq!(
+            nh_it.next_line(),
+            Some(WrappedLine {
+                text: "cd",
+                trailing_hyphen: false
+            })
+        );
+        assert_eq!(nh_it.next_line(), None);
+        assert_eq!(measure_text_wrapped(&NoHyphenFont, "ab\u{00AD}cd", 18), (12, 16));
     }
 }
