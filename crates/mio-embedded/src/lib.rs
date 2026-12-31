@@ -574,3 +574,8 @@ pub mod pixel_stream;
 pub use pixel_stream::{
     StreamClip, StreamReport, StreamStatus, for_each_clipped_row, for_each_clipped_row_drain,
 };
+
+pub mod strict_canvas;
+pub use strict_canvas::{
+    DrawOpKind, OverdrawPolicy, StrictCanvas, StrictStats, StrictViolation, ViolationKind,
+};
