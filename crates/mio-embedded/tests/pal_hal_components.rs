@@ -77,6 +77,58 @@ fn fixed_text_formats_without_core_fmt_and_respects_utf8_boundaries() {
 }
 
 #[test]
+fn fixed_text_atomic_append_preserves_content_on_overflow() {
+    // Multi-byte unit exact fit vs one byte short:
+    // "-42.5°C" is 5 + 2 + 1 = 8 bytes.
+    let mut exact = FixedText::<8>::new();
+    assert!(exact.try_push_fixed_1dp_unit(-425, "°C"));
+    assert_eq!(exact.as_str(), "-42.5°C");
+    assert_eq!(exact.len(), 8);
+
+    let mut short = FixedText::<7>::new();
+    assert!(short.try_push_str("OK"));
+    assert!(!short.try_push_fixed_1dp_unit(-425, "°C"));
+    assert_eq!(short.as_str(), "OK");
+    assert_eq!(short.len(), 2);
+
+    // Exact fit for multi-byte UTF-8 unit with existing prefix:
+    // "T=" (2) + "-42.5" (5) + "°C" (3) = 10 bytes.
+    let mut exact_prefixed = FixedText::<10>::new();
+    assert!(exact_prefixed.try_push_str("T="));
+    assert!(exact_prefixed.try_push_fixed_1dp_unit(-425, "°C"));
+    assert_eq!(exact_prefixed.as_str(), "T=-42.5°C");
+    assert_eq!(exact_prefixed.len(), 10);
+
+    // One byte short leaves existing prefix intact:
+    let mut short_prefixed = FixedText::<9>::new();
+    assert!(short_prefixed.try_push_str("T="));
+    assert!(!short_prefixed.try_push_fixed_1dp_unit(-425, "°C"));
+    assert_eq!(short_prefixed.as_str(), "T=");
+    assert_eq!(short_prefixed.len(), 2);
+
+    // Negative extreme (i32::MIN = "-2147483648", 11 bytes):
+    let mut min_exact = FixedText::<11>::new();
+    assert!(min_exact.try_push_i32(i32::MIN));
+    assert_eq!(min_exact.as_str(), "-2147483648");
+
+    let mut min_short = FixedText::<10>::new();
+    assert!(min_short.try_push_str("x"));
+    assert!(!min_short.try_push_i32(i32::MIN));
+    assert_eq!(min_short.as_str(), "x");
+    assert_eq!(min_short.len(), 1);
+
+    // try_push_fixed_1dp_unit with i32::MIN ("-214748364.8" = 12 bytes + "°C" 3 bytes = 15 bytes):
+    let mut min_unit_exact = FixedText::<15>::new();
+    assert!(min_unit_exact.try_push_fixed_1dp_unit(i32::MIN, "°C"));
+    assert_eq!(min_unit_exact.as_str(), "-214748364.8°C");
+
+    let mut min_unit_short = FixedText::<14>::new();
+    assert!(!min_unit_short.try_push_fixed_1dp_unit(i32::MIN, "°C"));
+    assert_eq!(min_unit_short.as_str(), "");
+    assert_eq!(min_unit_short.len(), 0);
+}
+
+#[test]
 fn negative_x_damage_clamps_safely_in_page_iter() {
     let mut sink = VecMonoSink::new(128, 64);
     let mut page_buf = [0u8; 128];
