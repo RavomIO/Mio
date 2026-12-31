@@ -24,7 +24,8 @@ pub mod tier;
 pub mod ui;
 
 pub use accel::{
-    AccelStats, AcceleratedStripBuffer, AsyncDisplaySink, ChromArt2dSim, DmaFrameStats, HwAccel2d,
+    AccelStats, AcceleratedStripBuffer, AsyncDisplaySink, CheckedAcceleratedStripBuffer,
+    CheckedHwAccel2d, ChromArt2dSim, DmaFrameStats, HwAccel2d, HwAccelError,
     render_strips_accelerated_dma, render_strips_dma_ping_pong,
 };
 pub use cjk_fonts::{FONT_CJK_12_1BPP, FONT_CJK_15_4BPP, FONT_CJK_20_4BPP};
