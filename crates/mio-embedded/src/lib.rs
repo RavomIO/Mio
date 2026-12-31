@@ -486,3 +486,6 @@ pub use visibility::{LatestValueSlot, VisibilityEvent, VisibilityScope, VisualCo
 
 pub mod trimmed_sprite;
 pub use trimmed_sprite::{TrimBounds, TrimStats, TrimmedSprite};
+
+pub mod derived;
+pub use derived::{DerivedSlot, DerivedTable, quantize_f32};
