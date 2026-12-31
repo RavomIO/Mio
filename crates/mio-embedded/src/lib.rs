@@ -51,7 +51,6 @@ pub mod surface_scroll_blit;
 pub mod surface_strided_subview;
 pub mod surface_rounded_clip;
 pub mod surface_indexed_bitmap;
-pub mod surface_draw_span;
 pub mod term_cell;
 pub mod text;
 pub mod thumb_cache;
