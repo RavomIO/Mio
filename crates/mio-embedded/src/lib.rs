@@ -2,6 +2,7 @@
 
 pub mod accel;
 pub mod cjk_fonts;
+pub mod contacts;
 pub mod damage;
 pub mod declarative;
 pub mod font;
@@ -28,6 +29,7 @@ pub use accel::{
     render_strips_accelerated_dma, render_strips_dma_ping_pong,
 };
 pub use cjk_fonts::{FONT_CJK_12_1BPP, FONT_CJK_15_4BPP, FONT_CJK_20_4BPP};
+pub use contacts::{Contact, ContactError, ContactId, ContactPhase, ContactTable};
 pub use cpui_icons::{Category as IconCategory, IconName, Placement as IconPlacement, Shape as IconShape};
 pub use damage::{DamageList, MonoPage, PageIter, StripIter};
 pub use declarative::{
