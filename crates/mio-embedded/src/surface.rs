@@ -361,6 +361,143 @@ impl<'a, P: Pixel> StripBuffer<'a, P> {
             }
         }
     }
+
+    /// Blits a row-major `src_w × src_h` ARGB image scaled to `dst_w × dst_h` (nearest-neighbor,
+    /// including non-integer ratios) with top-left placed at physical coordinates
+    /// `(origin_x, origin_y)`, clipped to `self.rect()`.
+    ///
+    /// Consecutive destination rows that map to the same source row are grouped so horizontal
+    /// sampling is performed once per column tile into `scratch`. If `row_transparent` marks a
+    /// source row as `true`, the entire destination row group is skipped without sampling or
+    /// blending. Semi-transparent pixels are blended individually against each destination row's
+    /// background via [`Pixel::blend_mask`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn blit_scaled_argb(
+        &mut self,
+        origin_x: i32,
+        origin_y: i32,
+        src_w: usize,
+        src_h: usize,
+        src: &[Color],
+        dst_w: usize,
+        dst_h: usize,
+        row_transparent: Option<&[bool]>,
+        scratch: &mut [Color],
+    ) -> BlitScaledStats {
+        let mut stats = BlitScaledStats::default();
+        if src_w == 0
+            || src_h == 0
+            || dst_w == 0
+            || dst_h == 0
+            || src.is_empty()
+            || scratch.is_empty()
+        {
+            return stats;
+        }
+
+        let dst_x0 = origin_x as i64;
+        let dst_y0 = origin_y as i64;
+        let dst_x1 = dst_x0.saturating_add(dst_w.min(i64::MAX as usize) as i64);
+        let dst_y1 = dst_y0.saturating_add(dst_h.min(i64::MAX as usize) as i64);
+
+        let clip_x0 = (self.rect.x0 as i64).max(dst_x0);
+        let clip_y0 = (self.rect.y0 as i64).max(dst_y0);
+        let clip_x1 = (self.rect.x1 as i64).min(dst_x1);
+        let clip_y1 = (self.rect.y1 as i64).min(dst_y1);
+        if clip_x0 >= clip_x1 || clip_y0 >= clip_y1 {
+            return stats;
+        }
+
+        let stride = self.rect.width() as usize;
+        let chunk_w = scratch.len();
+        let src_w_128 = src_w as u128;
+        let dst_w_128 = dst_w as u128;
+        let src_h_128 = src_h as u128;
+        let dst_h_128 = dst_h as u128;
+
+        let mut j = clip_y0;
+        while j < clip_y1 {
+            let rel_y = (j - dst_y0) as u128;
+            let sy = (rel_y * src_h_128 / dst_h_128) as usize;
+
+            let mut run_end = j + 1;
+            while run_end < clip_y1 {
+                let next_rel_y = (run_end - dst_y0) as u128;
+                let next_sy = (next_rel_y * src_h_128 / dst_h_128) as usize;
+                if next_sy != sy {
+                    break;
+                }
+                run_end += 1;
+            }
+
+            if row_transparent.and_then(|rows| rows.get(sy)).copied() == Some(true) {
+                stats.skipped_rows += (run_end - j) as usize;
+                j = run_end;
+                continue;
+            }
+
+            let Some(row_start) = sy.checked_mul(src_w) else {
+                break;
+            };
+            if row_start >= src.len() {
+                break;
+            }
+            let row_end = row_start.saturating_add(src_w).min(src.len());
+            let src_row = &src[row_start..row_end];
+
+            let mut tile_x0 = clip_x0;
+            while tile_x0 < clip_x1 {
+                let tile_w = chunk_w.min((clip_x1 - tile_x0) as usize);
+                let tile_x1 = tile_x0 + tile_w as i64;
+                if tile_w > stats.max_scratch_used {
+                    stats.max_scratch_used = tile_w;
+                }
+
+                let buf = &mut scratch[..tile_w];
+                for (dx_off, slot) in buf.iter_mut().enumerate() {
+                    let rel_x = (tile_x0 + dx_off as i64 - dst_x0) as u128;
+                    let sx = (rel_x * src_w_128 / dst_w_128) as usize;
+                    *slot = src_row.get(sx).copied().unwrap_or(Color::TRANSPARENT);
+                }
+                stats.samples += tile_w;
+
+                let x_off = (tile_x0 - self.rect.x0 as i64) as usize;
+                for dy in j..run_end {
+                    let row_idx = (dy - self.rect.y0 as i64) as usize * stride + x_off;
+                    let dst_slice = &mut self.pixels[row_idx..row_idx + tile_w];
+                    for (dst_px, &fg) in dst_slice.iter_mut().zip(buf.iter()) {
+                        match fg.a {
+                            0 => {}
+                            255 => *dst_px = P::from_color(fg),
+                            alpha => {
+                                dst_px.blend_mask(fg, alpha);
+                                stats.blends += 1;
+                            }
+                        }
+                    }
+                }
+
+                tile_x0 = tile_x1;
+            }
+
+            j = run_end;
+        }
+
+        stats
+    }
+}
+
+/// Telemetry returned by [`StripBuffer::blit_scaled_argb`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BlitScaledStats {
+    /// Number of source-row horizontal samples computed into `scratch`.
+    pub samples: usize,
+    /// Number of non-zero, non-opaque pixel blends performed against destination pixels.
+    pub blends: usize,
+    /// Number of destination rows skipped via `row_transparent` metadata.
+    pub skipped_rows: usize,
+    /// Peak number of `scratch` slots used for a single column tile.
+    pub max_scratch_used: usize,
 }
 
 /// Unpacks sample `p_idx` from a tightly MSB-first bit-packed `1 / 2 / 4 / 8 bpp` alpha slice to `0..=255`.
@@ -1276,6 +1413,186 @@ mod mask_tests {
                     &fast_buf[..count],
                     &ref_buf[..count],
                     "blit_2x trunc/oversize mismatch: origin=({ox},{oy}) len={len}"
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn blit_scaled_argb_scalar<P: Pixel>(
+        rect: IRect,
+        pixels: &mut [P],
+        origin_x: i32,
+        origin_y: i32,
+        src_w: usize,
+        src_h: usize,
+        src: &[Color],
+        dst_w: usize,
+        dst_h: usize,
+    ) -> (usize, usize) {
+        let mut samples = 0usize;
+        let mut blends = 0usize;
+        if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || src.is_empty() {
+            return (samples, blends);
+        }
+        let stride = rect.width() as usize;
+        for dy in rect.y0..rect.y1 {
+            let rel_y = dy as i64 - origin_y as i64;
+            if rel_y < 0 || rel_y >= dst_h as i64 {
+                continue;
+            }
+            let sy = (rel_y as u128 * src_h as u128 / dst_h as u128) as usize;
+            for dx in rect.x0..rect.x1 {
+                let rel_x = dx as i64 - origin_x as i64;
+                if rel_x < 0 || rel_x >= dst_w as i64 {
+                    continue;
+                }
+                let sx = (rel_x as u128 * src_w as u128 / dst_w as u128) as usize;
+                let fg = src
+                    .get(sy * src_w + sx)
+                    .copied()
+                    .unwrap_or(Color::TRANSPARENT);
+                samples += 1;
+                let dst_idx = (dy - rect.y0) as usize * stride + (dx - rect.x0) as usize;
+                match fg.a {
+                    0 => {}
+                    255 => pixels[dst_idx] = P::from_color(fg),
+                    alpha => {
+                        pixels[dst_idx].blend_mask(fg, alpha);
+                        blends += 1;
+                    }
+                }
+            }
+        }
+        (samples, blends)
+    }
+
+    #[test]
+    fn blit_scaled_argb_17x13_to_53x41_matches_scalar_and_saves_samples() {
+        const SW: usize = 17;
+        const SH: usize = 13;
+        const DW: usize = 53;
+        const DH: usize = 41;
+
+        let mut transparent_edge_src = [Color::TRANSPARENT; SW * SH];
+        let mut row_transparent = [true; SH];
+        for y in 2..SH - 2 {
+            row_transparent[y] = false;
+            for x in 2..SW - 2 {
+                let alpha = if x == 2 || x == SW - 3 || y == 2 || y == SH - 3 {
+                    128
+                } else {
+                    255
+                };
+                transparent_edge_src[y * SW + x] = Color::rgba(
+                    ((x * 13 + y * 7) & 0xFF) as u8,
+                    ((y * 19 + x * 3) & 0xFF) as u8,
+                    ((x * 5 + y * 11) & 0xFF) as u8,
+                    alpha,
+                );
+            }
+        }
+
+        let mut dense_src = [Color::TRANSPARENT; SW * SH];
+        for y in 0..SH {
+            for x in 0..SW {
+                let alpha = if (x + y) % 5 == 0 { 160 } else { 255 };
+                dense_src[y * SW + x] = Color::rgba(
+                    ((x * 11 + y * 5) & 0xFF) as u8,
+                    ((y * 17 + x * 9) & 0xFF) as u8,
+                    ((x * 7 + y * 13) & 0xFF) as u8,
+                    alpha,
+                );
+            }
+        }
+
+        let rect = IRect::new(0, 0, DW as i32, DH as i32);
+        let bg = |i: usize| crate::Xrgb8888((i as u32).wrapping_mul(0x0013_293B) & 0x00FF_FFFF);
+
+        for (name, src, meta) in [
+            (
+                "transparent_edge",
+                &transparent_edge_src[..],
+                Some(&row_transparent[..]),
+            ),
+            ("dense", &dense_src[..], None),
+        ] {
+            let mut fast_buf = [crate::Xrgb8888(0); DW * DH];
+            let mut ref_buf = [crate::Xrgb8888(0); DW * DH];
+            for i in 0..DW * DH {
+                let p = bg(i);
+                fast_buf[i] = p;
+                ref_buf[i] = p;
+            }
+            let mut scratch = [Color::TRANSPARENT; 16];
+            let mut strip = StripBuffer::new(rect, &mut fast_buf).unwrap();
+            let stats = strip.blit_scaled_argb(0, 0, SW, SH, src, DW, DH, meta, &mut scratch);
+            let (scalar_samples, scalar_blends) =
+                blit_scaled_argb_scalar(rect, &mut ref_buf, 0, 0, SW, SH, src, DW, DH);
+
+            assert_eq!(fast_buf, ref_buf, "{name}: pixel mismatch");
+            assert_eq!(stats.blends, scalar_blends, "{name}: blend count mismatch");
+            assert!(
+                stats.samples < scalar_samples,
+                "{name}: expected fewer samples ({} vs {})",
+                stats.samples,
+                scalar_samples
+            );
+            assert!(
+                stats.max_scratch_used <= scratch.len(),
+                "{name}: scratch bound exceeded"
+            );
+            if meta.is_some() {
+                assert!(stats.skipped_rows > 0, "{name}: expected skipped rows");
+            } else {
+                assert_eq!(stats.skipped_rows, 0, "{name}: unexpected skipped rows");
+            }
+        }
+    }
+
+    #[test]
+    fn blit_scaled_argb_clip_origin_preserves_sampling_phase() {
+        const SW: usize = 17;
+        const SH: usize = 13;
+        const DW: usize = 53;
+        const DH: usize = 41;
+
+        let mut src = [Color::TRANSPARENT; SW * SH];
+        for y in 0..SH {
+            for x in 0..SW {
+                src[y * SW + x] = Color::rgba(
+                    ((x * 15) & 0xFF) as u8,
+                    ((y * 19) & 0xFF) as u8,
+                    (((x ^ y) * 23) & 0xFF) as u8,
+                    if (x + y) % 3 == 0 { 128 } else { 255 },
+                );
+            }
+        }
+
+        let full_rect = IRect::new(0, 0, DW as i32, DH as i32);
+        let mut full_buf = [crate::Xrgb8888(0x0010_2030); DW * DH];
+        let mut scratch = [Color::TRANSPARENT; 12];
+        StripBuffer::new(full_rect, &mut full_buf)
+            .unwrap()
+            .blit_scaled_argb(0, 0, SW, SH, &src, DW, DH, None, &mut scratch);
+
+        let clip_rect = IRect::new(11, 9, 27, 19);
+        let cw = clip_rect.width() as usize;
+        let ch = clip_rect.height() as usize;
+        let mut clip_buf = [crate::Xrgb8888(0x0010_2030); 27 * 19];
+        let stats = StripBuffer::new(clip_rect, &mut clip_buf[..cw * ch])
+            .unwrap()
+            .blit_scaled_argb(0, 0, SW, SH, &src, DW, DH, None, &mut scratch);
+        assert!(stats.max_scratch_used <= scratch.len());
+
+        for dy in 0..ch {
+            for dx in 0..cw {
+                let fx = clip_rect.x0 as usize + dx;
+                let fy = clip_rect.y0 as usize + dy;
+                assert_eq!(
+                    clip_buf[dy * cw + dx],
+                    full_buf[fy * DW + fx],
+                    "phase mismatch at ({fx}, {fy})"
                 );
             }
         }
