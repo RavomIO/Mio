@@ -1,3 +1,4 @@
+mod prune;
 mod dsl_diag;
 mod components;
 mod deps;
