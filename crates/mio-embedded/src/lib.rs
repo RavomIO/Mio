@@ -564,3 +564,6 @@ pub use treegrid::{TreeGrid, TreeGridA11y, TreeGridKey, TreeGridRow};
 
 pub mod draw_target;
 pub use draw_target::{CanvasDrawTarget, CanvasTarget, DrawArea, DrawPoint, DrawSize, Drawable};
+
+pub mod eg_sink;
+pub use eg_sink::{EgDrawTarget, EgPoint, EgRect, EgSink, EgSize};
