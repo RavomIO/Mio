@@ -17,6 +17,10 @@ pub use fixed::{
     FixedEasing, FixedGlide, FixedScalarTransition, FixedTransition, Q16_ONE, Q16_ONE_I32,
     f32_to_q16_clamped, lerp_i32_q16, q16_mul, q16_to_f32, quintic_ease_out_q16,
 };
+mod hero;
+pub use hero::{
+    HERO_OVERLAY_MAX_BYTES, HeroCoordinator, HeroDrawSlot, HeroFlight, HeroStartResult, HeroTag,
+};
 mod raster;
 pub use raster::{
     CircularReveal, CircularTransition, CurtainTransition, DiffCrossfade, DirectionalWipe,

@@ -47,7 +47,8 @@ pub use icon::{
 pub use motion::{
     AnimContext, AnimKey, Animator, CircularReveal, CircularTransition, CurtainTransition,
     DiffCrossfade, DirectionalWipe, Easing, FixedEasing, FixedGlide, FixedScalarTransition,
-    FixedTransition, Glide, Motion, Q16_ONE, RasterFade, Transition, WipeDirection, WipeStep,
+    FixedTransition, Glide, HERO_OVERLAY_MAX_BYTES, HeroCoordinator, HeroDrawSlot, HeroFlight,
+    HeroStartResult, HeroTag, Motion, Q16_ONE, RasterFade, Transition, WipeDirection, WipeStep,
     apply_soft_leading_edge, lerp_i32_q16, mix_rgb565, q16_mul,
 };
 pub use pal::{
