@@ -1,3 +1,4 @@
+mod atlas;
 mod svg_import;
 mod prune;
 mod dsl_diag;
