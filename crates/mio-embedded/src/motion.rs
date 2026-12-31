@@ -515,15 +515,44 @@ impl<const SLOTS: usize, const DIRTY: usize> Animator<SLOTS, DIRTY> {
     }
 
     /// Global duration multiplier (`1.0` = normal, `0.0` = instant/reduced-motion, `2.0` = 2× slower).
+    ///
+    /// When set to `0.0`, any in-flight transitions are settled to their target state on the next
+    /// step and [`Self::is_animating`] is cleared so callers stop requesting extra frames.
     #[inline]
     pub fn set_motion_scale(&mut self, scale: f32) {
-        self.motion_scale = scale.max(0.0);
+        let clamped = if scale.is_nan() || scale <= 0.0 {
+            0.0
+        } else {
+            scale
+        };
+        self.motion_scale = clamped;
+        if clamped == 0.0 {
+            self.animating = false;
+        }
     }
 
     /// Current duration multiplier.
     #[inline]
     pub const fn motion_scale(&self) -> f32 {
         self.motion_scale
+    }
+
+    /// Enables or disables reduced-motion mode (`motion_scale == 0.0`).
+    ///
+    /// Restoring `false` sets `motion_scale` back to `1.0` if it was `0.0`.
+    #[inline]
+    pub fn set_reduced_motion(&mut self, reduced: bool) {
+        if reduced {
+            self.set_motion_scale(0.0);
+        } else if self.motion_scale <= 0.0 {
+            self.motion_scale = 1.0;
+        }
+    }
+
+    /// Returns `true` when reduced-motion mode is active (`motion_scale <= 0.0`).
+    #[inline]
+    pub const fn reduced_motion(&self) -> bool {
+        self.motion_scale <= 0.0
     }
 
     /// Last frame delta time in seconds.
@@ -630,6 +659,13 @@ pub trait AnimContext {
 
     /// Registers a widget rectangle that depends on an active animation.
     fn record_dirty(&mut self, rect: IRect);
+
+    /// Returns `true` when reduced-motion mode is active and widgets should render a static
+    /// alternative without requesting continuous animation frames.
+    #[inline]
+    fn reduced_motion(&self) -> bool {
+        false
+    }
 }
 
 impl<const SLOTS: usize, const DIRTY: usize> Animator<SLOTS, DIRTY> {
@@ -682,13 +718,31 @@ impl<const SLOTS: usize, const DIRTY: usize> Animator<SLOTS, DIRTY> {
         init_val: f32,
         dirty_rect: Option<IRect>,
     ) -> f32 {
+        let frame_gen = self.frame_gen.max(1);
         if self.motion_scale <= 0.0 || motion.seconds <= 0.0 {
+            if let Some(idx) = self
+                .slots
+                .iter()
+                .position(|s| s.occupied && s.key == key.0 && s.slot == slot)
+            {
+                let entry = &mut self.slots[idx];
+                let changed = (entry.trans.shown() - target).abs() > 1e-5 || entry.trans.is_active();
+                entry.trans = Transition::at(target);
+                entry.last_seen_gen = frame_gen;
+                entry.stepped_gen = frame_gen;
+                entry.moved_this_frame = changed;
+                if changed
+                    && let Some(r) = dirty_rect
+                    && !r.is_empty()
+                {
+                    self.dirty.push(r);
+                }
+            }
             return target;
         }
         let Some(idx) = self.find_or_insert(key.0, slot, init_val, fade_mode) else {
             return target;
         };
-        let frame_gen = self.frame_gen.max(1);
         let dt = self.dt;
         let scaled_motion = Motion {
             seconds: motion.seconds * self.motion_scale,
@@ -769,5 +823,10 @@ impl<const SLOTS: usize, const DIRTY: usize> AnimContext for Animator<SLOTS, DIR
 
     fn record_dirty(&mut self, rect: IRect) {
         self.mark_dirty(rect);
+    }
+
+    #[inline]
+    fn reduced_motion(&self) -> bool {
+        self.reduced_motion()
     }
 }

@@ -2270,6 +2270,9 @@ impl<'a, C: Canvas + ?Sized> Ui<'a, C> {
     }
 
     /// Compact 8-phase animated activity indicator (matches `cpui::Spinner`).
+    ///
+    /// When the attached [`AnimContext`] reports `reduced_motion() == true`, renders a static
+    /// phase-0 indicator so advancing `phase` does not cause continuous visual churn.
     pub fn spinner(&mut self, phase: u32) -> IRect {
         let rect = self.alloc_rect(11, 11);
         const DOTS: [(i32, i32); 8] = [
@@ -2282,7 +2285,8 @@ impl<'a, C: Canvas + ?Sized> Ui<'a, C> {
             (0, 5),
             (1, 2),
         ];
-        let head = (phase % 8) as usize;
+        let reduced = self.anim.as_deref().is_some_and(AnimContext::reduced_motion);
+        let head = if reduced { 0 } else { (phase % 8) as usize };
         for (i, &(dx, dy)) in DOTS.iter().enumerate() {
             let active = i == head || (i + 1) % 8 == head || (i + 2) % 8 == head;
             let c = if active {
