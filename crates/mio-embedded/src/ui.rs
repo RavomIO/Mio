@@ -2172,6 +2172,139 @@ impl<'a, C: Canvas + ?Sized> Ui<'a, C> {
         }
     }
 
+    /// Interactive horizontal slider with shared tick projection and an active-thumb value tip.
+    ///
+    /// Reference ticks are drawn directly on the canvas (no per-tick widget nodes) and
+    /// merged when multiple values project to the same pixel column. The endpoint value
+    /// `max` is always included even when `(max - min) % tick_step != 0`.
+    pub fn slider_with_ticks(
+        &mut self,
+        width: i32,
+        value: &mut i32,
+        range: RangeInclusive<i32>,
+        tick_step: i32,
+    ) -> Response {
+        let key = self.next_widget_key(b"slider_ticks");
+        let min = *range.start();
+        let max = (*range.end()).max(min + 1);
+        let span = (max - min) as i64;
+        *value = (*value).clamp(min, max);
+
+        let h = 15;
+        let rect = self.alloc_rect(width, h);
+        let (focused, hovered, clicked) = self.next_focus_hit(rect);
+
+        let mut changed = false;
+        let mut dragging = false;
+        let track_x0 = rect.x0 + 3;
+        let track_w = (rect.width() - 6).max(1);
+
+        if (self.input.pointer_down || self.input.pointer_clicked)
+            && let Some((px, py)) = self.input.pointer
+            && rect.contains(px, py)
+        {
+            dragging = true;
+            let rel = (px - track_x0).clamp(0, track_w) as i64;
+            let new_val = min + ((rel * span + (track_w as i64 / 2)) / (track_w as i64)) as i32;
+            if new_val != *value {
+                *value = new_val;
+                changed = true;
+            }
+        } else if focused && self.adjust_delta != 0 {
+            let new_val = (*value + self.adjust_delta).clamp(min, max);
+            if new_val != *value {
+                *value = new_val;
+                changed = true;
+            }
+        } else if clicked {
+            let step = ((max - min) / 10).max(1);
+            let next = if *value >= max {
+                min
+            } else {
+                (*value + step).min(max)
+            };
+            *value = next;
+            changed = true;
+        }
+
+        if focused || hovered {
+            self.canvas.stroke_rect(rect, 1, self.theme.accent);
+        }
+
+        let track_y = rect.y0 + 4;
+        let target_w = ((((*value - min) as i64) * (track_w as i64)) / span) as i32;
+        let filled_w = match self.anim.as_deref_mut() {
+            Some(a) if !dragging => {
+                (a.step_length(key, 0, target_w as f32, Motion::DEFAULT, Some(rect)) + 0.5) as i32
+            }
+            Some(a) => {
+                let _ = a.step_length(key, 0, target_w as f32, Motion::new(0.01), Some(rect));
+                target_w
+            }
+            None => target_w,
+        };
+
+        // Shared tick projection: merged by column, always includes `max`.
+        if tick_step > 0 {
+            let mut ticks = [SliderTickMark { value: 0, x: 0 }; 64];
+            let count = project_slider_ticks(min..=max, tick_step, track_x0, track_w, &mut ticks);
+            let tick_y = track_y + 4;
+            for tick in &ticks[..count] {
+                self.canvas
+                    .fill_rect(IRect::new(tick.x, tick_y, 1, 2), self.theme.muted_text);
+            }
+        }
+
+        self.canvas
+            .fill_rect(IRect::new(track_x0, track_y, track_w, 3), self.theme.bar_bg);
+        self.canvas
+            .stroke_rect(IRect::new(track_x0, track_y, track_w, 3), 1, self.theme.border);
+        if filled_w > 0 {
+            self.canvas.fill_rect(
+                IRect::new(track_x0, track_y, filled_w, 3),
+                self.theme.bar_fg,
+            );
+        }
+
+        let knob_x = (track_x0 + filled_w - 2).clamp(rect.x0 + 1, rect.x1 - 6);
+        let knob_color = if focused || hovered {
+            self.theme.accent
+        } else {
+            self.theme.text
+        };
+        self.canvas
+            .fill_rect(IRect::new(knob_x, rect.y0 + 1, 5, 9), knob_color);
+
+        // Single value tip for the active endpoint, clamped inside widget bounds.
+        if focused || hovered || dragging {
+            let mut buf = [0u8; 12];
+            let text = format_slider_value(*value, &mut buf);
+            let tip_w = self.font.measure_line(text).0.max(8) + 4;
+            let tip_h = self.font.line_height().max(8);
+            let tip_rect = place_slider_tip(knob_x + 2, rect, tip_w, tip_h, rect.y0);
+            self.canvas.fill_rect(tip_rect, self.theme.bg);
+            self.canvas
+                .stroke_rect(tip_rect, 1, self.theme.accent);
+            draw_text_line(
+                self.font,
+                self.canvas,
+                tip_rect.x0 + 2,
+                tip_rect.y0,
+                text,
+                self.theme.text,
+                None,
+            );
+        }
+
+        Response {
+            rect,
+            clicked,
+            changed,
+            focused,
+            hovered,
+        }
+    }
+
     /// Compact embedded selector (`Label [< Value >]`) supporting click, `Confirm` cycle, and `Adjust` arrows (matches `cpui::Select`).
     pub fn select(
         &mut self,
@@ -3995,5 +4128,143 @@ impl SpinnerClock {
             self.last_phase = Some(phase);
         }
         (phase, changed, self.next_wake_ms(now_ms))
+/// A projected slider reference tick mark mapped to a pixel column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SliderTickMark {
+    /// Logical value represented by this tick.
+    pub value: i32,
+    /// Projected horizontal pixel coordinate along the slider track.
+    pub x: i32,
+}
+
+/// Projects slider tick values onto track pixel columns with zero heap allocation.
+///
+/// - Steps from `range.start()` by `step.max(1)`.
+/// - Always includes `range.end()` even when `(max - min) % step != 0`
+///   (e.g., `0..=10` with step `3` emits `0, 3, 6, 9, 10`).
+/// - Merges ticks that land on the same pixel column `x`, keeping the later value
+///   so the upper endpoint `max` is preserved when dense ticks collide at the edge.
+///
+/// Returns the number of marks written into `out`.
+pub fn project_slider_ticks(
+    range: RangeInclusive<i32>,
+    step: i32,
+    track_x0: i32,
+    track_w: i32,
+    out: &mut [SliderTickMark],
+) -> usize {
+    if out.is_empty() {
+        return 0;
+    }
+    let min = *range.start();
+    let max = (*range.end()).max(min + 1);
+    let span = (max - min) as i64;
+    let width = track_w.max(1) as i64;
+    let step = step.max(1) as i64;
+
+    let mut count = 0usize;
+    let mut push = |value: i32| {
+        let rel = (((value - min) as i64) * width + span / 2) / span;
+        let x = track_x0 + rel.clamp(0, width) as i32;
+        if count > 0 && out[count - 1].x == x {
+            out[count - 1].value = value;
+        } else if count < out.len() {
+            out[count] = SliderTickMark { value, x };
+            count += 1;
+        }
+    };
+
+    let mut cur = min as i64;
+    let max64 = max as i64;
+    while cur < max64 {
+        push(cur as i32);
+        cur += step;
+    }
+    push(max);
+    count
+}
+
+/// Computes a clamped bounding rectangle for the single active slider endpoint tip.
+///
+/// Centers horizontally on `anchor_x` and clamps inside `bounds` so edge thumbs
+/// never clip off the left or right boundary.
+pub fn place_slider_tip(anchor_x: i32, bounds: IRect, tip_w: i32, tip_h: i32, y: i32) -> IRect {
+    let w = tip_w.max(1).min(bounds.width().max(1));
+    let h = tip_h.max(1);
+    let max_x0 = (bounds.x1 - w).max(bounds.x0);
+    let x0 = (anchor_x - w / 2).clamp(bounds.x0, max_x0);
+    IRect::new(x0, y, w, h)
+}
+
+/// Formats an `i32` slider value into a stack buffer with zero heap allocation.
+pub fn format_slider_value(value: i32, buf: &mut [u8; 12]) -> &str {
+    let neg = value < 0;
+    let mut n = value.unsigned_abs();
+    let mut i = buf.len();
+    if n == 0 {
+        i -= 1;
+        buf[i] = b'0';
+    } else {
+        while n > 0 {
+            i -= 1;
+            buf[i] = b'0' + (n % 10) as u8;
+            n /= 10;
+        }
+    }
+    if neg {
+        i -= 1;
+        buf[i] = b'-';
+    }
+    core::str::from_utf8(&buf[i..]).unwrap_or("0")
+}
+
+#[cfg(test)]
+mod slider_tick_tests {
+    use super::*;
+
+    #[test]
+    fn ticks_include_endpoint_when_step_does_not_divide_span() {
+        let mut ticks = [SliderTickMark { value: 0, x: 0 }; 16];
+        let count = project_slider_ticks(0..=10, 3, 10, 100, &mut ticks);
+        assert_eq!(count, 5);
+        assert_eq!(ticks[0].value, 0);
+        assert_eq!(ticks[1].value, 3);
+        assert_eq!(ticks[2].value, 6);
+        assert_eq!(ticks[3].value, 9);
+        assert_eq!(ticks[4].value, 10);
+        assert_eq!(ticks[0].x, 10);
+        assert_eq!(ticks[4].x, 110);
+    }
+
+    #[test]
+    fn dense_ticks_merge_same_column_and_preserve_max() {
+        let mut ticks = [SliderTickMark { value: 0, x: 0 }; 16];
+        let count = project_slider_ticks(0..=10, 1, 0, 4, &mut ticks);
+        assert!(count <= 5);
+        assert_eq!(ticks[count - 1].value, 10);
+        for pair in ticks[..count].windows(2) {
+            assert!(pair[0].x < pair[1].x, "columns must be strictly increasing");
+        }
+    }
+
+    #[test]
+    fn tip_clamps_to_left_and_right_bounds() {
+        let bounds = IRect::new(10, 0, 100, 15);
+        let left = place_slider_tip(10, bounds, 20, 8, 0);
+        assert_eq!(left.x0, 10);
+        assert_eq!(left.width(), 20);
+
+        let right = place_slider_tip(110, bounds, 20, 8, 0);
+        assert_eq!(right.x1, 110);
+        assert_eq!(right.x0, 90);
+    }
+
+    #[test]
+    fn format_slider_value_handles_extremes() {
+        let mut buf = [0u8; 12];
+        assert_eq!(format_slider_value(0, &mut buf), "0");
+        assert_eq!(format_slider_value(10, &mut buf), "10");
+        assert_eq!(format_slider_value(-42, &mut buf), "-42");
+        assert_eq!(format_slider_value(i32::MIN, &mut buf), "-2147483648");
     }
 }
