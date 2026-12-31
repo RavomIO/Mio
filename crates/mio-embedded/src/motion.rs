@@ -534,6 +534,20 @@ pub struct AnimatorStats {
     pub last_exhaustion_frame: Option<u32>,
 }
 
+/// Opaque token returned by [`Animator::pause`] to support nested pause/resume scopes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PauseToken {
+    id: u32,
+}
+
+impl PauseToken {
+    /// Returns the numeric identifier of this pause token.
+    #[inline]
+    pub const fn id(self) -> u32 {
+        self.id
+    }
+}
+
 /// Fixed-capacity `#![no_std]` zero-heap animation coordinator and dirty-rect tracker.
 ///
 /// Attach to a [`crate::Ui`] via `ui.with_animator(&mut animator)` to enable automatic smooth
@@ -551,6 +565,8 @@ pub struct Animator<const SLOTS: usize = 32, const DIRTY: usize = 16> {
     diagnostics_enabled: bool,
     stats: AnimatorStats,
     last_overflow_frame: Option<u32>,
+    pause_depth: u32,
+    next_pause_id: u32,
 }
 
 impl<const SLOTS: usize, const DIRTY: usize> Default for Animator<SLOTS, DIRTY> {
@@ -579,7 +595,72 @@ impl<const SLOTS: usize, const DIRTY: usize> Animator<SLOTS, DIRTY> {
                 last_exhaustion_frame: None,
             },
             last_overflow_frame: None,
+            pause_depth: 0,
+            next_pause_id: 1,
         }
+    }
+
+    /// Acquires a nested pause token that freezes logical animation time (`dt = 0.0`).
+    #[inline]
+    #[must_use]
+    pub fn pause(&mut self) -> PauseToken {
+        let id = self.next_pause_id;
+        self.next_pause_id = self.next_pause_id.wrapping_add(1).max(1);
+        self.pause_depth = self.pause_depth.saturating_add(1);
+        self.dt = 0.0;
+        PauseToken { id }
+    }
+
+    /// Releases a pause token previously returned by [`Self::pause`].
+    #[inline]
+    pub fn resume(&mut self, _token: PauseToken) -> bool {
+        if self.pause_depth == 0 {
+            return false;
+        }
+        self.pause_depth -= 1;
+        true
+    }
+
+    /// Releases a pause token and resets the wall-clock anchor to `now_ms` when leaving pause.
+    #[inline]
+    pub fn resume_at(&mut self, token: PauseToken, now_ms: u32) -> bool {
+        let resumed = self.resume(token);
+        if resumed && self.pause_depth == 0 {
+            self.last_ms = Some(now_ms);
+            self.dt = 0.0;
+        }
+        resumed
+    }
+
+    /// Returns `true` if logical animation time is currently frozen by one or more pause tokens.
+    #[inline]
+    pub const fn is_paused(&self) -> bool {
+        self.pause_depth > 0
+    }
+
+    /// Returns the current nested pause depth.
+    #[inline]
+    pub const fn pause_depth(&self) -> u32 {
+        self.pause_depth
+    }
+
+    /// Clears all active pause tokens immediately.
+    #[inline]
+    pub fn clear_pauses(&mut self) {
+        self.pause_depth = 0;
+    }
+
+    /// Cancels and removes the slot identified by `(key, slot)`.
+    pub fn cancel(&mut self, key: AnimKey, slot: u8) -> bool {
+        let mut i = 0;
+        while i < SLOTS {
+            if self.slots[i].occupied && self.slots[i].key == key.0 && self.slots[i].slot == slot {
+                self.slots[i] = AnimSlot::EMPTY;
+                return true;
+            }
+            i += 1;
+        }
+        false
     }
 
     /// Enables or disables diagnostic counting (`peak_active_slots`, `evictions`, `overflow_frames`).
