@@ -855,3 +855,8 @@ pub use arbitration::{
 
 pub mod nine_slice;
 pub use nine_slice::{NineSlice, NineSliceCenter, NineSliceInsets};
+
+pub mod accel_conformance;
+pub use accel_conformance::{
+    AccelConformanceFailure, AccelConformanceReport, AccelOp, run_hw_accel_conformance,
+};
