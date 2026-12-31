@@ -1,4 +1,6 @@
 mod check;
+#[allow(dead_code)]
+mod fold;
 mod project;
 mod terminal;
 
