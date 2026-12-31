@@ -4271,3 +4271,233 @@ mod slider_tick_tests {
         assert_eq!(format_slider_value(i32::MIN, &mut buf), "-2147483648");
     }
 }
+
+/// Layout mode for a scroll container's scrollbar slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ScrollbarMode {
+    /// Draws over the content edge; reserves `0` px in layout so fading never re-wraps text.
+    #[default]
+    Overlay,
+    /// Reserves a stable gutter of [`ScrollbarSpec::gutter_width`] px regardless of visibility.
+    Reserved,
+}
+
+/// Geometry and timing parameters for a scrollbar, separating visual, hit, and reserved widths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScrollbarSpec {
+    /// Visual bar thickness in pixels.
+    pub bar_width: i32,
+    /// Pointer interaction/grab width in pixels.
+    pub hit_width: i32,
+    /// Stable layout width reserved when [`ScrollbarMode::Reserved`] is active.
+    pub gutter_width: i32,
+    /// Minimum thumb length in pixels for very long content.
+    pub min_thumb: i32,
+    /// Time in milliseconds to keep the bar visible after activity stops.
+    pub hide_delay_ms: u32,
+    /// Overlay vs. reserved gutter mode.
+    pub mode: ScrollbarMode,
+}
+
+impl Default for ScrollbarSpec {
+    fn default() -> Self {
+        Self {
+            bar_width: 4,
+            hit_width: 10,
+            gutter_width: 10,
+            min_thumb: 12,
+            hide_delay_ms: 600,
+            mode: ScrollbarMode::Overlay,
+        }
+    }
+}
+
+/// Computed thumb geometry and visibility state for an overflowing scroll container.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScrollbarMetrics {
+    pub viewport_px: i32,
+    pub content_px: i32,
+    pub max_offset: i32,
+    pub offset_px: i32,
+    pub thumb_pos: i32,
+    pub thumb_len: i32,
+    pub visible: bool,
+    pub needs_wake: bool,
+}
+
+/// Tracks scroll offset, auto-hide deadline, and wake state with zero heap allocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct ScrollbarState {
+    pub offset_px: i32,
+    pub visible: bool,
+    pub last_activity_ms: u32,
+    pub needs_wake: bool,
+}
+
+impl ScrollbarState {
+    /// Returns the stable content width for a viewport width under `spec`.
+    /// Neither mode depends on scrollbar visibility or overflow, preventing text re-wrapping.
+    #[must_use]
+    pub const fn content_width(viewport_width: i32, spec: ScrollbarSpec) -> i32 {
+        match spec.mode {
+            ScrollbarMode::Overlay => viewport_width,
+            ScrollbarMode::Reserved => {
+                let gutter = if spec.gutter_width > 0 {
+                    spec.gutter_width
+                } else {
+                    0
+                };
+                let w = viewport_width - gutter;
+                if w > 0 { w } else { 0 }
+            }
+        }
+    }
+
+    /// Updates visibility, clamped offset, and thumb metrics for the current frame.
+    ///
+    /// Returns `None` when content fits within the viewport (`content_px <= viewport_px`),
+    /// resetting `offset_px` to `0` and clearing any pending hide wake-up.
+    pub fn update(
+        &mut self,
+        viewport_px: i32,
+        content_px: i32,
+        activity: bool,
+        now_ms: u32,
+        spec: ScrollbarSpec,
+    ) -> Option<ScrollbarMetrics> {
+        let track_len = viewport_px.max(0);
+        let max_offset = (content_px - track_len).max(0);
+        if max_offset == 0 {
+            self.offset_px = 0;
+            self.visible = false;
+            self.needs_wake = false;
+            return None;
+        }
+
+        self.offset_px = self.offset_px.clamp(0, max_offset);
+        if activity {
+            self.last_activity_ms = now_ms;
+            self.visible = true;
+            self.needs_wake = spec.hide_delay_ms > 0;
+        } else if self.visible {
+            let elapsed = now_ms.wrapping_sub(self.last_activity_ms);
+            if elapsed >= spec.hide_delay_ms {
+                self.visible = false;
+                self.needs_wake = false;
+            } else {
+                self.needs_wake = true;
+            }
+        } else {
+            self.needs_wake = false;
+        }
+
+        let min_thumb = spec.min_thumb.max(1).min(track_len);
+        let proportional = ((track_len as i64) * (track_len as i64) / (content_px.max(1) as i64))
+            as i32;
+        let thumb_len = proportional.clamp(min_thumb, track_len);
+        let travel = (track_len - thumb_len).max(0);
+        let thumb_pos = if travel == 0 {
+            0
+        } else {
+            ((self.offset_px as i64) * (travel as i64) / (max_offset as i64)) as i32
+        };
+
+        Some(ScrollbarMetrics {
+            viewport_px: track_len,
+            content_px,
+            max_offset,
+            offset_px: self.offset_px,
+            thumb_pos: thumb_pos.clamp(0, travel),
+            thumb_len,
+            visible: self.visible,
+            needs_wake: self.needs_wake,
+        })
+    }
+
+    /// Remaining milliseconds until the scrollbar auto-hides, or `None` if no wake is needed.
+    #[must_use]
+    pub const fn next_wake_ms(&self, now_ms: u32, spec: ScrollbarSpec) -> Option<u32> {
+        if self.needs_wake && self.visible {
+            let elapsed = now_ms.wrapping_sub(self.last_activity_ms);
+            Some(spec.hide_delay_ms.saturating_sub(elapsed))
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod scrollbar_tests {
+    use super::*;
+
+    #[test]
+    fn exact_fit_resets_offset_and_cancels_wake() {
+        let spec = ScrollbarSpec::default();
+        let mut state = ScrollbarState {
+            offset_px: 42,
+            visible: true,
+            last_activity_ms: 100,
+            needs_wake: true,
+        };
+        assert_eq!(state.update(120, 120, true, 150, spec), None);
+        assert_eq!(state.offset_px, 0);
+        assert!(!state.visible);
+        assert!(!state.needs_wake);
+        assert_eq!(state.next_wake_ms(150, spec), None);
+    }
+
+    #[test]
+    fn one_pixel_overflow_shows_scrollbar_within_track() {
+        let spec = ScrollbarSpec::default();
+        let mut state = ScrollbarState::default();
+        let m = state.update(100, 101, true, 0, spec).expect("overflows by 1 px");
+        assert_eq!(m.max_offset, 1);
+        assert!(m.visible);
+        assert!(m.needs_wake);
+        assert_eq!(m.thumb_pos + m.thumb_len, 100 - (100 - m.thumb_len));
+        assert!(m.thumb_len >= spec.min_thumb && m.thumb_len <= 100);
+        assert_eq!(state.next_wake_ms(200, spec), Some(400));
+    }
+
+    #[test]
+    fn long_content_clamps_thumb_to_min_thumb() {
+        let spec = ScrollbarSpec {
+            min_thumb: 14,
+            ..ScrollbarSpec::default()
+        };
+        let mut state = ScrollbarState {
+            offset_px: 5000,
+            ..ScrollbarState::default()
+        };
+        let m = state.update(100, 10_000, true, 10, spec).expect("long content");
+        assert_eq!(m.thumb_len, 14);
+        assert_eq!(m.offset_px, 5000);
+        assert!(m.thumb_pos >= 0 && m.thumb_pos + m.thumb_len <= 100);
+    }
+
+    #[test]
+    fn content_width_is_stable_across_visibility_and_modes() {
+        let overlay = ScrollbarSpec {
+            mode: ScrollbarMode::Overlay,
+            gutter_width: 10,
+            ..ScrollbarSpec::default()
+        };
+        let reserved = ScrollbarSpec {
+            mode: ScrollbarMode::Reserved,
+            gutter_width: 10,
+            ..ScrollbarSpec::default()
+        };
+        assert_eq!(ScrollbarState::content_width(128, overlay), 128);
+        assert_eq!(ScrollbarState::content_width(128, reserved), 118);
+
+        let mut state = ScrollbarState::default();
+        let _ = state.update(100, 200, true, 0, reserved);
+        assert!(state.visible);
+        let w_visible = ScrollbarState::content_width(128, reserved);
+        let _ = state.update(100, 200, false, reserved.hide_delay_ms, reserved);
+        assert!(!state.visible);
+        assert!(!state.needs_wake);
+        let w_hidden = ScrollbarState::content_width(128, reserved);
+        assert_eq!(w_visible, w_hidden);
+    }
+}
