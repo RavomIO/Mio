@@ -24,6 +24,7 @@ pub mod pixel;
 pub mod popup;
 pub mod render;
 pub mod surface;
+pub mod term_cell;
 pub mod text;
 pub mod thumb_cache;
 pub mod tier;
