@@ -422,3 +422,9 @@ pub use render::{
 
 pub mod lazy_page;
 pub use lazy_page::{LazyPageHost, LifecycleEvent, PageDef, PageError, PageStats};
+
+pub mod relayout;
+pub use relayout::{
+    DEFAULT_MAX_RELAYOUT_PASSES, DiscardReason, RelayoutDiagnostic, RelayoutPass, RelayoutStatus,
+    render_mono_pages_bounded, render_strips_bounded, run_bounded_relayout,
+};
