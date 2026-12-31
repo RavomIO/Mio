@@ -7,6 +7,89 @@
 use crate::IRect;
 use crate::pixel::{Color, Pixel};
 
+/// Pixel packing format for paletted indexed color bitmaps.
+///
+/// Kept separate from grayscale alpha masks (`Canvas::blend_alpha_mask`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum IndexedFormat {
+    /// 4 bits per pixel, two pixels per byte (high nibble = even/left, low nibble = odd/right).
+    /// Minimum row stride is `width.div_ceil(2)` bytes.
+    Indexed4,
+    /// 8 bits per pixel, one byte per pixel.
+    /// Minimum row stride is `width` bytes.
+    Indexed8,
+}
+
+/// Paletted indexed color bitmap resource with optional transparent index.
+///
+/// Allows reusing the same index buffer across multiple theme palettes.
+/// Kept distinct from grayscale alpha masks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndexedBitmap<'a> {
+    pub width: usize,
+    pub height: usize,
+    pub stride: usize,
+    pub format: IndexedFormat,
+    pub data: &'a [u8],
+    pub transparent: Option<u8>,
+}
+
+impl<'a> IndexedBitmap<'a> {
+    /// Creates a tightly row-packed `Indexed4` bitmap (`stride = width.div_ceil(2)`).
+    pub const fn indexed4(
+        width: usize,
+        height: usize,
+        data: &'a [u8],
+        transparent: Option<u8>,
+    ) -> Self {
+        Self {
+            width,
+            height,
+            stride: width.div_ceil(2),
+            format: IndexedFormat::Indexed4,
+            data,
+            transparent,
+        }
+    }
+
+    /// Creates a tightly row-packed `Indexed8` bitmap (`stride = width`).
+    pub const fn indexed8(
+        width: usize,
+        height: usize,
+        data: &'a [u8],
+        transparent: Option<u8>,
+    ) -> Self {
+        Self {
+            width,
+            height,
+            stride: width,
+            format: IndexedFormat::Indexed8,
+            data,
+            transparent,
+        }
+    }
+
+    /// Creates an indexed bitmap with an explicit row stride in bytes (for row padding).
+    pub const fn with_stride(
+        width: usize,
+        height: usize,
+        stride: usize,
+        format: IndexedFormat,
+        data: &'a [u8],
+        transparent: Option<u8>,
+    ) -> Self {
+        Self {
+            width,
+            height,
+            stride,
+            format,
+            data,
+            transparent,
+        }
+    }
+}
+
 /// Unified CPU drawing target clipped to a physical-pixel tile/strip/page.
 pub trait Canvas {
     /// Physical-pixel bounds currently backed by this buffer.
@@ -218,6 +301,73 @@ pub trait Canvas {
                     self.set_pixel(px, py, fg);
                 } else if let Some(bg_color) = bg {
                     self.set_pixel(px, py, bg_color);
+                }
+            }
+        }
+    }
+
+    /// Draws a paletted indexed color bitmap (`Indexed4` or `Indexed8`) at `pos` using `palette`.
+    ///
+    /// Pixels matching `bitmap.transparent` or whose index is out of bounds for `palette`
+    /// are skipped. Rows advance by `bitmap.stride` bytes (clamped up to the minimum packed
+    /// row width), supporting odd widths and row padding.
+    fn draw_indexed_bitmap(
+        &mut self,
+        pos: (i32, i32),
+        bitmap: &IndexedBitmap<'_>,
+        palette: &[Color],
+    ) {
+        if bitmap.width == 0 || bitmap.height == 0 || palette.is_empty() {
+            return;
+        }
+        let (Ok(w), Ok(h)) = (i32::try_from(bitmap.width), i32::try_from(bitmap.height)) else {
+            return;
+        };
+        let target = IRect::new(pos.0, pos.1, w, h).intersect(self.clip_rect());
+        if target.is_empty() {
+            return;
+        }
+        let min_stride = match bitmap.format {
+            IndexedFormat::Indexed4 => bitmap.width.div_ceil(2),
+            IndexedFormat::Indexed8 => bitmap.width,
+        };
+        let stride = bitmap.stride.max(min_stride);
+        for py in target.y0..target.y1 {
+            let row = py.abs_diff(pos.1) as usize;
+            let Some(row_start) = row.checked_mul(stride) else {
+                continue;
+            };
+            for px in target.x0..target.x1 {
+                let col = px.abs_diff(pos.0) as usize;
+                let idx = match bitmap.format {
+                    IndexedFormat::Indexed4 => {
+                        let Some(byte_idx) = row_start.checked_add(col >> 1) else {
+                            continue;
+                        };
+                        let Some(&byte) = bitmap.data.get(byte_idx) else {
+                            continue;
+                        };
+                        if (col & 1) == 0 {
+                            byte >> 4
+                        } else {
+                            byte & 0x0f
+                        }
+                    }
+                    IndexedFormat::Indexed8 => {
+                        let Some(byte_idx) = row_start.checked_add(col) else {
+                            continue;
+                        };
+                        let Some(&byte) = bitmap.data.get(byte_idx) else {
+                            continue;
+                        };
+                        byte
+                    }
+                };
+                if bitmap.transparent == Some(idx) {
+                    continue;
+                }
+                if let Some(&color) = palette.get(idx as usize) {
+                    self.set_pixel(px, py, color);
                 }
             }
         }
@@ -1279,5 +1429,111 @@ mod mask_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn indexed4_and_indexed8_match_expanded_rgb565() {
+        use crate::Rgb565;
+
+        let bg = Color::rgb(0x10, 0x20, 0x30);
+        let pal_a = [
+            Color::rgb(0x00, 0x00, 0x00),
+            Color::rgb(0xf8, 0x00, 0x00),
+            Color::rgb(0x00, 0xfc, 0x00),
+            Color::rgb(0x00, 0x00, 0xf8),
+        ];
+        let pal_b = [
+            Color::rgb(0xff, 0xff, 0x00),
+            Color::rgb(0x00, 0xff, 0xff),
+            Color::rgb(0xff, 0x00, 0xff),
+            Color::rgb(0xff, 0xff, 0xff),
+        ];
+
+        // 5x3 odd-width image with transparent index 0 and out-of-range index 5 (short palette)
+        let rows: [[u8; 5]; 3] = [
+            [0, 1, 2, 3, 5],
+            [1, 0, 3, 2, 1],
+            [2, 3, 0, 5, 2],
+        ];
+
+        // Indexed4 with 1 extra padding byte per row (min_stride = 3, padded stride = 4)
+        let data4: [u8; 12] = [
+            0x01, 0x23, 0x5f, 0xaa,
+            0x10, 0x32, 0x1f, 0xbb,
+            0x23, 0x05, 0x2f, 0xcc,
+        ];
+        let bmp4 = IndexedBitmap::with_stride(5, 3, 4, IndexedFormat::Indexed4, &data4, Some(0));
+
+        // Indexed8 with 2 extra padding bytes per row (min_stride = 5, padded stride = 7)
+        let data8: [u8; 21] = [
+            0, 1, 2, 3, 5, 0xde, 0xad,
+            1, 0, 3, 2, 1, 0xbe, 0xef,
+            2, 3, 0, 5, 2, 0xca, 0xfe,
+        ];
+        let bmp8 = IndexedBitmap::with_stride(5, 3, 7, IndexedFormat::Indexed8, &data8, Some(0));
+
+        let rect = IRect::new(0, 0, 8, 5);
+        for &(ox, oy, clip) in &[
+            (1, 1, rect),
+            (-2, 1, rect),                    // left clipping
+            (5, 1, rect),                     // right clipping
+            (2, 1, IRect::new(3, 1, 3, 3)),   // sub-rect left+right clipping
+        ] {
+            for pal in [&pal_a[..], &pal_b[..]] {
+                let mut ref_buf = [Rgb565::from_color(bg); 40];
+                for y in 0..3i32 {
+                    for x in 0..5i32 {
+                        let px = ox + x;
+                        let py = oy + y;
+                        if !clip.contains(px, py) {
+                            continue;
+                        }
+                        let idx = rows[y as usize][x as usize];
+                        if idx == 0 {
+                            continue;
+                        }
+                        if let Some(&c) = pal.get(idx as usize) {
+                            ref_buf[(py * 8 + px) as usize] = Rgb565::from_color(c);
+                        }
+                    }
+                }
+
+                let mut buf4 = [Rgb565::from_color(bg); 40];
+                let mut strip4 = StripBuffer::new(rect, &mut buf4).unwrap();
+                ClippedCanvas::new(&mut strip4, clip).draw_indexed_bitmap((ox, oy), &bmp4, pal);
+                assert_eq!(buf4, ref_buf, "Indexed4 mismatch at ({ox},{oy}) clip={clip:?}");
+
+                let mut buf8 = [Rgb565::from_color(bg); 40];
+                let mut strip8 = StripBuffer::new(rect, &mut buf8).unwrap();
+                ClippedCanvas::new(&mut strip8, clip).draw_indexed_bitmap((ox, oy), &bmp8, pal);
+                assert_eq!(buf8, ref_buf, "Indexed8 mismatch at ({ox},{oy}) clip={clip:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn indexed_bitmap_edge_cases_empty_and_no_transparency() {
+        use crate::Rgb565;
+
+        let rect = IRect::new(0, 0, 4, 2);
+        let bg = Color::BLACK;
+        let pal = [Color::rgb(0xff, 0x00, 0x00), Color::rgb(0x00, 0xff, 0x00)];
+
+        let data = [0x01u8, 0x10];
+        let bmp = IndexedBitmap::indexed4(2, 2, &data, None);
+        let mut buf = [Rgb565::from_color(bg); 8];
+        let mut strip = StripBuffer::new(rect, &mut buf).unwrap();
+        strip.draw_indexed_bitmap((0, 0), &bmp, &pal);
+        assert_eq!(buf[0], Rgb565::from_color(pal[0]));
+        assert_eq!(buf[1], Rgb565::from_color(pal[1]));
+        assert_eq!(buf[4], Rgb565::from_color(pal[1]));
+        assert_eq!(buf[5], Rgb565::from_color(pal[0]));
+
+        // Empty palette or zero-size bitmap must not panic or modify pixels.
+        let mut untouched = [Rgb565::from_color(bg); 8];
+        let mut strip2 = StripBuffer::new(rect, &mut untouched).unwrap();
+        strip2.draw_indexed_bitmap((0, 0), &bmp, &[]);
+        strip2.draw_indexed_bitmap((0, 0), &IndexedBitmap::indexed8(0, 2, &[], None), &pal);
+        assert_eq!(untouched, [Rgb565::from_color(bg); 8]);
     }
 }
