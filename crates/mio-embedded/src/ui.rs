@@ -625,6 +625,9 @@ impl Style {
     }
 }
 
+/// Maximum explicit keys tracked per frame for zero-heap duplicate-key diagnostics.
+const MAX_SEEN_KEYS: usize = 32;
+
 /// Immediate-mode UI builder bound to a [`Canvas`] (strip, OLED page, or full surface).
 pub struct Ui<'a, C: Canvas + ?Sized> {
     canvas: &'a mut C,
@@ -642,6 +645,13 @@ pub struct Ui<'a, C: Canvas + ?Sized> {
     focus_cursor: usize,
     adjust_delta: i32,
     anim_seq: usize,
+    anim_scope: AnimKey,
+    explicit_key: Option<AnimKey>,
+    focus_key: Option<AnimKey>,
+    pressed_key: Option<AnimKey>,
+    duplicate_keys: usize,
+    seen_keys: [u64; MAX_SEEN_KEYS],
+    seen_key_count: usize,
 }
 
 impl<'a, C: Canvas + ?Sized> Ui<'a, C> {
@@ -663,6 +673,13 @@ impl<'a, C: Canvas + ?Sized> Ui<'a, C> {
             focus_cursor: 0,
             adjust_delta: 0,
             anim_seq: 0,
+            anim_scope: AnimKey::ROOT,
+            explicit_key: None,
+            focus_key: None,
+            pressed_key: None,
+            duplicate_keys: 0,
+            seen_keys: [0; MAX_SEEN_KEYS],
+            seen_key_count: 0,
         }
     }
 
@@ -744,9 +761,81 @@ impl<'a, C: Canvas + ?Sized> Ui<'a, C> {
     }
 
     fn next_widget_key(&mut self, tag: &[u8]) -> AnimKey {
+        if let Some(k) = self.explicit_key {
+            return k.combine(AnimKey::from_bytes(tag));
+        }
         let seq = self.anim_seq;
         self.anim_seq = self.anim_seq.wrapping_add(1);
         AnimKey::from_bytes(tag).with_index(seq)
+    }
+
+    fn record_explicit_key(&mut self, key: AnimKey) {
+        let mut i = 0;
+        while i < self.seen_key_count {
+            if self.seen_keys[i] == key.0 {
+                self.duplicate_keys = self.duplicate_keys.saturating_add(1);
+                return;
+            }
+            i += 1;
+        }
+        if self.seen_key_count < MAX_SEEN_KEYS {
+            self.seen_keys[self.seen_key_count] = key.0;
+            self.seen_key_count += 1;
+        }
+    }
+
+    /// Sets the currently focused stable business key (follows items across reorders/inserts).
+    #[inline]
+    pub fn with_focus_key(mut self, key: impl Into<AnimKey>) -> Self {
+        self.focus_key = Some(key.into());
+        self
+    }
+
+    /// Sets the currently pressed stable business key (follows items across reorders/inserts).
+    #[inline]
+    pub fn with_pressed_key(mut self, key: impl Into<AnimKey>) -> Self {
+        self.pressed_key = Some(key.into());
+        self
+    }
+
+    /// Runs `f` with a child animation scope combined with the current parent scope.
+    pub fn with_key_scope(&mut self, scope: impl Into<AnimKey>, f: impl FnOnce(&mut Self)) {
+        let prev_scope = self.anim_scope;
+        self.anim_scope = prev_scope.combine(scope.into());
+        f(self);
+        self.anim_scope = prev_scope;
+    }
+
+    /// Runs `f` with an explicit business key combined with the current parent scope.
+    ///
+    /// Duplicate combined keys within the same frame increment [`Self::duplicate_key_count`].
+    pub fn with_key(&mut self, key: impl Into<AnimKey>, f: impl FnOnce(&mut Self)) {
+        let prev_key = self.explicit_key;
+        let combined = self.anim_scope.combine(key.into());
+        self.record_explicit_key(combined);
+        self.explicit_key = Some(combined);
+        f(self);
+        self.explicit_key = prev_key;
+    }
+
+    /// Number of duplicate explicit keys detected in this frame.
+    #[inline]
+    pub const fn duplicate_key_count(&self) -> usize {
+        self.duplicate_keys
+    }
+
+    /// Returns `true` if `key` (combined with the current scope) matches the focused key.
+    #[inline]
+    pub fn is_key_focused(&self, key: impl Into<AnimKey>) -> bool {
+        let combined = self.anim_scope.combine(key.into());
+        self.focus_key == Some(combined)
+    }
+
+    /// Returns `true` if `key` (combined with the current scope) matches the pressed key.
+    #[inline]
+    pub fn is_key_pressed(&self, key: impl Into<AnimKey>) -> bool {
+        let combined = self.anim_scope.combine(key.into());
+        self.pressed_key == Some(combined)
     }
 
     /// Eases a scalar value toward `target` using [`Motion::DEFAULT`] (`120 ms` `EaseOut`, matches `cpui::Ui::animate`).
@@ -866,10 +955,20 @@ impl<'a, C: Canvas + ?Sized> Ui<'a, C> {
             focus_cursor: self.focus_cursor,
             adjust_delta: self.adjust_delta,
             anim_seq: self.anim_seq,
+            anim_scope: self.anim_scope,
+            explicit_key: self.explicit_key,
+            focus_key: self.focus_key,
+            pressed_key: self.pressed_key,
+            duplicate_keys: self.duplicate_keys,
+            seen_keys: self.seen_keys,
+            seen_key_count: self.seen_key_count,
         };
         f(&mut child);
         self.focus_cursor = child.focus_cursor;
         self.anim_seq = child.anim_seq;
+        self.duplicate_keys = child.duplicate_keys;
+        self.seen_keys = child.seen_keys;
+        self.seen_key_count = child.seen_key_count;
         outer
     }
 
@@ -892,10 +991,20 @@ impl<'a, C: Canvas + ?Sized> Ui<'a, C> {
             focus_cursor: self.focus_cursor,
             adjust_delta: self.adjust_delta,
             anim_seq: self.anim_seq,
+            anim_scope: self.anim_scope,
+            explicit_key: self.explicit_key,
+            focus_key: self.focus_key,
+            pressed_key: self.pressed_key,
+            duplicate_keys: self.duplicate_keys,
+            seen_keys: self.seen_keys,
+            seen_key_count: self.seen_key_count,
         };
         f(&mut child);
         self.focus_cursor = child.focus_cursor;
         self.anim_seq = child.anim_seq;
+        self.duplicate_keys = child.duplicate_keys;
+        self.seen_keys = child.seen_keys;
+        self.seen_key_count = child.seen_key_count;
         rect
     }
 
@@ -1278,7 +1387,11 @@ impl<'a, C: Canvas + ?Sized> Ui<'a, C> {
             .input
             .pointer
             .is_some_and(|(px, py)| rect.contains(px, py));
-        let focused = my_idx == self.focus_index;
+        let focused = if let (Some(k), Some(fk)) = (self.explicit_key, self.focus_key) {
+            k == fk
+        } else {
+            my_idx == self.focus_index
+        };
         let clicked = (hovered && self.input.pointer_clicked) || (focused && self.input.confirm);
         (focused, hovered, clicked)
     }
@@ -2361,12 +2474,22 @@ impl<'a, C: Canvas + ?Sized> Ui<'a, C> {
                 focus_cursor: self.focus_cursor,
                 adjust_delta: if *open { self.adjust_delta } else { 0 },
                 anim_seq: self.anim_seq,
+                anim_scope: self.anim_scope,
+                explicit_key: self.explicit_key,
+                focus_key: self.focus_key,
+                pressed_key: self.pressed_key,
+                duplicate_keys: self.duplicate_keys,
+                seen_keys: self.seen_keys,
+                seen_key_count: self.seen_key_count,
             };
             f(&mut child_ui);
             if *open {
                 self.focus_cursor = child_ui.focus_cursor;
             }
             self.anim_seq = child_ui.anim_seq;
+            self.duplicate_keys = child_ui.duplicate_keys;
+            self.seen_keys = child_ui.seen_keys;
+            self.seen_key_count = child_ui.seen_key_count;
         }
 
         Response {
