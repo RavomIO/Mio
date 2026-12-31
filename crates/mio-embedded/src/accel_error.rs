@@ -1,0 +1,1031 @@
+//! Hardware 2D GPU / Blitter acceleration (`STM32 DMA2D`, `ESP32-P4 PPA`, `NXP PXP/VGLite`)
+//! and asynchronous SPI/LCD DMA ping-pong double-strip pipeline.
+//!
+//! Zero heap allocation (`#![no_std]`):
+//! - [`HwAccel2d`] offloads `fill_rect` (`R2M`), rectangular `copy_blit` (`M2M`), and `4-bpp`/`8-bpp`
+//!   anti-aliased CJK glyph blending (`DMA2D CM_A4` / `CM_A8` `M2M_BLEND`) with automatic CPU fallback.
+//! - [`AsyncDisplaySink`] + [`render_strips_dma_ping_pong`] overlap CPU rendering of strip `N + 1`
+//!   in buffer B while DMA shifts out strip `N` from buffer A (`T_frame = max(T_cpu, T_dma)`).
+
+use crate::IRect;
+use crate::damage::{DamageList, StripIter};
+use crate::pixel::{Color, Pixel};
+use crate::render::FrameStats;
+use crate::surface::{Canvas, StripBuffer, unpack_alpha_sample};
+
+/// Hardware offload counters collected during a render pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct AccelStats {
+    /// Rectangular fills executed by the 2D hardware blitter (`DMA2D R2M`).
+    pub hw_fills: u32,
+    /// Rectangular pixel copies executed by the 2D hardware blitter (`DMA2D M2M`).
+    pub hw_blits: u32,
+    /// Anti-aliased (`A4` / `A8`) glyph or mask blends executed by hardware (`DMA2D M2M_BLEND`).
+    pub hw_alpha_blends: u32,
+    /// Operations handled by the transparent CPU fallback path.
+    pub cpu_fallbacks: u32,
+}
+
+impl AccelStats {
+    #[inline]
+    pub fn accumulate(&mut self, other: Self) {
+        self.hw_fills += other.hw_fills;
+        self.hw_blits += other.hw_blits;
+        self.hw_alpha_blends += other.hw_alpha_blends;
+        self.cpu_fallbacks += other.cpu_fallbacks;
+    }
+}
+
+/// Hardware 2D accelerator outcome distinguishing clean refusal from partial-write failure.
+///
+/// Unlike [`HwAccel2d`], which returns `bool` and assumes `false` never touched the destination,
+/// [`CheckedHwAccel2d`] lets drivers report [`HwAccelError::PartialWrite`] so callers never run a
+/// CPU fallback on top of a partially modified buffer (preventing double-blending of translucent
+/// masks).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum HwAccelError {
+    /// Hardware declined the operation without modifying the destination buffer.
+    ///
+    /// It is safe to fall back to the CPU implementation on the same buffer.
+    Declined,
+    /// Hardware failed after potentially modifying part of the destination buffer.
+    ///
+    /// CPU fallback must NOT run directly on this buffer; callers must rebuild the strip or
+    /// surface this error upward.
+    PartialWrite,
+}
+
+/// Checked variant of [`HwAccel2d`] that distinguishes clean refusal from partial writes.
+pub trait CheckedHwAccel2d<P: Pixel> {
+    /// Fills `local_rect` (in buffer-local coordinates `[0..stride) × [0..rows)`) with `color`.
+    fn try_hw_fill_rect(
+        &mut self,
+        dst: &mut [P],
+        stride: usize,
+        local_rect: IRect,
+        color: Color,
+    ) -> Result<(), HwAccelError>;
+
+    /// Copies `src_rect` from `src` (`src_stride`) to `dst_pos` in `dst` (`dst_stride`).
+    fn try_hw_copy_blit(
+        &mut self,
+        _dst: &mut [P],
+        _dst_stride: usize,
+        _dst_pos: (i32, i32),
+        _src: &[P],
+        _src_stride: usize,
+        _src_rect: IRect,
+    ) -> Result<(), HwAccelError> {
+        Err(HwAccelError::Declined)
+    }
+
+    /// Blends a `4-bpp` (`CM_A4`) or `8-bpp` (`CM_A8`) alpha mask of `fg` onto `dst`.
+    #[allow(clippy::too_many_arguments)]
+    fn try_hw_blend_alpha_mask(
+        &mut self,
+        _dst: &mut [P],
+        _dst_stride: usize,
+        _clip_local: IRect,
+        _local_pos: (i32, i32),
+        _width: usize,
+        _height: usize,
+        _bpp: u8,
+        _packed: &[u8],
+        _fg: Color,
+    ) -> Result<(), HwAccelError> {
+        Err(HwAccelError::Declined)
+    }
+}
+
+/// Strip canvas backed by a caller-owned `&mut [P]` slice AND a [`CheckedHwAccel2d`] backend.
+///
+/// On [`HwAccelError::Declined`], transparently falls back to CPU on [`StripBuffer`].
+/// On [`HwAccelError::PartialWrite`], skips CPU fallback (preventing double-blending), records
+/// `last_error`, and returns `Err(HwAccelError::PartialWrite)` to the caller.
+pub struct CheckedAcceleratedStripBuffer<'a, P: Pixel, A: CheckedHwAccel2d<P>> {
+    strip: StripBuffer<'a, P>,
+    accel: &'a mut A,
+    stats: AccelStats,
+    last_error: Option<HwAccelError>,
+}
+
+impl<'a, P: Pixel, A: CheckedHwAccel2d<P>> CheckedAcceleratedStripBuffer<'a, P, A> {
+    /// Binds `rect` to `buf` with checked hardware 2D accelerator `accel`.
+    pub fn new(rect: IRect, buf: &'a mut [P], accel: &'a mut A) -> Option<Self> {
+        let strip = StripBuffer::new(rect, buf)?;
+        Some(Self {
+            strip,
+            accel,
+            stats: AccelStats::default(),
+            last_error: None,
+        })
+    }
+
+    #[inline]
+    pub fn rect(&self) -> IRect {
+        self.strip.rect()
+    }
+
+    #[inline]
+    pub fn pixels(&self) -> &[P] {
+        self.strip.pixels()
+    }
+
+    #[inline]
+    pub const fn stats(&self) -> AccelStats {
+        self.stats
+    }
+
+    #[inline]
+    pub const fn last_error(&self) -> Option<HwAccelError> {
+        self.last_error
+    }
+
+    /// Fills `rect` with `color`, falling back to CPU only on [`HwAccelError::Declined`].
+    pub fn try_fill_rect(&mut self, rect: IRect, color: Color) -> Result<(), HwAccelError> {
+        let sr = self.strip.rect();
+        let clipped = rect.intersect(sr);
+        if clipped.is_empty() {
+            return Ok(());
+        }
+        let local = IRect::new(
+            clipped.x0 - sr.x0,
+            clipped.y0 - sr.y0,
+            clipped.width(),
+            clipped.height(),
+        );
+        let stride = sr.width() as usize;
+        match self
+            .accel
+            .try_hw_fill_rect(self.strip.pixels_mut(), stride, local, color)
+        {
+            Ok(()) => {
+                self.stats.hw_fills += 1;
+                Ok(())
+            }
+            Err(HwAccelError::Declined) => {
+                self.stats.cpu_fallbacks += 1;
+                self.strip.fill_rect(clipped, color);
+                Ok(())
+            }
+            Err(err @ HwAccelError::PartialWrite) => {
+                self.last_error = Some(err);
+                Err(err)
+            }
+        }
+    }
+
+    /// Blits a source sprite/tile onto `dst_screen_pos`, falling back to CPU only on
+    /// [`HwAccelError::Declined`].
+    pub fn try_blit_pixels(
+        &mut self,
+        dst_screen_pos: (i32, i32),
+        src: &[P],
+        src_w: i32,
+        src_h: i32,
+    ) -> Result<(), HwAccelError> {
+        let dst_rect = IRect::new(dst_screen_pos.0, dst_screen_pos.1, src_w, src_h);
+        let strip_r = self.strip.rect();
+        let clipped = dst_rect.intersect(strip_r);
+        if clipped.is_empty() {
+            return Ok(());
+        }
+        let src_sub = IRect::new(
+            clipped.x0 - dst_screen_pos.0,
+            clipped.y0 - dst_screen_pos.1,
+            clipped.width(),
+            clipped.height(),
+        );
+        let local_dst = (clipped.x0 - strip_r.x0, clipped.y0 - strip_r.y0);
+        let dst_stride = strip_r.width() as usize;
+        match self.accel.try_hw_copy_blit(
+            self.strip.pixels_mut(),
+            dst_stride,
+            local_dst,
+            src,
+            src_w as usize,
+            src_sub,
+        ) {
+            Ok(()) => {
+                self.stats.hw_blits += 1;
+                Ok(())
+            }
+            Err(HwAccelError::Declined) => {
+                self.stats.cpu_fallbacks += 1;
+                let dst_slice = self.strip.pixels_mut();
+                for row in 0..(clipped.height() as usize) {
+                    let s_off =
+                        (src_sub.y0 as usize + row) * (src_w as usize) + (src_sub.x0 as usize);
+                    let d_off =
+                        (local_dst.1 as usize + row) * dst_stride + (local_dst.0 as usize);
+                    let w = clipped.width() as usize;
+                    dst_slice[d_off..d_off + w].copy_from_slice(&src[s_off..s_off + w]);
+                }
+                Ok(())
+            }
+            Err(err @ HwAccelError::PartialWrite) => {
+                self.last_error = Some(err);
+                Err(err)
+            }
+        }
+    }
+
+    /// Blends an alpha mask clipped to `clip`, falling back to CPU only on
+    /// [`HwAccelError::Declined`].
+    ///
+    /// On [`HwAccelError::PartialWrite`], no CPU fallback runs so translucent pixels are never
+    /// blended twice.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_blend_alpha_mask_clipped(
+        &mut self,
+        pos: (i32, i32),
+        width: usize,
+        height: usize,
+        bpp: u8,
+        packed: &[u8],
+        fg: Color,
+        clip: IRect,
+    ) -> Result<(), HwAccelError> {
+        if width == 0 || height == 0 {
+            return Ok(());
+        }
+        let (Ok(w), Ok(h)) = (i32::try_from(width), i32::try_from(height)) else {
+            return Ok(());
+        };
+        let sr = self.strip.rect();
+        let eff_clip = sr.intersect(clip);
+        let target = IRect::new(pos.0, pos.1, w, h).intersect(eff_clip);
+        if target.is_empty() {
+            return Ok(());
+        }
+        let clip_local = IRect::new(
+            eff_clip.x0 - sr.x0,
+            eff_clip.y0 - sr.y0,
+            eff_clip.width(),
+            eff_clip.height(),
+        );
+        let local_pos = (pos.0 - sr.x0, pos.1 - sr.y0);
+        let stride = sr.width() as usize;
+
+        if bpp == 4 || bpp == 8 {
+            match self.accel.try_hw_blend_alpha_mask(
+                self.strip.pixels_mut(),
+                stride,
+                clip_local,
+                local_pos,
+                width,
+                height,
+                bpp,
+                packed,
+                fg,
+            ) {
+                Ok(()) => {
+                    self.stats.hw_alpha_blends += 1;
+                    return Ok(());
+                }
+                Err(HwAccelError::Declined) => {}
+                Err(err @ HwAccelError::PartialWrite) => {
+                    self.last_error = Some(err);
+                    return Err(err);
+                }
+            }
+        }
+
+        self.stats.cpu_fallbacks += 1;
+        self.strip
+            .blend_alpha_mask_clipped(pos, width, height, bpp, packed, fg, eff_clip);
+        Ok(())
+    }
+}
+
+/// Hardware 2D graphics accelerator interface (STM32 Chrom-ART `DMA2D`, NXP `PXP`, ESP32-P4 `PPA`).
+///
+/// Each method returns `true` if the hardware engine completed the operation, or `false` to
+/// transparently fall back to the CPU implementation on [`StripBuffer`].
+pub trait HwAccel2d<P: Pixel> {
+    /// Fills `local_rect` (in buffer-local coordinates `[0..stride) × [0..rows)`) with `color`.
+    fn hw_fill_rect(
+        &mut self,
+        dst: &mut [P],
+        stride: usize,
+        local_rect: IRect,
+        color: Color,
+    ) -> bool;
+
+    /// Copies `src_rect` from `src` (`src_stride`) to `dst_pos` in `dst` (`dst_stride`).
+    fn hw_copy_blit(
+        &mut self,
+        _dst: &mut [P],
+        _dst_stride: usize,
+        _dst_pos: (i32, i32),
+        _src: &[P],
+        _src_stride: usize,
+        _src_rect: IRect,
+    ) -> bool {
+        false
+    }
+
+    /// Blends a `4-bpp` (`CM_A4`) or `8-bpp` (`CM_A8`) alpha mask of `fg` onto `dst`.
+    ///
+    /// `clip_local` is the buffer-local clip rectangle; `local_pos` is the mask's top-left corner
+    /// relative to the strip buffer origin `(strip.x0, strip.y0)`.
+    #[allow(clippy::too_many_arguments)]
+    fn hw_blend_alpha_mask(
+        &mut self,
+        _dst: &mut [P],
+        _dst_stride: usize,
+        _clip_local: IRect,
+        _local_pos: (i32, i32),
+        _width: usize,
+        _height: usize,
+        _bpp: u8,
+        _packed: &[u8],
+        _fg: Color,
+    ) -> bool {
+        false
+    }
+}
+
+/// Strip canvas backed by a caller-owned `&mut [P]` slice AND a hardware 2D accelerator `A`.
+pub struct AcceleratedStripBuffer<'a, P: Pixel, A: HwAccel2d<P>> {
+    strip: StripBuffer<'a, P>,
+    accel: &'a mut A,
+    stats: AccelStats,
+}
+
+impl<'a, P: Pixel, A: HwAccel2d<P>> AcceleratedStripBuffer<'a, P, A> {
+    /// Binds `rect` to `buf` with hardware 2D accelerator `accel`.
+    pub fn new(rect: IRect, buf: &'a mut [P], accel: &'a mut A) -> Option<Self> {
+        let strip = StripBuffer::new(rect, buf)?;
+        Some(Self {
+            strip,
+            accel,
+            stats: AccelStats::default(),
+        })
+    }
+
+    #[inline]
+    pub fn rect(&self) -> IRect {
+        self.strip.rect()
+    }
+
+    #[inline]
+    pub fn pixels(&self) -> &[P] {
+        self.strip.pixels()
+    }
+
+    #[inline]
+    pub const fn stats(&self) -> AccelStats {
+        self.stats
+    }
+
+    /// Blits a source sprite/tile (`src`, `src_stride`) onto `dst_screen_pos`, using `DMA2D M2M`
+    /// when accepted by [`HwAccel2d::hw_copy_blit`] and CPU fallback otherwise.
+    pub fn blit_pixels(&mut self, dst_screen_pos: (i32, i32), src: &[P], src_w: i32, src_h: i32) {
+        let dst_rect = IRect::new(dst_screen_pos.0, dst_screen_pos.1, src_w, src_h);
+        let strip_r = self.strip.rect();
+        let clipped = dst_rect.intersect(strip_r);
+        if clipped.is_empty() {
+            return;
+        }
+        let src_sub = IRect::new(
+            clipped.x0 - dst_screen_pos.0,
+            clipped.y0 - dst_screen_pos.1,
+            clipped.width(),
+            clipped.height(),
+        );
+        let local_dst = (clipped.x0 - strip_r.x0, clipped.y0 - strip_r.y0);
+        let dst_stride = strip_r.width() as usize;
+        if self.accel.hw_copy_blit(
+            self.strip.pixels_mut(),
+            dst_stride,
+            local_dst,
+            src,
+            src_w as usize,
+            src_sub,
+        ) {
+            self.stats.hw_blits += 1;
+        } else {
+            self.stats.cpu_fallbacks += 1;
+            let dst_slice = self.strip.pixels_mut();
+            for row in 0..(clipped.height() as usize) {
+                let s_off = (src_sub.y0 as usize + row) * (src_w as usize) + (src_sub.x0 as usize);
+                let d_off = (local_dst.1 as usize + row) * dst_stride + (local_dst.0 as usize);
+                let w = clipped.width() as usize;
+                dst_slice[d_off..d_off + w].copy_from_slice(&src[s_off..s_off + w]);
+            }
+        }
+    }
+}
+
+impl<P: Pixel, A: HwAccel2d<P>> Canvas for AcceleratedStripBuffer<'_, P, A> {
+    #[inline]
+    fn clip_rect(&self) -> IRect {
+        self.strip.clip_rect()
+    }
+
+    fn clear(&mut self, color: Color) {
+        let r = self.strip.rect();
+        let local = IRect::new(0, 0, r.width(), r.height());
+        let stride = r.width() as usize;
+        if self
+            .accel
+            .hw_fill_rect(self.strip.pixels_mut(), stride, local, color)
+        {
+            self.stats.hw_fills += 1;
+        } else {
+            self.stats.cpu_fallbacks += 1;
+            self.strip.clear(color);
+        }
+    }
+
+    #[inline]
+    fn set_pixel(&mut self, x: i32, y: i32, color: Color) {
+        self.strip.set_pixel(x, y, color);
+    }
+
+    #[inline]
+    fn blend_pixel(&mut self, x: i32, y: i32, fg: Color, alpha: u8) {
+        self.strip.blend_pixel(x, y, fg, alpha);
+    }
+
+    fn fill_rect(&mut self, rect: IRect, color: Color) {
+        let sr = self.strip.rect();
+        let clipped = rect.intersect(sr);
+        if clipped.is_empty() {
+            return;
+        }
+        let local = IRect::new(
+            clipped.x0 - sr.x0,
+            clipped.y0 - sr.y0,
+            clipped.width(),
+            clipped.height(),
+        );
+        let stride = sr.width() as usize;
+        if self
+            .accel
+            .hw_fill_rect(self.strip.pixels_mut(), stride, local, color)
+        {
+            self.stats.hw_fills += 1;
+        } else {
+            self.stats.cpu_fallbacks += 1;
+            self.strip.fill_rect(clipped, color);
+        }
+    }
+
+    fn blend_alpha_mask(
+        &mut self,
+        pos: (i32, i32),
+        width: usize,
+        height: usize,
+        bpp: u8,
+        packed: &[u8],
+        fg: Color,
+    ) {
+        self.blend_alpha_mask_clipped(pos, width, height, bpp, packed, fg, self.strip.rect());
+    }
+
+    fn blend_alpha_mask_clipped(
+        &mut self,
+        pos: (i32, i32),
+        width: usize,
+        height: usize,
+        bpp: u8,
+        packed: &[u8],
+        fg: Color,
+        clip: IRect,
+    ) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        let (Ok(w), Ok(h)) = (i32::try_from(width), i32::try_from(height)) else {
+            return;
+        };
+        let sr = self.strip.rect();
+        let eff_clip = sr.intersect(clip);
+        let target = IRect::new(pos.0, pos.1, w, h).intersect(eff_clip);
+        if target.is_empty() {
+            return;
+        }
+        let clip_local = IRect::new(
+            eff_clip.x0 - sr.x0,
+            eff_clip.y0 - sr.y0,
+            eff_clip.width(),
+            eff_clip.height(),
+        );
+        let local_pos = (pos.0 - sr.x0, pos.1 - sr.y0);
+        let stride = sr.width() as usize;
+
+        if (bpp == 4 || bpp == 8)
+            && self.accel.hw_blend_alpha_mask(
+                self.strip.pixels_mut(),
+                stride,
+                clip_local,
+                local_pos,
+                width,
+                height,
+                bpp,
+                packed,
+                fg,
+            )
+        {
+            self.stats.hw_alpha_blends += 1;
+        } else {
+            self.stats.cpu_fallbacks += 1;
+            self.strip
+                .blend_alpha_mask_clipped(pos, width, height, bpp, packed, fg, eff_clip);
+        }
+    }
+}
+
+/// Reference Chrom-ART `DMA2D` / `PXP` blitter engine supporting `R2M` fill, `M2M` blit, and
+/// `CM_A4` (`4-bpp`) / `CM_A8` (`8-bpp`) anti-aliased CJK glyph blending.
+///
+/// Useful for QEMU bare-metal verification, desktop profiling, and as a register-level template
+/// for STM32H7 `DMA2D` (`0x5200_1000`) / ESP32-P4 `PPA`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ChromArt2dSim {
+    pub min_hw_area: i32,
+}
+
+impl ChromArt2dSim {
+    /// Offloads fills/blits with area `>= min_hw_area` pixels (matching real DMA2D setup threshold).
+    #[inline]
+    pub const fn new(min_hw_area: i32) -> Self {
+        Self { min_hw_area }
+    }
+}
+
+impl<P: Pixel> HwAccel2d<P> for ChromArt2dSim {
+    fn hw_fill_rect(
+        &mut self,
+        dst: &mut [P],
+        stride: usize,
+        local_rect: IRect,
+        color: Color,
+    ) -> bool {
+        if local_rect.width() * local_rect.height() < self.min_hw_area {
+            return false;
+        }
+        let px = P::from_color(color);
+        let x0 = local_rect.x0 as usize;
+        let x1 = local_rect.x1 as usize;
+        for y in (local_rect.y0 as usize)..(local_rect.y1 as usize) {
+            let off = y * stride;
+            dst[off + x0..off + x1].fill(px);
+        }
+        true
+    }
+
+    fn hw_copy_blit(
+        &mut self,
+        dst: &mut [P],
+        dst_stride: usize,
+        dst_pos: (i32, i32),
+        src: &[P],
+        src_stride: usize,
+        src_rect: IRect,
+    ) -> bool {
+        if src_rect.is_empty() {
+            return false;
+        }
+        let w = src_rect.width() as usize;
+        for r in 0..(src_rect.height() as usize) {
+            let s_off = (src_rect.y0 as usize + r) * src_stride + (src_rect.x0 as usize);
+            let d_off = (dst_pos.1 as usize + r) * dst_stride + (dst_pos.0 as usize);
+            dst[d_off..d_off + w].copy_from_slice(&src[s_off..s_off + w]);
+        }
+        true
+    }
+
+    fn hw_blend_alpha_mask(
+        &mut self,
+        dst: &mut [P],
+        dst_stride: usize,
+        clip_local: IRect,
+        local_pos: (i32, i32),
+        width: usize,
+        height: usize,
+        bpp: u8,
+        packed: &[u8],
+        fg: Color,
+    ) -> bool {
+        if bpp != 4 && bpp != 8 {
+            return false;
+        }
+        let mask_rect = IRect::new(local_pos.0, local_pos.1, width as i32, height as i32);
+        let vis = mask_rect.intersect(clip_local);
+        if vis.is_empty() {
+            return true;
+        }
+        for ly in vis.y0..vis.y1 {
+            let m_row = (ly - local_pos.1) as usize;
+            let d_row_off = (ly as usize) * dst_stride;
+            for lx in vis.x0..vis.x1 {
+                let m_col = (lx - local_pos.0) as usize;
+                let a = unpack_alpha_sample(packed, m_row * width + m_col, bpp);
+                if a == 255 {
+                    dst[d_row_off + lx as usize] = P::from_color(fg);
+                } else if a > 0 {
+                    let bg = dst[d_row_off + lx as usize].to_color();
+                    dst[d_row_off + lx as usize] = P::from_color(Color::blend_over(bg, fg, a));
+                }
+            }
+        }
+        true
+    }
+}
+
+/// Non-blocking DMA display sink for ping-pong double-buffered strip streaming (SPI DMA / QSPI / LCD_CAM).
+///
+/// Safety / Lifetime contract enforced by [`render_strips_dma_ping_pong`]:
+/// The slice passed to [`Self::start_dma`] remains untouched and pinned at its stack address until
+/// [`Self::wait_dma_idle`] returns `Ok(())`.
+pub trait AsyncDisplaySink<P: Pixel> {
+    type Error;
+
+    /// Sets the display controller's address window to `rect` and starts an asynchronous DMA
+    /// transfer from `pixels` (`rect.width() * rect.height()` elements), returning immediately
+    /// while DMA shifts bytes out in the background.
+    fn start_dma(&mut self, rect: IRect, pixels: &[P]) -> Result<(), Self::Error>;
+
+    /// Waits until the previously started DMA transfer completes and releases the SPI/LCD bus.
+    fn wait_dma_idle(&mut self) -> Result<(), Self::Error>;
+}
+
+/// Extended frame statistics returned by [`render_strips_dma_ping_pong`] and [`render_strips_accelerated_dma`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct DmaFrameStats {
+    /// Base flush count, pixel count, and byte count.
+    pub frame: FrameStats,
+    /// Number of strips rendered by the CPU *concurrently* while the previous strip was still
+    /// transmitting over DMA (`flushes - 1` whenever `flushes >= 2`).
+    pub dma_overlapped_strips: u32,
+    /// 2D hardware blitter offload counters.
+    pub accel: AccelStats,
+}
+
+/// Ping-pong double-strip DMA renderer (`buf_a` + `buf_b`):
+///
+/// 1. Renders strip `0` into `buf_a` and kicks off `sink.start_dma(strip_0, buf_a)`.
+/// 2. **While DMA transmits `buf_a` in parallel**, renders strip `1` into `buf_b`, then awaits
+///    `sink.wait_dma_idle()` and immediately kicks off `sink.start_dma(strip_1, buf_b)`.
+/// 3. Alternates `buf_a` and `buf_b` across all dirty strips and awaits `wait_dma_idle()` once at the end.
+pub fn render_strips_dma_ping_pong<const N: usize, P, S, F>(
+    damage: &DamageList<N>,
+    clear_color: Color,
+    buf_a: &mut [P],
+    buf_b: &mut [P],
+    sink: &mut S,
+    mut draw: F,
+) -> Result<DmaFrameStats, S::Error>
+where
+    P: Pixel,
+    S: AsyncDisplaySink<P>,
+    F: FnMut(&mut StripBuffer<'_, P>),
+{
+    let mut out = DmaFrameStats::default();
+    let pixel_bytes = core::mem::size_of::<P>() as u32;
+    let budget = buf_a.len().min(buf_b.len());
+    if budget == 0 {
+        return Ok(out);
+    }
+
+    let mut use_b = false;
+    let mut dma_in_flight = false;
+
+    for &dirty in damage.as_slice() {
+        for strip in StripIter::by_pixel_budget(dirty, budget) {
+            let count = (strip.width() as usize) * (strip.height() as usize);
+            // Render into the inactive ping-pong buffer WHILE the other buffer is in DMA flight!
+            if use_b {
+                if let Some(mut canvas) = StripBuffer::new(strip, &mut buf_b[..count]) {
+                    canvas.clear(clear_color);
+                    draw(&mut canvas);
+                }
+                if dma_in_flight {
+                    out.dma_overlapped_strips += 1;
+                    sink.wait_dma_idle()?;
+                }
+                sink.start_dma(strip, &buf_b[..count])?;
+            } else {
+                if let Some(mut canvas) = StripBuffer::new(strip, &mut buf_a[..count]) {
+                    canvas.clear(clear_color);
+                    draw(&mut canvas);
+                }
+                if dma_in_flight {
+                    out.dma_overlapped_strips += 1;
+                    sink.wait_dma_idle()?;
+                }
+                sink.start_dma(strip, &buf_a[..count])?;
+            }
+
+            dma_in_flight = true;
+            use_b = !use_b;
+            out.frame.flushes += 1;
+            out.frame.pixels += count as u32;
+            out.frame.bytes += (count as u32) * pixel_bytes;
+        }
+    }
+
+    if dma_in_flight {
+        sink.wait_dma_idle()?;
+    }
+
+    Ok(out)
+}
+
+/// Combined **Hardware 2D Blitter (`DMA2D`/`PXP`/`PPA`) + Ping-Pong SPI/LCD DMA** pipeline!
+///
+/// Uses `accel` (`HwAccel2d`) to accelerate `fill_rect`, `blit_pixels`, and `4/8-bpp` anti-aliased
+/// CJK glyph blending into `buf_a`/`buf_b` while overlapping SPI/LCD DMA transfers via `sink`.
+pub fn render_strips_accelerated_dma<const N: usize, P, A, S, F>(
+    damage: &DamageList<N>,
+    clear_color: Color,
+    buf_a: &mut [P],
+    buf_b: &mut [P],
+    accel: &mut A,
+    sink: &mut S,
+    mut draw: F,
+) -> Result<DmaFrameStats, S::Error>
+where
+    P: Pixel,
+    A: HwAccel2d<P>,
+    S: AsyncDisplaySink<P>,
+    F: FnMut(&mut AcceleratedStripBuffer<'_, P, A>),
+{
+    let mut out = DmaFrameStats::default();
+    let pixel_bytes = core::mem::size_of::<P>() as u32;
+    let budget = buf_a.len().min(buf_b.len());
+    if budget == 0 {
+        return Ok(out);
+    }
+
+    let mut use_b = false;
+    let mut dma_in_flight = false;
+
+    for &dirty in damage.as_slice() {
+        for strip in StripIter::by_pixel_budget(dirty, budget) {
+            let count = (strip.width() as usize) * (strip.height() as usize);
+            if use_b {
+                if let Some(mut canvas) =
+                    AcceleratedStripBuffer::new(strip, &mut buf_b[..count], accel)
+                {
+                    canvas.clear(clear_color);
+                    draw(&mut canvas);
+                    out.accel.accumulate(canvas.stats());
+                }
+                if dma_in_flight {
+                    out.dma_overlapped_strips += 1;
+                    sink.wait_dma_idle()?;
+                }
+                sink.start_dma(strip, &buf_b[..count])?;
+            } else {
+                if let Some(mut canvas) =
+                    AcceleratedStripBuffer::new(strip, &mut buf_a[..count], accel)
+                {
+                    canvas.clear(clear_color);
+                    draw(&mut canvas);
+                    out.accel.accumulate(canvas.stats());
+                }
+                if dma_in_flight {
+                    out.dma_overlapped_strips += 1;
+                    sink.wait_dma_idle()?;
+                }
+                sink.start_dma(strip, &buf_a[..count])?;
+            }
+
+            dma_in_flight = true;
+            use_b = !use_b;
+            out.frame.flushes += 1;
+            out.frame.pixels += count as u32;
+            out.frame.bytes += (count as u32) * pixel_bytes;
+        }
+    }
+
+    if dma_in_flight {
+        sink.wait_dma_idle()?;
+    }
+
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pixel::Rgb565;
+    use crate::surface::ClippedCanvas;
+
+    #[test]
+    fn accelerated_strip_buffer_forwards_clipped_alpha_mask() {
+        let mask_4bpp = [0x0f, 0x8c, 0xf4, 0x3a, 0xe7, 0x51, 0x9b, 0x26, 0xdf, 0x40];
+        let mask_1bpp = [0b1011_0101, 0b0110_1010, 0b1100_0011];
+        let strip_rect = IRect::new(4, 6, 12, 8);
+        let sub_clip = IRect::new(6, 7, 7, 5);
+        let fg = Color::rgb(0x40, 0xc0, 0xf0);
+        let bg = Rgb565(0x2104);
+
+        // 4-bpp hits HW alpha blend with properly clipped local rect.
+        let mut hw_buf = [bg; 96];
+        let mut ref_buf = [bg; 96];
+        let mut accel = ChromArt2dSim::new(0);
+        {
+            let mut canvas =
+                AcceleratedStripBuffer::new(strip_rect, &mut hw_buf, &mut accel).unwrap();
+            {
+                let mut clipped = ClippedCanvas::new(&mut canvas, sub_clip);
+                clipped.blend_alpha_mask((5, 6), 5, 4, 4, &mask_4bpp, fg);
+            }
+            assert_eq!(canvas.stats().hw_alpha_blends, 1);
+            assert_eq!(canvas.stats().cpu_fallbacks, 0);
+        }
+        {
+            let mut strip = StripBuffer::new(strip_rect, &mut ref_buf).unwrap();
+            let mut clipped = ClippedCanvas::new(&mut strip, sub_clip);
+            clipped.blend_alpha_mask((5, 6), 5, 4, 4, &mask_4bpp, fg);
+        }
+        assert_eq!(hw_buf, ref_buf);
+
+        // 1-bpp falls back cleanly to StripBuffer::blend_alpha_mask_clipped and matches bit-for-bit.
+        let mut hw_1bpp = [bg; 96];
+        let mut ref_1bpp = [bg; 96];
+        {
+            let mut canvas =
+                AcceleratedStripBuffer::new(strip_rect, &mut hw_1bpp, &mut accel).unwrap();
+            {
+                let mut clipped = ClippedCanvas::new(&mut canvas, sub_clip);
+                clipped.blend_alpha_mask((5, 6), 5, 4, 1, &mask_1bpp, fg);
+            }
+            assert_eq!(canvas.stats().hw_alpha_blends, 0);
+            assert_eq!(canvas.stats().cpu_fallbacks, 1);
+        }
+        {
+            let mut strip = StripBuffer::new(strip_rect, &mut ref_1bpp).unwrap();
+            let mut clipped = ClippedCanvas::new(&mut strip, sub_clip);
+            clipped.blend_alpha_mask((5, 6), 5, 4, 1, &mask_1bpp, fg);
+        }
+        assert_eq!(hw_1bpp, ref_1bpp);
+    }
+
+    #[derive(Clone, Copy)]
+    enum MockMode {
+        Accept,
+        Decline,
+        PartialWriteHalf,
+    }
+
+    struct MockCheckedAccel {
+        mode: MockMode,
+    }
+
+    impl CheckedHwAccel2d<Rgb565> for MockCheckedAccel {
+        fn try_hw_fill_rect(
+            &mut self,
+            _dst: &mut [Rgb565],
+            _stride: usize,
+            _local_rect: IRect,
+            _color: Color,
+        ) -> Result<(), HwAccelError> {
+            match self.mode {
+                MockMode::Accept => Ok(()),
+                MockMode::Decline => Err(HwAccelError::Declined),
+                MockMode::PartialWriteHalf => Err(HwAccelError::PartialWrite),
+            }
+        }
+
+        fn try_hw_blend_alpha_mask(
+            &mut self,
+            dst: &mut [Rgb565],
+            dst_stride: usize,
+            clip_local: IRect,
+            local_pos: (i32, i32),
+            width: usize,
+            height: usize,
+            bpp: u8,
+            packed: &[u8],
+            fg: Color,
+        ) -> Result<(), HwAccelError> {
+            match self.mode {
+                MockMode::Decline => Err(HwAccelError::Declined),
+                MockMode::Accept | MockMode::PartialWriteHalf => {
+                    let max_rows = if matches!(self.mode, MockMode::PartialWriteHalf) {
+                        height / 2
+                    } else {
+                        height
+                    };
+                    for row in 0..max_rows {
+                        let y = local_pos.1 + row as i32;
+                        if y < clip_local.y0 || y >= clip_local.y1 {
+                            continue;
+                        }
+                        for col in 0..width {
+                            let x = local_pos.0 + col as i32;
+                            if x < clip_local.x0 || x >= clip_local.x1 {
+                                continue;
+                            }
+                            let idx = row * width + col;
+                            let alpha = unpack_alpha_sample(packed, idx, bpp);
+                            if alpha > 0 {
+                                let off = y as usize * dst_stride + x as usize;
+                                dst[off].blend_mask(fg, alpha);
+                            }
+                        }
+                    }
+                    if matches!(self.mode, MockMode::PartialWriteHalf) {
+                        Err(HwAccelError::PartialWrite)
+                    } else {
+                        Ok(())
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn checked_accel_distinguishes_decline_from_partial_write_no_double_blend() {
+        let strip_rect = IRect::new(0, 0, 4, 4);
+        let fg = Color::rgb(255, 255, 255);
+        let bg = Rgb565::from_color(Color::rgb(0, 0, 0));
+        // 4x4 8-bpp mask at ~50% opacity (alpha = 128).
+        let mask_50 = [128u8; 16];
+
+        // Reference: blended exactly once via CPU StripBuffer.
+        let mut ref_buf = [bg; 16];
+        {
+            let mut strip = StripBuffer::new(strip_rect, &mut ref_buf).unwrap();
+            strip.blend_alpha_mask_clipped((0, 0), 4, 4, 8, &mask_50, fg, strip_rect);
+        }
+        let once_blended = ref_buf[0];
+        assert_ne!(once_blended, bg);
+
+        // 1. Accept: HW completes, no CPU fallback.
+        let mut accept_buf = [bg; 16];
+        let mut accept_accel = MockCheckedAccel {
+            mode: MockMode::Accept,
+        };
+        {
+            let mut canvas =
+                CheckedAcceleratedStripBuffer::new(strip_rect, &mut accept_buf, &mut accept_accel)
+                    .unwrap();
+            assert_eq!(
+                canvas.try_blend_alpha_mask_clipped((0, 0), 4, 4, 8, &mask_50, fg, strip_rect),
+                Ok(())
+            );
+            assert_eq!(canvas.stats().hw_alpha_blends, 1);
+            assert_eq!(canvas.stats().cpu_fallbacks, 0);
+            assert_eq!(canvas.last_error(), None);
+        }
+        assert_eq!(accept_buf, ref_buf);
+
+        // 2. Decline: untouched destination falls back to CPU and matches single blend.
+        let mut decline_buf = [bg; 16];
+        let mut decline_accel = MockCheckedAccel {
+            mode: MockMode::Decline,
+        };
+        {
+            let mut canvas = CheckedAcceleratedStripBuffer::new(
+                strip_rect,
+                &mut decline_buf,
+                &mut decline_accel,
+            )
+            .unwrap();
+            assert_eq!(
+                canvas.try_blend_alpha_mask_clipped((0, 0), 4, 4, 8, &mask_50, fg, strip_rect),
+                Ok(())
+            );
+            assert_eq!(canvas.stats().hw_alpha_blends, 0);
+            assert_eq!(canvas.stats().cpu_fallbacks, 1);
+            assert_eq!(canvas.last_error(), None);
+        }
+        assert_eq!(decline_buf, ref_buf);
+
+        // 3. PartialWrite: first 2 rows written, returns Err(PartialWrite), NO CPU fallback,
+        //    so written pixels are blended once (NOT twice) and untouched rows stay bg.
+        let mut partial_buf = [bg; 16];
+        let mut partial_accel = MockCheckedAccel {
+            mode: MockMode::PartialWriteHalf,
+        };
+        {
+            let mut canvas = CheckedAcceleratedStripBuffer::new(
+                strip_rect,
+                &mut partial_buf,
+                &mut partial_accel,
+            )
+            .unwrap();
+            assert_eq!(
+                canvas.try_blend_alpha_mask_clipped((0, 0), 4, 4, 8, &mask_50, fg, strip_rect),
+                Err(HwAccelError::PartialWrite)
+            );
+            assert_eq!(canvas.stats().hw_alpha_blends, 0);
+            assert_eq!(canvas.stats().cpu_fallbacks, 0);
+            assert_eq!(canvas.last_error(), Some(HwAccelError::PartialWrite));
+        }
+        // Top half blended exactly once (not double-blended).
+        assert_eq!(&partial_buf[..8], &[once_blended; 8]);
+        // Bottom half untouched.
+        assert_eq!(&partial_buf[8..], &[bg; 8]);
+    }
+}
