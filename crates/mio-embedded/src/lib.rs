@@ -802,3 +802,8 @@ pub use touch::{TouchCandidate, TouchTargetConfig, expand_hit_rect, resolve_touc
 
 pub mod settings;
 pub use settings::{SettingsDraft, SettingsError, SettingsPhase, WriteCommand};
+
+pub mod invalidation;
+pub use invalidation::{
+    InvalidationPlan, NodeId, PropertyChangeSet, PropertyId, PropertyKind, ValueDigest,
+};
