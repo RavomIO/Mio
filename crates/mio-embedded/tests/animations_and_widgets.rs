@@ -434,3 +434,92 @@ fn log_follow_state_tracks_tail_protects_history_and_handles_eviction() {
     assert_eq!(state.scroll_offset(), 0);
     assert_eq!(state.unread_count(), 0);
 }
+
+#[test]
+fn virtual_list_fetches_only_visible_rows_and_clamps_on_shrink() {
+    let screen = IRect::new(0, 0, 128, 64);
+    let mut px = [Rgb565::BLACK; 128 * 64];
+
+    // 1. 10,000 rows, 6 visible rows: fetch count must be bounded (<= visible_rows + 1)
+    let mut fetched = 0usize;
+    let mut first_seen = usize::MAX;
+    let mut last_seen = 0usize;
+    {
+        let mut buf = StripBuffer::new(screen, &mut px).unwrap();
+        let mut ui = Ui::new(&mut buf, screen, Theme::DARK, Input::default());
+        ui.list_with(10_000, 500, 502, 6, 10, None, |idx| {
+            fetched += 1;
+            first_seen = first_seen.min(idx);
+            last_seen = last_seen.max(idx);
+            "row"
+        });
+    }
+    assert!(fetched <= 7, "expected bounded fetches, got {fetched}");
+    assert_eq!(first_seen, 500);
+    assert!(last_seen <= 506);
+
+    // 2. Empty list: 0 fetches
+    let mut empty_fetched = 0usize;
+    {
+        let mut buf = StripBuffer::new(screen, &mut px).unwrap();
+        let mut ui = Ui::new(&mut buf, screen, Theme::DARK, Input::default());
+        let (resp, clicked) = ui.list_with(0, 5, 5, 6, 10, None, |_| {
+            empty_fetched += 1;
+            "never"
+        });
+        assert!(!resp.clicked);
+        assert_eq!(clicked, None);
+    }
+    assert_eq!(empty_fetched, 0);
+
+    // 3. Last row & shrinking data (scroll/selected beyond new item_count)
+    let mut tail_fetched = 0usize;
+    let mut tail_max = 0usize;
+    {
+        let mut buf = StripBuffer::new(screen, &mut px).unwrap();
+        let mut ui = Ui::new(&mut buf, screen, Theme::DARK, Input::default());
+        ui.list_with(10_000, 12_000, 12_000, 6, 10, None, |idx| {
+            tail_fetched += 1;
+            tail_max = tail_max.max(idx);
+            "tail"
+        });
+    }
+    assert!(tail_fetched <= 7, "expected bounded tail fetches, got {tail_fetched}");
+    assert_eq!(tail_max, 9_999);
+
+    // 4. Focus jump + partial row clipping mid-scroll with Animator
+    let mut anim = Animator::<16, 8>::new();
+    anim.begin_frame(0);
+    {
+        let mut buf = StripBuffer::new(screen, &mut px).unwrap();
+        let mut ui = Ui::new(&mut buf, screen, Theme::DARK, Input::default())
+            .with_animator(&mut anim);
+        ui.list_with(10_000, 0, 0, 6, 10, None, |_| "row");
+    }
+    // Jump scroll and selection forward so mid-flight scroll_px is fractional (partial row clip)
+    let mut mid_fetched = 0usize;
+    anim.begin_frame(40);
+    {
+        let mut buf = StripBuffer::new(screen, &mut px).unwrap();
+        let mut ui = Ui::new(&mut buf, screen, Theme::DARK, Input::default())
+            .with_animator(&mut anim);
+        ui.list_with(10_000, 50, 52, 6, 10, None, |_| {
+            mid_fetched += 1;
+            "row"
+        });
+    }
+    assert!(mid_fetched <= 7, "expected bounded mid-scroll fetches, got {mid_fetched}");
+    // Delete items down to 3 (below previous scroll=50, selected=52)
+    let mut shrink_fetched = 0usize;
+    anim.begin_frame(80);
+    {
+        let mut buf = StripBuffer::new(screen, &mut px).unwrap();
+        let mut ui = Ui::new(&mut buf, screen, Theme::DARK, Input::default())
+            .with_animator(&mut anim);
+        ui.list_with(3, 50, 52, 6, 10, None, |_| {
+            shrink_fetched += 1;
+            "row"
+        });
+    }
+    assert!(shrink_fetched <= 3, "expected at most 3 fetches after shrink, got {shrink_fetched}");
+}
