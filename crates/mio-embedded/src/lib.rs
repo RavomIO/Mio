@@ -777,3 +777,6 @@ pub use ui::{
     App, Axis, ButtonVariant, DialogAction, FocusScope, FocusScopeStack, Input, MAX_FOCUS_SCOPES,
     Response, StatusState, Style, Theme, Tone, Ui, wrap_focus_index,
 };
+
+pub mod layer;
+pub use layer::{LayerError, LayerSurface, composite_layer};
