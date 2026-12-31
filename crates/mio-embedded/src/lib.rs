@@ -799,3 +799,6 @@ pub use waveform::{
 
 pub mod touch;
 pub use touch::{TouchCandidate, TouchTargetConfig, expand_hit_rect, resolve_touch_hit};
+
+pub mod settings;
+pub use settings::{SettingsDraft, SettingsError, SettingsPhase, WriteCommand};
