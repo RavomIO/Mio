@@ -472,3 +472,6 @@ pub use range::RangeModel;
 
 pub mod curve;
 pub use curve::{CurveError, CurveErrorReport, CurveLut, Monotonicity, OutOfBoundsPolicy};
+
+pub mod texture_progress;
+pub use texture_progress::{FillDirection, TextureLayer, TextureMask, TextureProgress};
