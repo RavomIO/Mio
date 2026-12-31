@@ -656,6 +656,245 @@ impl Canvas for MonoPageBuffer<'_> {
     }
 }
 
+/// Horizontal bit order inside each byte of a [`MonoRowBuffer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum MonoBitOrder {
+    /// Bit 7 is the leftmost pixel (`x & 7 == 0`), bit 0 is the rightmost (`x & 7 == 7`).
+    #[default]
+    MsbFirst,
+    /// Bit 0 is the leftmost pixel (`x & 7 == 0`), bit 7 is the rightmost (`x & 7 == 7`).
+    LsbFirst,
+}
+
+/// Electrical / logical polarity for a 1-bit [`MonoRowBuffer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum MonoPolarity {
+    /// Bit `1` represents white/on (`Color::to_mono1().0 == true`), bit `0` is black/off.
+    #[default]
+    HighIsWhite,
+    /// Bit `1` represents black/off (`Color::to_mono1().0 == false`), bit `0` is white/on.
+    HighIsBlack,
+}
+
+/// Row-packed 1-bit monochrome buffer for horizontal-byte displays such as e-paper panels.
+///
+/// Row stride (in bytes), bit order, and polarity are explicit so drivers can bind directly to
+/// hardware framebuffers with trailing row padding without copying or heap allocation.
+/// Operations never modify bits outside `rect`, including unused trailing padding bits.
+pub struct MonoRowBuffer<'a> {
+    rect: IRect,
+    stride: usize,
+    bit_order: MonoBitOrder,
+    polarity: MonoPolarity,
+    bytes: &'a mut [u8],
+}
+
+impl<'a> MonoRowBuffer<'a> {
+    /// Binds `rect` to `buf` using an explicit row `stride` (bytes), `bit_order`, and `polarity`.
+    ///
+    /// Returns `None` if `rect` is empty, `stride < ceil(rect.width() / 8)`, or `buf` is shorter
+    /// than `stride * rect.height()`.
+    pub fn new(
+        rect: IRect,
+        stride: usize,
+        bit_order: MonoBitOrder,
+        polarity: MonoPolarity,
+        buf: &'a mut [u8],
+    ) -> Option<Self> {
+        if rect.is_empty() {
+            return None;
+        }
+        let min_stride = (rect.width() as usize).div_ceil(8);
+        if stride < min_stride {
+            return None;
+        }
+        let needed = stride.checked_mul(rect.height() as usize)?;
+        if buf.len() < needed {
+            return None;
+        }
+        Some(Self {
+            rect,
+            stride,
+            bit_order,
+            polarity,
+            bytes: &mut buf[..needed],
+        })
+    }
+
+    /// Convenience constructor for tightly packed MSB-first, high-is-white rows.
+    #[inline]
+    pub fn packed(rect: IRect, buf: &'a mut [u8]) -> Option<Self> {
+        let stride = (rect.width() as usize).div_ceil(8);
+        Self::new(
+            rect,
+            stride,
+            MonoBitOrder::MsbFirst,
+            MonoPolarity::HighIsWhite,
+            buf,
+        )
+    }
+
+    /// Physical pixel bounds covered by this buffer.
+    #[inline]
+    pub fn rect(&self) -> IRect {
+        self.rect
+    }
+
+    /// Row stride in bytes.
+    #[inline]
+    pub fn stride(&self) -> usize {
+        self.stride
+    }
+
+    /// Horizontal bit ordering inside each byte.
+    #[inline]
+    pub fn bit_order(&self) -> MonoBitOrder {
+        self.bit_order
+    }
+
+    /// Polarity mapping between logical monochrome colors and raw bits.
+    #[inline]
+    pub fn polarity(&self) -> MonoPolarity {
+        self.polarity
+    }
+
+    /// Raw row-packed backing bytes (`stride * rect.height()`).
+    #[inline]
+    pub fn bytes(&self) -> &[u8] {
+        self.bytes
+    }
+
+    /// Mutable access to raw row-packed backing bytes.
+    #[inline]
+    pub fn bytes_mut(&mut self) -> &mut [u8] {
+        self.bytes
+    }
+
+    /// Reads the logical monochrome value (`true` = white/on) at physical `(x, y)`.
+    #[inline]
+    pub fn pixel_on(&self, x: i32, y: i32) -> Option<bool> {
+        if !self.rect.contains(x, y) {
+            return None;
+        }
+        let row = (y - self.rect.y0) as usize;
+        let col = (x - self.rect.x0) as usize;
+        let byte = self.bytes[row * self.stride + (col >> 3)];
+        let bit_pos = col & 7;
+        let raw_high = match self.bit_order {
+            MonoBitOrder::MsbFirst => ((byte >> (7 - bit_pos)) & 1) != 0,
+            MonoBitOrder::LsbFirst => ((byte >> bit_pos) & 1) != 0,
+        };
+        let on = match self.polarity {
+            MonoPolarity::HighIsWhite => raw_high,
+            MonoPolarity::HighIsBlack => !raw_high,
+        };
+        Some(on)
+    }
+
+    #[inline]
+    fn encode_bit(&self, color: Color) -> bool {
+        let on = color.to_mono1().0;
+        match self.polarity {
+            MonoPolarity::HighIsWhite => on,
+            MonoPolarity::HighIsBlack => !on,
+        }
+    }
+
+    #[inline]
+    fn apply_mask(byte: &mut u8, mask: u8, set_high: bool) {
+        if set_high {
+            *byte |= mask;
+        } else {
+            *byte &= !mask;
+        }
+    }
+
+    #[inline]
+    fn bit_mask(&self, bit_pos: usize) -> u8 {
+        match self.bit_order {
+            MonoBitOrder::MsbFirst => 1u8 << (7 - bit_pos),
+            MonoBitOrder::LsbFirst => 1u8 << bit_pos,
+        }
+    }
+
+    #[inline]
+    fn first_mask(&self, start_bit: usize) -> u8 {
+        match self.bit_order {
+            MonoBitOrder::MsbFirst => 0xFFu8 >> start_bit,
+            MonoBitOrder::LsbFirst => 0xFFu8 << start_bit,
+        }
+    }
+
+    #[inline]
+    fn last_mask(&self, end_bit: usize) -> u8 {
+        match self.bit_order {
+            MonoBitOrder::MsbFirst => 0xFFu8 << (7 - end_bit),
+            MonoBitOrder::LsbFirst => 0xFFu8 >> (7 - end_bit),
+        }
+    }
+}
+
+impl Canvas for MonoRowBuffer<'_> {
+    #[inline]
+    fn clip_rect(&self) -> IRect {
+        self.rect
+    }
+
+    #[inline]
+    fn clear(&mut self, color: Color) {
+        self.fill_rect(self.rect, color);
+    }
+
+    #[inline]
+    fn set_pixel(&mut self, x: i32, y: i32, color: Color) {
+        if !self.rect.contains(x, y) {
+            return;
+        }
+        let row = (y - self.rect.y0) as usize;
+        let col = (x - self.rect.x0) as usize;
+        let idx = row * self.stride + (col >> 3);
+        let mask = self.bit_mask(col & 7);
+        let set_high = self.encode_bit(color);
+        Self::apply_mask(&mut self.bytes[idx], mask, set_high);
+    }
+
+    fn fill_rect(&mut self, rect: IRect, color: Color) {
+        let clipped = rect.intersect(self.rect);
+        if clipped.is_empty() {
+            return;
+        }
+        let set_high = self.encode_bit(color);
+        let fill_byte = if set_high { 0xFF } else { 0x00 };
+        let col_start = (clipped.x0 - self.rect.x0) as usize;
+        let col_end_inclusive = (clipped.x1 - self.rect.x0 - 1) as usize;
+        let first_byte = col_start >> 3;
+        let last_byte = col_end_inclusive >> 3;
+        let first_mask = self.first_mask(col_start & 7);
+        let last_mask = self.last_mask(col_end_inclusive & 7);
+        let row_start = (clipped.y0 - self.rect.y0) as usize;
+        let row_end = (clipped.y1 - self.rect.y0) as usize;
+
+        for row in row_start..row_end {
+            let base = row * self.stride;
+            if first_byte == last_byte {
+                Self::apply_mask(
+                    &mut self.bytes[base + first_byte],
+                    first_mask & last_mask,
+                    set_high,
+                );
+            } else {
+                Self::apply_mask(&mut self.bytes[base + first_byte], first_mask, set_high);
+                if last_byte > first_byte + 1 {
+                    self.bytes[base + first_byte + 1..base + last_byte].fill(fill_byte);
+                }
+                Self::apply_mask(&mut self.bytes[base + last_byte], last_mask, set_high);
+            }
+        }
+    }
+}
+
 /// Zero-overhead sub-region clipped view over any [`Canvas`].
 ///
 /// Used by animated reveals (`collapsible`, `accordion`) and pixel-gliding viewports (`list_smooth`)
@@ -1277,6 +1516,103 @@ mod mask_tests {
                     &ref_buf[..count],
                     "blit_2x trunc/oversize mismatch: origin=({ox},{oy}) len={len}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn mono_row_buffer_rejects_invalid_geometry_or_stride() {
+        let mut buf = [0u8; 8];
+        assert!(MonoRowBuffer::packed(IRect::EMPTY, &mut buf).is_none());
+        assert!(
+            MonoRowBuffer::new(
+                IRect::new(0, 0, 9, 2),
+                1,
+                MonoBitOrder::MsbFirst,
+                MonoPolarity::HighIsWhite,
+                &mut buf
+            )
+            .is_none()
+        );
+        assert!(
+            MonoRowBuffer::new(
+                IRect::new(0, 0, 9, 3),
+                3,
+                MonoBitOrder::MsbFirst,
+                MonoPolarity::HighIsWhite,
+                &mut buf
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn mono_row_buffer_matches_mono_page_and_preserves_padding() {
+        let rect = IRect::new(0, 0, 19, 8);
+        let stride = 4; // 3 packed bytes for 19 px + 1 explicit padding byte per row.
+        let sentinel = 0xA5u8;
+
+        for &bit_order in &[MonoBitOrder::MsbFirst, MonoBitOrder::LsbFirst] {
+            for &polarity in &[MonoPolarity::HighIsWhite, MonoPolarity::HighIsBlack] {
+                let mut page_raw = [0u8; 19];
+                let mut row_raw = [sentinel; 4 * 8];
+
+                {
+                    let mut page = MonoPageBuffer::new(0, rect, &mut page_raw).unwrap();
+                    let mut row =
+                        MonoRowBuffer::new(rect, stride, bit_order, polarity, &mut row_raw).unwrap();
+
+                    let draw_scene = |c: &mut dyn Canvas| {
+                        c.clear(Color::BLACK);
+                        // Partial single-byte fill inside byte 0 (x=2..=5)
+                        c.fill_rect(IRect::new(2, 1, 4, 2), Color::WHITE);
+                        // Multi-byte fill spanning partial first, full middle, partial last byte (x=6..18)
+                        c.fill_rect(IRect::new(6, 3, 12, 3), Color::WHITE);
+                        // Punch out a single-byte black hole inside the filled region
+                        c.fill_rect(IRect::new(9, 4, 3, 1), Color::BLACK);
+                        // Single pixels at boundaries (including non-multiple-of-8 last column x=18)
+                        c.set_pixel(0, 0, Color::WHITE);
+                        c.set_pixel(18, 7, Color::WHITE);
+                        // Outside-rect writes must be clipped
+                        c.set_pixel(19, 0, Color::WHITE);
+                        c.fill_rect(IRect::new(17, 6, 5, 4), Color::WHITE);
+                    };
+
+                    draw_scene(&mut page);
+                    draw_scene(&mut row);
+
+                    for y in 0..8 {
+                        for x in 0..19 {
+                            let page_on = ((page.bytes()[x as usize] >> y) & 1) != 0;
+                            assert_eq!(
+                                row.pixel_on(x, y),
+                                Some(page_on),
+                                "mismatch at ({x},{y}) bit_order={bit_order:?} polarity={polarity:?}"
+                            );
+                        }
+                        assert_eq!(row.pixel_on(19, y), None);
+                    }
+                }
+
+                // Bits outside width=19 (bits 19..23 of byte 2 and all of padding byte 3)
+                // must remain untouched (0xA5 sentinel).
+                let tail_mask = match bit_order {
+                    MonoBitOrder::MsbFirst => 0x1Fu8, // low 5 bits (columns 19..23)
+                    MonoBitOrder::LsbFirst => 0xF8u8, // high 5 bits (columns 19..23)
+                };
+                for y in 0..8 {
+                    let base = y * stride;
+                    assert_eq!(
+                        row_raw[base + 2] & tail_mask,
+                        sentinel & tail_mask,
+                        "partial last byte padding corrupted at row {y} ({bit_order:?}, {polarity:?})"
+                    );
+                    assert_eq!(
+                        row_raw[base + 3],
+                        sentinel,
+                        "row padding byte corrupted at row {y} ({bit_order:?}, {polarity:?})"
+                    );
+                }
             }
         }
     }
