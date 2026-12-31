@@ -317,6 +317,8 @@ impl FrameInput {
         }
         self.agent_state = next.agent_state;
     }
+}
+
 /// Result of polling a bounded number of events for one frame via [`InputTracker::poll_frame_budgeted`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
