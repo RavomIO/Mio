@@ -14,6 +14,7 @@ pub mod declarative;
 pub mod dnd;
 pub mod font;
 pub mod frame;
+pub mod frame_blit_offset;
 pub mod frame_overflow;
 pub mod frame_occlusion_cull;
 pub mod frame_mask_dedup;
