@@ -2350,6 +2350,129 @@ impl<'a, C: Canvas + ?Sized> Ui<'a, C> {
         rect
     }
 
+    /// Split static-scale / dynamic-needle gauge renderer with optional zero-heap scale cache.
+    ///
+    /// When `cache` is `Some` and large enough (`>= size * size` pixels), the static background
+    /// track arc is rasterized once into the cache buffer. Subsequent frames only restore the
+    /// previous dynamic region from the cache and redraw the dynamic active arc, needle, hub,
+    /// and label, returning the tight invalidated bounding box in [`GaugeFrame::dirty`].
+    /// When `cache` is `None` (or too small), it falls back transparently to a full redraw.
+    pub fn gauge_cached(
+        &mut self,
+        size: i32,
+        percent: u8,
+        label: &str,
+        cache: Option<&mut GaugeScaleCache<'_>>,
+    ) -> GaugeFrame {
+        let key = self.next_widget_key(b"gauge");
+        let sz = size.max(24);
+        let rect = self.alloc_rect(sz, sz);
+        let clip = rect.intersect(self.canvas.clip_rect());
+        if clip.is_empty() {
+            return GaugeFrame {
+                rect,
+                dirty: IRect::EMPTY,
+                scale_redrawn: false,
+                prev_needle_bounds: None,
+                needle_bounds: IRect::EMPTY,
+            };
+        }
+
+        let pct = percent.min(100) as f32;
+        let shown_pct = match self.anim.as_deref_mut() {
+            Some(a) => a
+                .step_length(key, 0, pct, Motion::SPRING, Some(rect))
+                .clamp(0.0, 105.0),
+            None => pct,
+        };
+
+        let cx = rect.x0 as f32 + (sz as f32) * 0.5;
+        let cy = rect.y0 as f32 + (sz as f32) * 0.52;
+        let r = (sz as f32) * 0.42;
+        let active_end = 150.0 + 240.0 * (shown_pct / 100.0).clamp(0.0, 1.0);
+        let rad = active_end * (PI / 180.0);
+        let nx = cx + (r - 3.0) * libm::cosf(rad);
+        let ny = cy + (r - 3.0) * libm::sinf(rad);
+        let cur_needle = gauge_needle_bounds(rect, (cx, cy), (nx, ny));
+        let need = (sz as usize).saturating_mul(sz as usize);
+
+        let mut scale_redrawn = false;
+        let mut prev_needle_bounds = None;
+        let dirty;
+
+        match cache {
+            Some(c) if c.buf.len() >= need => {
+                let valid = c.valid
+                    && c.rect == rect
+                    && c.border == self.theme.border
+                    && c.bg == self.theme.bg;
+                if !valid {
+                    let mut sc = SliceCanvas {
+                        buf: &mut c.buf[..need],
+                        rect,
+                    };
+                    sc.clear(self.theme.bg);
+                    draw_gauge_arc(&mut sc, rect, (cx, cy), r, 150.0, 390.0, self.theme.border);
+                    c.rect = rect;
+                    c.border = self.theme.border;
+                    c.bg = self.theme.bg;
+                    c.valid = true;
+                    c.scale_draws = c.scale_draws.saturating_add(1);
+                    c.last_needle = None;
+                    scale_redrawn = true;
+                    dirty = rect;
+                    blit_slice_region(self.canvas, rect, &c.buf[..need], rect);
+                } else {
+                    prev_needle_bounds = c.last_needle;
+                    let restore = match c.last_needle {
+                        Some(prev) => prev.union(cur_needle).intersect(rect),
+                        None => cur_needle,
+                    };
+                    dirty = restore;
+                    blit_slice_region(self.canvas, rect, &c.buf[..need], restore);
+                }
+                c.last_needle = Some(cur_needle);
+            }
+            _ => {
+                // Cache-less fallback: redraw static track arc every frame.
+                self.canvas.fill_rect(rect, self.theme.bg);
+                draw_gauge_arc(self.canvas, rect, (cx, cy), r, 150.0, 390.0, self.theme.border);
+                scale_redrawn = true;
+                dirty = rect;
+            }
+        }
+
+        if active_end > 151.0 {
+            draw_gauge_arc(
+                self.canvas,
+                rect,
+                (cx, cy),
+                r - 1.0,
+                150.0,
+                active_end,
+                self.theme.bar_fg,
+            );
+        }
+        draw_gauge_line(self.canvas, rect, (cx, cy), (nx, ny), self.theme.accent);
+        self.canvas
+            .fill_rect(IRect::new(cx as i32 - 1, cy as i32 - 1, 3, 3), self.theme.text);
+
+        if !label.is_empty() {
+            let (tw, th) = self.font.measure_line(label);
+            let tx = rect.x0 + (sz - tw) / 2;
+            let ty = (rect.y1 - th - 1).max(rect.y0);
+            draw_text_line(self.font, self.canvas, tx, ty, label, self.theme.text, None);
+        }
+
+        GaugeFrame {
+            rect,
+            dirty,
+            scale_redrawn,
+            prev_needle_bounds,
+            needle_bounds: cur_needle,
+        }
+    }
+
     /// Horizontal step progress indicator (`[1]--[2]--[3]`, matches `cpui::Steps`).
     pub fn steps(&mut self, labels: &[&str], current: usize, width: i32) -> IRect {
         let key = self.next_widget_key(b"steps");
@@ -2754,6 +2877,139 @@ impl<'a, C: Canvas + ?Sized> Ui<'a, C> {
         }
         action
     }
+}
+
+/// Result of rendering a split static-scale / dynamic-needle gauge via [`Ui::gauge_cached`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GaugeFrame {
+    /// Outer gauge bounding box.
+    pub rect: IRect,
+    /// Bounding box invalidated by this frame (`prev_needle | cur_needle` on cache hit,
+    /// or `rect` on cache miss / fallback).
+    pub dirty: IRect,
+    /// `true` if the static background track arc was rasterized on this call.
+    pub scale_redrawn: bool,
+    /// Previous frame's needle bounding box, when available.
+    pub prev_needle_bounds: Option<IRect>,
+    /// Current frame's needle bounding box (includes the center hub).
+    pub needle_bounds: IRect,
+}
+
+/// Optional zero-heap static-scale cache for [`Ui::gauge_cached`].
+///
+/// Backed by a caller-provided slice of at least `size * size` [`Color`] pixels.
+/// Keeps track of how many times the static scale arc was rasterized via
+/// [`GaugeScaleCache::scale_draws`].
+pub struct GaugeScaleCache<'a> {
+    buf: &'a mut [Color],
+    rect: IRect,
+    border: Color,
+    bg: Color,
+    valid: bool,
+    last_needle: Option<IRect>,
+    scale_draws: u32,
+}
+
+impl<'a> GaugeScaleCache<'a> {
+    /// Creates an empty cache backed by `buf` (needs `size * size` pixels to activate).
+    #[inline]
+    pub fn new(buf: &'a mut [Color]) -> Self {
+        Self {
+            buf,
+            rect: IRect::EMPTY,
+            border: Color::BLACK,
+            bg: Color::BLACK,
+            valid: false,
+            last_needle: None,
+            scale_draws: 0,
+        }
+    }
+
+    /// Invalidates the cached scale so the next call re-rasterizes it.
+    #[inline]
+    pub fn invalidate(&mut self) {
+        self.valid = false;
+        self.last_needle = None;
+    }
+
+    /// Number of times the static scale arc has been rasterized into this cache.
+    #[inline]
+    pub fn scale_draws(&self) -> u32 {
+        self.scale_draws
+    }
+
+    /// Extra memory bytes backed by this cache's pixel buffer.
+    #[inline]
+    pub fn buffer_bytes(&self) -> usize {
+        self.buf.len().saturating_mul(core::mem::size_of::<Color>())
+    }
+}
+
+struct SliceCanvas<'a> {
+    buf: &'a mut [Color],
+    rect: IRect,
+}
+
+impl Canvas for SliceCanvas<'_> {
+    #[inline]
+    fn clip_rect(&self) -> IRect {
+        self.rect
+    }
+
+    #[inline]
+    fn clear(&mut self, color: Color) {
+        self.buf.fill(color);
+    }
+
+    #[inline]
+    fn set_pixel(&mut self, x: i32, y: i32, color: Color) {
+        if !self.rect.contains(x, y) {
+            return;
+        }
+        let w = self.rect.width().max(0) as usize;
+        let idx = (y - self.rect.y0) as usize * w + (x - self.rect.x0) as usize;
+        if let Some(slot) = self.buf.get_mut(idx) {
+            *slot = color;
+        }
+    }
+}
+
+fn blit_slice_region<C: Canvas + ?Sized>(
+    canvas: &mut C,
+    src_rect: IRect,
+    src: &[Color],
+    region: IRect,
+) {
+    let target = region.intersect(src_rect).intersect(canvas.clip_rect());
+    if target.is_empty() {
+        return;
+    }
+    let w = src_rect.width().max(0) as usize;
+    for y in target.y0..target.y1 {
+        let row_off = (y - src_rect.y0) as usize * w;
+        for x in target.x0..target.x1 {
+            let idx = row_off + (x - src_rect.x0) as usize;
+            if let Some(&color) = src.get(idx) {
+                canvas.set_pixel(x, y, color);
+            }
+        }
+    }
+}
+
+fn gauge_needle_bounds(bounds: IRect, p0: (f32, f32), p1: (f32, f32)) -> IRect {
+    let x0 = (p0.0 + 0.5) as i32;
+    let y0 = (p0.1 + 0.5) as i32;
+    let x1 = (p1.0 + 0.5) as i32;
+    let y1 = (p1.1 + 0.5) as i32;
+    let hub_x0 = p0.0 as i32 - 1;
+    let hub_y0 = p0.1 as i32 - 1;
+    let hub_x1 = hub_x0 + 3;
+    let hub_y1 = hub_y0 + 3;
+    let min_x = x0.min(x1).min(hub_x0) - 1;
+    let min_y = y0.min(y1).min(hub_y0) - 1;
+    let max_x = x0.max(x1).max(hub_x1) + 2;
+    let max_y = y0.max(y1).max(hub_y1) + 2;
+    IRect::new(min_x, min_y, (max_x - min_x).max(0), (max_y - min_y).max(0)).intersect(bounds)
 }
 
 fn draw_gauge_line<C: Canvas + ?Sized>(
