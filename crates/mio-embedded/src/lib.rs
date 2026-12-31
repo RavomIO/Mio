@@ -296,3 +296,8 @@ pub use reorder::{ReorderKey, ReorderLift, ReorderMove, ReorderSession, apply_re
 
 pub mod tooltip;
 pub use tooltip::{TooltipConfig, TooltipSlot, TooltipUpdate};
+
+pub mod breadcrumb;
+pub use breadcrumb::{
+    BreadcrumbNav, BreadcrumbView, ConfirmChoice, CrumbItem, LeaveGuard, NavOutcome,
+};
