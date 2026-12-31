@@ -478,3 +478,6 @@ pub use texture_progress::{FillDirection, TextureLayer, TextureMask, TextureProg
 
 pub mod aspect;
 pub use aspect::{AspectAlign, AspectBox, AspectFitMode, AspectLayout};
+
+pub mod visibility;
+pub use visibility::{LatestValueSlot, VisibilityEvent, VisibilityScope, VisualComputeGate};
