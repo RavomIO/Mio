@@ -29,6 +29,39 @@ pub trait Canvas {
         }
     }
 
+    /// Draws a horizontal span of `len` pixels starting at `(x, y)` in `color` with uniform
+    /// `alpha` (`0..=255`), clipped to [`Self::clip_rect`].
+    ///
+    /// Empty spans (`len <= 0`) and zero-alpha spans (`alpha == 0`) are no-ops.
+    /// `alpha == 255` writes solid pixels directly; intermediate values alpha-blend over the
+    /// destination. Backing buffers such as [`StripBuffer`] override this to slice and write
+    /// the clipped row in a single pass.
+    #[inline]
+    fn draw_hline_span(&mut self, x: i32, y: i32, len: i32, color: Color, alpha: u8) {
+        if len <= 0 || alpha == 0 {
+            return;
+        }
+        let clip = self.clip_rect();
+        if y < clip.y0 || y >= clip.y1 {
+            return;
+        }
+        let x1 = x.saturating_add(len);
+        let start = x.max(clip.x0);
+        let end = x1.min(clip.x1);
+        if start >= end {
+            return;
+        }
+        if alpha == 255 {
+            for px in start..end {
+                self.set_pixel(px, y, color);
+            }
+        } else {
+            for px in start..end {
+                self.blend_pixel(px, y, color, alpha);
+            }
+        }
+    }
+
     /// Blends a row-major `1 / 2 / 4 / 8 bpp` packed alpha mask (`width × height`) of `fg` at `pos`.
     ///
     /// Row-packed MSB-first per byte (each row padded OR tightly bit-packed across the glyph:
@@ -418,6 +451,31 @@ impl<P: Pixel> Canvas for StripBuffer<'_, P> {
         self.pixels[idx].blend_mask(fg, alpha);
     }
 
+    #[inline]
+    fn draw_hline_span(&mut self, x: i32, y: i32, len: i32, color: Color, alpha: u8) {
+        if len <= 0 || alpha == 0 || y < self.rect.y0 || y >= self.rect.y1 {
+            return;
+        }
+        let x1 = x.saturating_add(len);
+        let start = x.max(self.rect.x0);
+        let end = x1.min(self.rect.x1);
+        if start >= end {
+            return;
+        }
+        let w = self.rect.width() as usize;
+        let row_start = (y - self.rect.y0) as usize * w;
+        let col_start = (start - self.rect.x0) as usize;
+        let col_end = (end - self.rect.x0) as usize;
+        let span = &mut self.pixels[row_start + col_start..row_start + col_end];
+        if alpha == 255 {
+            span.fill(P::from_color(color));
+        } else {
+            for p in span {
+                p.blend_mask(color, alpha);
+            }
+        }
+    }
+
     fn blend_alpha_mask(
         &mut self,
         pos: (i32, i32),
@@ -697,6 +755,20 @@ impl<C: Canvas + ?Sized> Canvas for ClippedCanvas<'_, C> {
     fn blend_pixel(&mut self, x: i32, y: i32, fg: Color, alpha: u8) {
         if self.clip.contains(x, y) {
             self.inner.blend_pixel(x, y, fg, alpha);
+        }
+    }
+
+    #[inline]
+    fn draw_hline_span(&mut self, x: i32, y: i32, len: i32, color: Color, alpha: u8) {
+        if len <= 0 || alpha == 0 || y < self.clip.y0 || y >= self.clip.y1 {
+            return;
+        }
+        let x1 = x.saturating_add(len);
+        let start = x.max(self.clip.x0);
+        let end = x1.min(self.clip.x1);
+        if start < end {
+            self.inner
+                .draw_hline_span(start, y, end - start, color, alpha);
         }
     }
 
@@ -1279,5 +1351,119 @@ mod mask_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn draw_hline_span_matches_pixel_ref_on_rgb565_and_mono1() {
+        use crate::pixel::Rgb565;
+
+        let rect = IRect::new(0, 0, 12, 8);
+        let cases: &[(i32, i32, i32, Color, u8)] = &[
+            // Empty / zero-alpha / out-of-y spans
+            (2, 1, 0, Color::rgb(255, 0, 0), 255),
+            (2, 1, -4, Color::rgb(255, 0, 0), 255),
+            (2, 1, 5, Color::rgb(255, 0, 0), 0),
+            (2, -1, 5, Color::rgb(255, 0, 0), 255),
+            (2, 8, 5, Color::rgb(255, 0, 0), 255),
+            // Head, tail, both-end clipping and negative coordinates
+            (-3, 0, 6, Color::rgb(0, 255, 0), 255),
+            (9, 2, 10, Color::rgb(0, 0, 255), 255),
+            (-5, 3, 30, Color::rgb(255, 128, 0), 160),
+            (-10, 4, 5, Color::rgb(255, 255, 255), 255),
+            // Interior solid & blended spans
+            (3, 5, 5, Color::rgb(12, 200, 180), 255),
+            (2, 6, 7, Color::rgb(240, 40, 90), 96),
+            // Extreme overflow guard
+            (i32::MIN, 7, 4, Color::rgb(255, 255, 255), 255),
+            (10, 7, i32::MAX, Color::rgb(128, 128, 255), 128),
+        ];
+
+        // RGB565 StripBuffer vs per-pixel reference
+        let mut fast_px = [Rgb565::from_color(Color::rgb(10, 20, 30)); 96];
+        let mut ref_px = fast_px;
+        {
+            let mut fast = StripBuffer::new(rect, &mut fast_px).unwrap();
+            let mut reference = StripBuffer::new(rect, &mut ref_px).unwrap();
+            for &(x, y, len, color, alpha) in cases {
+                fast.draw_hline_span(x, y, len, color, alpha);
+                if len > 0 && alpha > 0 && y >= rect.y0 && y < rect.y1 {
+                    let x1 = x.saturating_add(len);
+                    let s = x.max(rect.x0);
+                    let e = x1.min(rect.x1);
+                    for px in s..e {
+                        if alpha == 255 {
+                            reference.set_pixel(px, y, color);
+                        } else {
+                            reference.blend_pixel(px, y, color, alpha);
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(fast_px, ref_px);
+
+        // 1-bit MonoPageBuffer vs per-pixel reference
+        let mut fast_mono = [0x00u8; 12];
+        let mut ref_mono = [0x00u8; 12];
+        {
+            let mut fast = MonoPageBuffer::new(0, rect, &mut fast_mono).unwrap();
+            let mut reference = MonoPageBuffer::new(0, rect, &mut ref_mono).unwrap();
+            for &(x, y, len, color, alpha) in cases {
+                fast.draw_hline_span(x, y, len, color, alpha);
+                if len > 0 && alpha > 0 && y >= rect.y0 && y < rect.y1 {
+                    let x1 = x.saturating_add(len);
+                    let s = x.max(rect.x0);
+                    let e = x1.min(rect.x1);
+                    for px in s..e {
+                        if alpha == 255 {
+                            reference.set_pixel(px, y, color);
+                        } else {
+                            reference.blend_pixel(px, y, color, alpha);
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(fast_mono, ref_mono);
+    }
+
+    #[test]
+    fn draw_hline_span_forwards_single_call_through_clipped_canvas() {
+        struct SpanSpy {
+            clip: IRect,
+            span_calls: usize,
+            pixel_calls: usize,
+            last_span: Option<(i32, i32, i32, u8)>,
+        }
+        impl Canvas for SpanSpy {
+            fn clip_rect(&self) -> IRect {
+                self.clip
+            }
+            fn clear(&mut self, _color: Color) {}
+            fn set_pixel(&mut self, _x: i32, _y: i32, _color: Color) {
+                self.pixel_calls += 1;
+            }
+            fn blend_pixel(&mut self, _x: i32, _y: i32, _fg: Color, _alpha: u8) {
+                self.pixel_calls += 1;
+            }
+            fn draw_hline_span(&mut self, x: i32, y: i32, len: i32, _color: Color, alpha: u8) {
+                self.span_calls += 1;
+                self.last_span = Some((x, y, len, alpha));
+            }
+        }
+
+        let mut spy = SpanSpy {
+            clip: IRect::new(0, 0, 20, 10),
+            span_calls: 0,
+            pixel_calls: 0,
+            last_span: None,
+        };
+        {
+            let mut clipped = ClippedCanvas::new(&mut spy, IRect::new(4, 2, 8, 4));
+            clipped.draw_hline_span(-2, 3, 20, Color::WHITE, 200);
+        }
+        assert_eq!(spy.span_calls, 1);
+        assert_eq!(spy.pixel_calls, 0);
+        assert_eq!(spy.last_span, Some((4, 3, 8, 200)));
     }
 }

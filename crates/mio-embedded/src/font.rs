@@ -30,6 +30,10 @@ impl<C: Canvas + ?Sized> Canvas for DynCanvasWrap<'_, C> {
         self.0.blend_pixel(x, y, fg, alpha);
     }
     #[inline]
+    fn draw_hline_span(&mut self, x: i32, y: i32, len: i32, color: Color, alpha: u8) {
+        self.0.draw_hline_span(x, y, len, color, alpha);
+    }
+    #[inline]
     fn fill_rect(&mut self, rect: IRect, color: Color) {
         self.0.fill_rect(rect, color);
     }
