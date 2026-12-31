@@ -33,8 +33,9 @@ pub mod tricolor;
 pub mod ui;
 
 pub use accel::{
-    AccelStats, AcceleratedStripBuffer, AsyncDisplaySink, ChromArt2dSim, DmaFrameStats, HwAccel2d,
-    render_strips_accelerated_dma, render_strips_dma_ping_pong,
+    AccelStats, AcceleratedStripBuffer, AsyncDisplaySink, BackendCost, ChromArt2dSim,
+    DmaFrameStats, DrawCostModel, DrawOp, DrawTarget, HwAccel2d, render_strips_accelerated_dma,
+    render_strips_dma_ping_pong, select_draw_target,
 };
 pub use animated::{
     AnimFrameStats, AnimatedCanvasEntry, AnimatedCanvasRegistry, CanvasPaintFn, FrameAction,
