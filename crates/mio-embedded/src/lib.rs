@@ -395,3 +395,9 @@ pub use scale::{
     ScaleMapping, ScaleTick, ScaleTickIter, ScaleZone, SparseLabelFilter, TickKind,
     angle_deg_to_point, find_zone,
 };
+
+pub mod chart;
+pub use chart::{
+    ChartCursor, ChartViewport, ColumnBucket, CursorMove, RingSeries, SampleId, SampleLookup,
+    downsample_columns,
+};
