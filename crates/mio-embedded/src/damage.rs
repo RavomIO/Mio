@@ -256,3 +256,297 @@ impl Iterator for PageIter {
         })
     }
 }
+
+/// Caller-managed version key for a reusable static region (e.g. background or icon group).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct CacheVersion {
+    /// Theme generation or revision.
+    pub theme: u32,
+    /// Font generation or revision.
+    pub font: u32,
+    /// Content generation or revision (caller-defined counter or hash).
+    pub content: u32,
+    /// Scale factor in caller-defined units (e.g. Q16 fixed-point or DPI).
+    pub scale: u32,
+}
+
+impl CacheVersion {
+    /// Creates a new version key.
+    #[inline]
+    pub const fn new(theme: u32, font: u32, content: u32, scale: u32) -> Self {
+        Self {
+            theme,
+            font,
+            content,
+            scale,
+        }
+    }
+}
+
+/// Outcome of validating a cached static region across frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum InvalidationReason {
+    /// Cache had not been populated yet.
+    Cold,
+    /// Caller explicitly requested forced invalidation.
+    Forced,
+    /// Theme version changed.
+    ThemeChanged,
+    /// Font version changed.
+    FontChanged,
+    /// Content version changed.
+    ContentChanged,
+    /// Scale version changed.
+    ScaleChanged,
+    /// Region width or height changed.
+    SizeChanged,
+    /// Region moved and move-only reuse was disabled.
+    Moved,
+    /// Region moved and move-only reuse was permitted (cached pixels remain valid).
+    MovedReused,
+    /// Region and version matched exactly; cache hit.
+    Hit,
+}
+
+impl InvalidationReason {
+    /// Returns `true` when the cached pixels can be reused without re-rasterizing.
+    #[inline]
+    pub const fn is_hit(self) -> bool {
+        matches!(self, Self::Hit | Self::MovedReused)
+    }
+}
+
+/// Cross-frame static-region cache validator (zero-heap, metadata only).
+///
+/// Tracks the previous region bounds, caller-managed [`CacheVersion`], forced invalidation,
+/// and hit/invalidation counters without storing pixel buffers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct StaticRegionCache {
+    last_rect: Option<IRect>,
+    last_version: CacheVersion,
+    allow_move_reuse: bool,
+    force_next: bool,
+    hits: u32,
+    invalidations: u32,
+    last_reason: InvalidationReason,
+}
+
+impl Default for StaticRegionCache {
+    fn default() -> Self {
+        Self::new(false)
+    }
+}
+
+impl StaticRegionCache {
+    /// Creates an empty cache validator.
+    ///
+    /// When `allow_move_reuse` is `true`, moving the region without changing its size or
+    /// [`CacheVersion`] returns [`InvalidationReason::MovedReused`] instead of invalidating.
+    #[inline]
+    pub const fn new(allow_move_reuse: bool) -> Self {
+        Self {
+            last_rect: None,
+            last_version: CacheVersion::new(0, 0, 0, 0),
+            allow_move_reuse,
+            force_next: false,
+            hits: 0,
+            invalidations: 0,
+            last_reason: InvalidationReason::Cold,
+        }
+    }
+
+    /// Forces the next validation to invalidate while keeping the previous rect for damage.
+    #[inline]
+    pub fn invalidate(&mut self) {
+        self.force_next = true;
+    }
+
+    /// Validates `rect` and `version` against the previous frame and updates internal state.
+    pub fn validate(&mut self, rect: IRect, version: CacheVersion) -> InvalidationReason {
+        let reason = match self.last_rect {
+            None => InvalidationReason::Cold,
+            Some(_) if self.force_next => InvalidationReason::Forced,
+            Some(_) if version.theme != self.last_version.theme => InvalidationReason::ThemeChanged,
+            Some(_) if version.font != self.last_version.font => InvalidationReason::FontChanged,
+            Some(_) if version.content != self.last_version.content => {
+                InvalidationReason::ContentChanged
+            }
+            Some(_) if version.scale != self.last_version.scale => InvalidationReason::ScaleChanged,
+            Some(prev) if rect.width() != prev.width() || rect.height() != prev.height() => {
+                InvalidationReason::SizeChanged
+            }
+            Some(prev) if rect.x0 != prev.x0 || rect.y0 != prev.y0 => {
+                if self.allow_move_reuse {
+                    InvalidationReason::MovedReused
+                } else {
+                    InvalidationReason::Moved
+                }
+            }
+            Some(_) => InvalidationReason::Hit,
+        };
+
+        self.last_rect = Some(rect);
+        self.last_version = version;
+        self.force_next = false;
+        self.last_reason = reason;
+        if reason.is_hit() {
+            self.hits = self.hits.saturating_add(1);
+        } else {
+            self.invalidations = self.invalidations.saturating_add(1);
+        }
+        reason
+    }
+
+    /// Validates `rect` and `version`, pushing affected screen regions into `damage`.
+    ///
+    /// On [`InvalidationReason::Hit`] no damage is recorded. On invalidation or
+    /// [`InvalidationReason::MovedReused`], both the previous rect (if any) and the new rect
+    /// are recorded so the compositor refreshes both positions.
+    pub fn validate_and_record<const N: usize>(
+        &mut self,
+        rect: IRect,
+        version: CacheVersion,
+        damage: &mut DamageList<N>,
+    ) -> InvalidationReason {
+        let prev = self.last_rect;
+        let reason = self.validate(rect, version);
+        if reason != InvalidationReason::Hit {
+            if let Some(old) = prev {
+                damage.push(old);
+            }
+            damage.push(rect);
+        }
+        reason
+    }
+
+    /// Total number of cache hits (including [`InvalidationReason::MovedReused`]).
+    #[inline]
+    pub const fn hits(&self) -> u32 {
+        self.hits
+    }
+
+    /// Total number of cache invalidations.
+    #[inline]
+    pub const fn invalidations(&self) -> u32 {
+        self.invalidations
+    }
+
+    /// Reason recorded by the most recent [`Self::validate`] call.
+    #[inline]
+    pub const fn last_reason(&self) -> InvalidationReason {
+        self.last_reason
+    }
+
+    /// Bounds recorded by the most recent [`Self::validate`] call.
+    #[inline]
+    pub const fn last_rect(&self) -> Option<IRect> {
+        self.last_rect
+    }
+
+    /// Version key recorded by the most recent [`Self::validate`] call.
+    #[inline]
+    pub const fn last_version(&self) -> CacheVersion {
+        self.last_version
+    }
+
+    /// Resets hit and invalidation counters without discarding cached metadata.
+    #[inline]
+    pub fn reset_stats(&mut self) {
+        self.hits = 0;
+        self.invalidations = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn static_region_cache_version_and_move_rules() {
+        let base_rect = IRect::new(10, 20, 64, 32);
+        let moved_rect = IRect::new(30, 20, 64, 32);
+        let resized_rect = IRect::new(30, 20, 80, 32);
+        let v1 = CacheVersion::new(1, 1, 1, 1);
+
+        let mut cache = StaticRegionCache::new(true);
+        let mut damage = DamageList::<4>::new();
+
+        // Cold start
+        assert_eq!(
+            cache.validate_and_record(base_rect, v1, &mut damage),
+            InvalidationReason::Cold
+        );
+        assert_eq!(damage.as_slice(), &[base_rect]);
+        damage.clear();
+
+        // Exact hit
+        assert_eq!(
+            cache.validate_and_record(base_rect, v1, &mut damage),
+            InvalidationReason::Hit
+        );
+        assert!(damage.is_empty());
+
+        // Move only with allow_move_reuse = true
+        let reason = cache.validate_and_record(moved_rect, v1, &mut damage);
+        assert_eq!(reason, InvalidationReason::MovedReused);
+        assert!(reason.is_hit());
+        assert_eq!(damage.union_bounds(), Some(base_rect.union(moved_rect)));
+        damage.clear();
+
+        // Theme change invalidates
+        let v_theme = CacheVersion::new(2, 1, 1, 1);
+        assert_eq!(
+            cache.validate(moved_rect, v_theme),
+            InvalidationReason::ThemeChanged
+        );
+
+        // Font change invalidates
+        let v_font = CacheVersion::new(2, 2, 1, 1);
+        assert_eq!(
+            cache.validate(moved_rect, v_font),
+            InvalidationReason::FontChanged
+        );
+
+        // Content change invalidates
+        let v_content = CacheVersion::new(2, 2, 2, 1);
+        assert_eq!(
+            cache.validate(moved_rect, v_content),
+            InvalidationReason::ContentChanged
+        );
+
+        // Scale change invalidates
+        let v_scale = CacheVersion::new(2, 2, 2, 2);
+        assert_eq!(
+            cache.validate(moved_rect, v_scale),
+            InvalidationReason::ScaleChanged
+        );
+
+        // Size change invalidates
+        assert_eq!(
+            cache.validate(resized_rect, v_scale),
+            InvalidationReason::SizeChanged
+        );
+
+        // Forced invalidation keeps previous rect for damage
+        cache.invalidate();
+        assert_eq!(
+            cache.validate_and_record(resized_rect, v_scale, &mut damage),
+            InvalidationReason::Forced
+        );
+        assert_eq!(damage.as_slice(), &[resized_rect]);
+
+        assert_eq!(cache.hits(), 2);
+        assert_eq!(cache.invalidations(), 7);
+        assert_eq!(cache.last_reason(), InvalidationReason::Forced);
+
+        // Disallow move reuse
+        let mut strict = StaticRegionCache::new(false);
+        assert_eq!(strict.validate(base_rect, v1), InvalidationReason::Cold);
+        assert_eq!(strict.validate(moved_rect, v1), InvalidationReason::Moved);
+        assert_eq!(strict.hits(), 0);
+        assert_eq!(strict.invalidations(), 2);
+    }
+}
