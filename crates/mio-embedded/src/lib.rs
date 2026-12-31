@@ -785,3 +785,9 @@ pub use surface::{Canvas, ClippedCanvas, MonoDitherMode, MonoPageBuffer, StripBu
 
 pub mod rle_image;
 pub use rle_image::{RleDecodeStats, RleError, RleFormat, RleImage, encode_rgb565};
+
+pub mod shaped;
+pub use shaped::{
+    SHAPED_RUN_VERSION, ShapedGlyph, ShapedGlyphRun, ShapedRunError, draw_shaped_run,
+    measure_shaped_run,
+};
