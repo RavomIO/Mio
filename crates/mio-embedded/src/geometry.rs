@@ -239,3 +239,180 @@ impl From<[f32; 4]> for Corners {
         }
     }
 }
+
+/// Circular display safe area for scanline-width-aware rectangular layout.
+///
+/// Computes the horizontal span or bounding rectangle usable at a given
+/// scanline or vertical band inside a circle shrunk by `padding`.
+///
+/// All arithmetic is pure integer (`i64`) with floor square root, so every
+/// corner `(x0, y0)`, `(x1, y0)`, `(x0, y1)`, `(x1, y1)` of a returned
+/// non-empty [`IRect`] lies within the effective radius `radius - padding`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct RoundSafeArea {
+    /// Circle center X in pixels.
+    pub cx: i32,
+    /// Circle center Y in pixels.
+    pub cy: i32,
+    /// Circle radius in pixels.
+    pub radius: i32,
+    /// Inward padding in pixels.
+    pub padding: i32,
+}
+
+impl RoundSafeArea {
+    /// Creates a new circular safe area descriptor.
+    #[inline]
+    pub const fn new(cx: i32, cy: i32, radius: i32, padding: i32) -> Self {
+        Self {
+            cx,
+            cy,
+            radius,
+            padding,
+        }
+    }
+
+    /// Returns `radius - padding`, clamped to `0`.
+    #[inline]
+    pub const fn effective_radius(self) -> i32 {
+        let r = self.radius.saturating_sub(self.padding);
+        if r > 0 { r } else { 0 }
+    }
+
+    /// Returns the usable horizontal interval `(x0, x1)` (half-open `[x0, x1)`)
+    /// at scanline `y`, or `None` if `y` has no usable width inside the padded circle.
+    #[inline]
+    pub const fn span_at_y(self, y: i32) -> Option<(i32, i32)> {
+        let r = self.effective_radius() as i64;
+        if r <= 0 {
+            return None;
+        }
+        let dy = (y as i64) - (self.cy as i64);
+        let dy_abs = if dy < 0 { -dy } else { dy };
+        if dy_abs >= r {
+            return None;
+        }
+        let rem = (r * r) - (dy_abs * dy_abs);
+        let half_w = isqrt_u64(rem as u64) as i32;
+        if half_w <= 0 {
+            return None;
+        }
+        Some((
+            self.cx.saturating_sub(half_w),
+            self.cx.saturating_add(half_w),
+        ))
+    }
+
+    /// Returns the widest centered [`IRect`] within vertical band `[y0, y1)`
+    /// whose four corners all lie inside or on the padded circle, or
+    /// [`IRect::EMPTY`] if no usable width exists.
+    #[inline]
+    pub const fn rect_for_band(self, y0: i32, y1: i32) -> IRect {
+        if y1 <= y0 {
+            return IRect::EMPTY;
+        }
+        let r = self.effective_radius() as i64;
+        if r <= 0 {
+            return IRect::EMPTY;
+        }
+        let dy0 = ((y0 as i64) - (self.cy as i64)).abs();
+        let dy1 = ((y1 as i64) - (self.cy as i64)).abs();
+        let max_dy = if dy0 > dy1 { dy0 } else { dy1 };
+        if max_dy >= r {
+            return IRect::EMPTY;
+        }
+        let rem = (r * r) - (max_dy * max_dy);
+        let half_w = isqrt_u64(rem as u64) as i32;
+        if half_w <= 0 {
+            return IRect::EMPTY;
+        }
+        IRect {
+            x0: self.cx.saturating_sub(half_w),
+            y0,
+            x1: self.cx.saturating_add(half_w),
+            y1,
+        }
+    }
+}
+
+/// Floor integer square root for `u64` (const-compatible, `#![no_std]`).
+#[inline]
+const fn isqrt_u64(n: u64) -> u64 {
+    if n < 2 {
+        return n;
+    }
+    let mut x = n;
+    let mut y = x.div_ceil(2);
+    while y < x {
+        x = y;
+        y = (x + n / x) / 2;
+    }
+    x
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_corners_in_circle(area: RoundSafeArea, rect: IRect) {
+        let r = area.effective_radius() as i64;
+        let r2 = r * r;
+        for (x, y) in [
+            (rect.x0, rect.y0),
+            (rect.x1, rect.y0),
+            (rect.x0, rect.y1),
+            (rect.x1, rect.y1),
+        ] {
+            let dx = (x as i64) - (area.cx as i64);
+            let dy = (y as i64) - (area.cy as i64);
+            assert!(
+                dx * dx + dy * dy <= r2,
+                "corner ({x}, {y}) outside circle center ({}, {}) r={r}",
+                area.cx,
+                area.cy
+            );
+        }
+    }
+
+    #[test]
+    fn round_safe_area_top_center_bottom_and_outside() {
+        // 240x240 round watch face, center (120, 120), radius 120, padding 10 -> eff r = 110.
+        let area = RoundSafeArea::new(120, 120, 120, 10);
+        assert_eq!(area.effective_radius(), 110);
+
+        // Center band straddling cy: widest available rectangle.
+        let center = area.rect_for_band(100, 140);
+        assert!(!center.is_empty());
+        assert_corners_in_circle(area, center);
+        assert_eq!(center.y0, 100);
+        assert_eq!(center.y1, 140);
+
+        // Top band near the inner edge.
+        let top = area.rect_for_band(20, 50);
+        assert!(!top.is_empty());
+        assert_corners_in_circle(area, top);
+        assert!(top.width() < center.width());
+
+        // Bottom band symmetric to top.
+        let bottom = area.rect_for_band(190, 220);
+        assert!(!bottom.is_empty());
+        assert_corners_in_circle(area, bottom);
+        assert_eq!(bottom.width(), top.width());
+
+        // Outside or tangent bands explicitly return empty.
+        assert_eq!(area.rect_for_band(0, 10), IRect::EMPTY);
+        assert_eq!(area.rect_for_band(230, 240), IRect::EMPTY);
+        assert_eq!(area.rect_for_band(10, 20), IRect::EMPTY); // y0=10 => dy=110 == r
+        assert_eq!(area.rect_for_band(120, 120), IRect::EMPTY); // inverted/empty band
+        assert_eq!(area.span_at_y(10), None);
+        assert_eq!(area.span_at_y(230), None);
+        assert_eq!(area.span_at_y(120), Some((10, 230)));
+
+        // Padding >= radius yields empty everywhere.
+        let empty = RoundSafeArea::new(120, 120, 50, 50);
+        assert_eq!(empty.effective_radius(), 0);
+        assert_eq!(empty.span_at_y(120), None);
+        assert_eq!(empty.rect_for_band(110, 130), IRect::EMPTY);
+    }
+}
