@@ -760,3 +760,9 @@ pub mod strict_canvas;
 pub use strict_canvas::{
     DrawOpKind, OverdrawPolicy, StrictCanvas, StrictStats, StrictViolation, ViolationKind,
 };
+
+pub use pal::{
+    AgentContext, AgentState, Clock, EmbeddedPal, FrameInput, GestureDirection, GestureKind,
+    InputSource, InputTracker, MergedInput, NullInput, Pal, PalError, PalEvent,
+    PointerCancelReason, PointerCapture, PointerDispatch, PointerEventKind, VoiceIntent,
+};

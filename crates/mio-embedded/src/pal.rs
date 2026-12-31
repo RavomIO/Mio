@@ -873,3 +873,306 @@ mod tests {
         assert_eq!(first.agent_state, AgentState::Thinking);
     }
 }
+
+/// Reason an active pointer capture was cancelled before committing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum PointerCancelReason {
+    /// A modal dialog or popup interrupted the active press/drag.
+    ModalInterrupt,
+    /// The device or window lost focus while the pointer was held.
+    FocusLost,
+    /// The captured widget was removed (e.g. page closed while pressed).
+    WidgetRemoved,
+    /// Explicit caller-initiated cancellation.
+    Explicit,
+}
+
+/// High-level pointer sequence event routed through [`PointerCapture`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum PointerEventKind {
+    /// Pointer pressed on `target` at `(x, y)`.
+    Down { target: u32, x: i32, y: i32 },
+    /// Pointer moved to `(x, y)`.
+    Move { x: i32, y: i32 },
+    /// Pointer released at `(x, y)` (over optional `target`).
+    Up { target: Option<u32>, x: i32, y: i32 },
+    /// Pointer sequence cancelled for `reason`.
+    Cancel(PointerCancelReason),
+}
+
+/// Dispatch result produced by [`PointerCapture`] for a single pointer event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum PointerDispatch {
+    /// No active capture owns this event; no widget commit should occur.
+    Ignored,
+    /// `target` acquired capture for a new press sequence.
+    Captured { target: u32, x: i32, y: i32 },
+    /// The captured `target` received a move update.
+    Moved { target: u32, x: i32, y: i32 },
+    /// The captured `target` committed on release (at most once per press sequence).
+    Committed { target: u32, x: i32, y: i32 },
+    /// The captured `target` was cancelled and released without committing.
+    Cancelled {
+        target: u32,
+        reason: PointerCancelReason,
+    },
+}
+
+/// Zero-heap `#![no_std]` pointer capture and cancellation state machine.
+///
+/// Ensures that once a press sequence captures a target (such as a slider), dragging across
+/// neighboring/background buttons never triggers them, modal interrupts / focus loss / widget
+/// removal emit an explicit cancellation, and each press sequence commits at most once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct PointerCapture {
+    active: Option<u32>,
+    generation: u32,
+    committed_this_seq: bool,
+    last_pos: Option<(i32, i32)>,
+}
+
+impl PointerCapture {
+    /// Creates an idle capture tracker with no active owner.
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            active: None,
+            generation: 0,
+            committed_this_seq: false,
+            last_pos: None,
+        }
+    }
+
+    /// Returns the currently captured target ID, if any.
+    #[inline]
+    pub const fn active(&self) -> Option<u32> {
+        self.active
+    }
+
+    /// Returns `(target_id, generation)` when a target currently holds capture.
+    #[inline]
+    pub const fn capture_id(&self) -> Option<(u32, u32)> {
+        match self.active {
+            Some(target) => Some((target, self.generation)),
+            None => None,
+        }
+    }
+
+    /// Returns `true` if any target currently holds pointer capture.
+    #[inline]
+    pub const fn is_captured(&self) -> bool {
+        self.active.is_some()
+    }
+
+    /// Returns `true` if `target` currently holds pointer capture.
+    #[inline]
+    pub const fn is_captured_by(&self, target: u32) -> bool {
+        matches!(self.active, Some(active) if active == target)
+    }
+
+    /// Starts a new capture sequence owned by `target` at `(x, y)`.
+    pub fn begin(&mut self, target: u32, x: i32, y: i32) -> PointerDispatch {
+        self.generation = self.generation.wrapping_add(1);
+        self.active = Some(target);
+        self.committed_this_seq = false;
+        self.last_pos = Some((x, y));
+        PointerDispatch::Captured { target, x, y }
+    }
+
+    /// Forwards a move event to the currently captured target, if any.
+    pub fn move_to(&mut self, x: i32, y: i32) -> PointerDispatch {
+        match self.active {
+            Some(target) => {
+                self.last_pos = Some((x, y));
+                PointerDispatch::Moved { target, x, y }
+            }
+            None => PointerDispatch::Ignored,
+        }
+    }
+
+    /// Ends the current capture sequence on release.
+    ///
+    /// Release ownership always belongs to the captured target (ignoring `release_target`),
+    /// preventing background buttons from firing when a drag ends over them. Each sequence
+    /// emits [`PointerDispatch::Committed`] at most once.
+    pub fn end(&mut self, _release_target: Option<u32>, x: i32, y: i32) -> PointerDispatch {
+        let Some(target) = self.active.take() else {
+            return PointerDispatch::Ignored;
+        };
+        self.last_pos = Some((x, y));
+        if self.committed_this_seq {
+            return PointerDispatch::Ignored;
+        }
+        self.committed_this_seq = true;
+        PointerDispatch::Committed { target, x, y }
+    }
+
+    /// Cancels the active capture for `reason` without committing.
+    pub fn cancel(&mut self, reason: PointerCancelReason) -> PointerDispatch {
+        let Some(target) = self.active.take() else {
+            return PointerDispatch::Ignored;
+        };
+        self.committed_this_seq = false;
+        PointerDispatch::Cancelled { target, reason }
+    }
+
+    /// Cancels capture if `widget_id` is the current owner (e.g. page closed while pressed).
+    pub fn on_widget_removed(&mut self, widget_id: u32) -> PointerDispatch {
+        if self.active == Some(widget_id) {
+            self.cancel(PointerCancelReason::WidgetRemoved)
+        } else {
+            PointerDispatch::Ignored
+        }
+    }
+
+    /// Cancels any active capture because a modal dialog/popup interrupted input.
+    #[inline]
+    pub fn on_modal_interrupt(&mut self) -> PointerDispatch {
+        self.cancel(PointerCancelReason::ModalInterrupt)
+    }
+
+    /// Cancels any active capture because the device or window lost focus.
+    #[inline]
+    pub fn on_focus_lost(&mut self) -> PointerDispatch {
+        self.cancel(PointerCancelReason::FocusLost)
+    }
+
+    /// Routes a single [`PointerEventKind`] through the capture state machine.
+    pub fn dispatch(&mut self, event: PointerEventKind) -> PointerDispatch {
+        match event {
+            PointerEventKind::Down { target, x, y } => self.begin(target, x, y),
+            PointerEventKind::Move { x, y } => self.move_to(x, y),
+            PointerEventKind::Up { target, x, y } => self.end(target, x, y),
+            PointerEventKind::Cancel(reason) => self.cancel(reason),
+        }
+    }
+}
+
+#[cfg(test)]
+mod pointer_capture_tests {
+    use super::*;
+
+    const SLIDER: u32 = 1;
+    const BG_BUTTON: u32 = 2;
+
+    #[test]
+    fn drag_out_and_back_commits_slider_once_without_triggering_button() {
+        let mut cap = PointerCapture::new();
+        assert_eq!(
+            cap.dispatch(PointerEventKind::Down {
+                target: SLIDER,
+                x: 10,
+                y: 20,
+            }),
+            PointerDispatch::Captured {
+                target: SLIDER,
+                x: 10,
+                y: 20,
+            }
+        );
+        let id = cap.capture_id();
+        assert_eq!(id, Some((SLIDER, 1)));
+        assert!(cap.is_captured_by(SLIDER));
+        assert!(!cap.is_captured_by(BG_BUTTON));
+
+        assert_eq!(
+            cap.dispatch(PointerEventKind::Move { x: 80, y: 20 }),
+            PointerDispatch::Moved {
+                target: SLIDER,
+                x: 80,
+                y: 20,
+            }
+        );
+        assert_eq!(
+            cap.dispatch(PointerEventKind::Move { x: 30, y: 20 }),
+            PointerDispatch::Moved {
+                target: SLIDER,
+                x: 30,
+                y: 20,
+            }
+        );
+        // Release reports BG_BUTTON underneath, but commit stays with SLIDER.
+        assert_eq!(
+            cap.dispatch(PointerEventKind::Up {
+                target: Some(BG_BUTTON),
+                x: 30,
+                y: 20,
+            }),
+            PointerDispatch::Committed {
+                target: SLIDER,
+                x: 30,
+                y: 20,
+            }
+        );
+        assert!(!cap.is_captured());
+
+        // Second release in the same sequence cannot commit again.
+        assert_eq!(
+            cap.dispatch(PointerEventKind::Up {
+                target: Some(BG_BUTTON),
+                x: 30,
+                y: 20,
+            }),
+            PointerDispatch::Ignored
+        );
+    }
+
+    #[test]
+    fn modal_interrupt_cancels_and_blocks_commit() {
+        let mut cap = PointerCapture::new();
+        cap.begin(SLIDER, 10, 10);
+        assert_eq!(
+            cap.on_modal_interrupt(),
+            PointerDispatch::Cancelled {
+                target: SLIDER,
+                reason: PointerCancelReason::ModalInterrupt,
+            }
+        );
+        assert_eq!(
+            cap.end(Some(SLIDER), 10, 10),
+            PointerDispatch::Ignored
+        );
+    }
+
+    #[test]
+    fn focus_lost_cancels_and_blocks_commit() {
+        let mut cap = PointerCapture::new();
+        cap.begin(SLIDER, 10, 10);
+        assert_eq!(
+            cap.on_focus_lost(),
+            PointerDispatch::Cancelled {
+                target: SLIDER,
+                reason: PointerCancelReason::FocusLost,
+            }
+        );
+        assert_eq!(
+            cap.end(Some(BG_BUTTON), 40, 10),
+            PointerDispatch::Ignored
+        );
+    }
+
+    #[test]
+    fn widget_removed_cleans_up_only_matching_owner() {
+        let mut cap = PointerCapture::new();
+        cap.begin(SLIDER, 10, 10);
+        assert_eq!(cap.on_widget_removed(BG_BUTTON), PointerDispatch::Ignored);
+        assert!(cap.is_captured_by(SLIDER));
+
+        assert_eq!(
+            cap.on_widget_removed(SLIDER),
+            PointerDispatch::Cancelled {
+                target: SLIDER,
+                reason: PointerCancelReason::WidgetRemoved,
+            }
+        );
+        assert!(!cap.is_captured());
+        assert_eq!(
+            cap.end(Some(SLIDER), 10, 10),
+            PointerDispatch::Ignored
+        );
+    }
+}
