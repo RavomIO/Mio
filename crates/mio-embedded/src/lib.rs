@@ -349,3 +349,6 @@ pub use ui::{
     App, Axis, ButtonVariant, DialogAction, Input, LogFollowState, Response, StatusState, Style,
     Theme, Tone, Ui,
 };
+
+pub mod combobox;
+pub use combobox::{ComboCommit, ComboOption, ComboboxDraft};
