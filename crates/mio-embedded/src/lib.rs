@@ -47,8 +47,9 @@ pub use icon::{
 pub use motion::{
     AnimContext, AnimKey, Animator, CircularReveal, CircularTransition, CurtainTransition,
     DiffCrossfade, DirectionalWipe, Easing, FixedEasing, FixedGlide, FixedScalarTransition,
-    FixedTransition, Glide, Motion, Q16_ONE, RasterFade, Transition, WipeDirection, WipeStep,
-    apply_soft_leading_edge, lerp_i32_q16, mix_rgb565, q16_mul,
+    FixedTransition, Glide, Motion, Q16_ONE, RasterFade, ScrollSnap, SnapAlign, SnapConfig,
+    Transition, WipeDirection, WipeStep, apply_soft_leading_edge, lerp_i32_q16, mix_rgb565,
+    nearest_snap_anchor, predict_stop_offset, q16_mul,
 };
 pub use pal::{
     AgentContext, AgentState, Clock, EmbeddedPal, FrameInput, GestureDirection, GestureKind,
