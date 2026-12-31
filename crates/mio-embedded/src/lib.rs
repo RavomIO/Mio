@@ -463,3 +463,6 @@ pub use theme_variant::{
     MAX_INHERIT_DEPTH, ResolvedStyle, ResolvedVariant, StyleOverride, StyleSources, ThemeError,
     ValueSource, VariantDef, VariantId, flash_delta_bytes, resolve_all_into, resolve_variant,
 };
+
+pub mod hit_mask;
+pub use hit_mask::{HitMask, HitPolicy, hit_test_button, mask_bytes_for};
