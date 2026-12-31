@@ -55,7 +55,7 @@ pub use contacts::{Contact, ContactError, ContactId, ContactPhase, ContactTable}
 pub use cpui_icons::{Category as IconCategory, IconName, Placement as IconPlacement, Shape as IconShape};
 pub use damage::{
     CacheVersion, CanvasDamage, DamageList, InvalidationReason, MonoPage, PageIter,
-    StaticRegionCache, StripIter, canvas_local_clip,
+    StaticRegionCache, StrokeDamageSpec, StripIter, canvas_local_clip, hollow_rect_edges,
 };
 pub use declarative::{
     LayoutAxis, LayoutConstraint, LocalOrientation, MAX_UI_NODES, NodeKind, ParseErrorKind,
