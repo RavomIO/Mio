@@ -1,3 +1,4 @@
+pub mod timeline;
 pub mod exit;
 pub mod vector;
 pub mod fsm;
