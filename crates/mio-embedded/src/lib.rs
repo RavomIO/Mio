@@ -45,6 +45,7 @@ pub mod render_h_tiling;
 pub mod render_oled_coalesce;
 pub mod semantics_merge;
 pub mod surface;
+pub mod surface_scroll_blit;
 pub mod surface_strided_subview;
 pub mod surface_rounded_clip;
 pub mod surface_indexed_bitmap;
