@@ -852,3 +852,6 @@ pub mod arbitration;
 pub use arbitration::{
     ActionSource, ArbiterOutput, ArbitrationReason, FrameArbiter, SemanticAction,
 };
+
+pub mod nine_slice;
+pub use nine_slice::{NineSlice, NineSliceCenter, NineSliceInsets};
