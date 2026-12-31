@@ -87,7 +87,7 @@ pub use pal::{
     PointerCancelReason, PointerCapture, PointerDispatch, PointerEventKind, VoiceIntent,
 };
 pub use phase::{MeasureConstraints, MeasuredSize, PhaseDamage, PhaseFlags, PhaseNode, PhaseStats};
-pub use pixel::{Color, Mono1, Pixel, Rgb565, Xrgb8888};
+pub use pixel::{Color, Mono1, Pixel, PremultipliedColor, Rgb565, Xrgb8888};
 pub use popup::{AnchoredPopup, PopupConfig, PopupPlacement, PopupSide, place_popup};
 pub use render::{
     DisplaySink, FrameStats, LineBufferProvider, MonoPageSink, render_lines, render_mono_pages,

@@ -278,6 +278,134 @@ impl Color {
     }
 }
 
+/// Checked premultiplied-alpha sRGB color (`r <= a`, `g <= a`, `b <= a`).
+///
+/// Used as an explicit input contract for image compositing paths so callers
+/// cannot accidentally mix straight-alpha [`Color`] and premultiplied pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct PremultipliedColor {
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+}
+
+impl PremultipliedColor {
+    pub const TRANSPARENT: Self = Self {
+        r: 0,
+        g: 0,
+        b: 0,
+        a: 0,
+    };
+
+    /// Creates a premultiplied color if and only if `r <= a`, `g <= a`, and `b <= a`.
+    #[inline]
+    pub const fn new(r: u8, g: u8, b: u8, a: u8) -> Option<Self> {
+        if r <= a && g <= a && b <= a {
+            Some(Self { r, g, b, a })
+        } else {
+            None
+        }
+    }
+
+    /// Converts a straight-alpha [`Color`] into a premultiplied color using integer rounding.
+    #[inline]
+    pub const fn from_straight(color: Color) -> Self {
+        if color.a == 0 {
+            return Self::TRANSPARENT;
+        }
+        if color.a == 255 {
+            return Self {
+                r: color.r,
+                g: color.g,
+                b: color.b,
+                a: 255,
+            };
+        }
+        let a = color.a as u32;
+        Self {
+            r: ((color.r as u32 * a + 127) / 255) as u8,
+            g: ((color.g as u32 * a + 127) / 255) as u8,
+            b: ((color.b as u32 * a + 127) / 255) as u8,
+            a: color.a,
+        }
+    }
+
+    /// Explicitly unpremultiplies back into a straight-alpha [`Color`].
+    ///
+    /// Returns [`Color::TRANSPARENT`] when `a == 0`.
+    #[inline]
+    pub const fn to_straight(self) -> Color {
+        if self.a == 0 {
+            return Color::TRANSPARENT;
+        }
+        if self.a == 255 {
+            return Color::rgba(self.r, self.g, self.b, 255);
+        }
+        let a = self.a as u32;
+        let half = a / 2;
+        Color::rgba(
+            unpremul_channel(self.r, a, half),
+            unpremul_channel(self.g, a, half),
+            unpremul_channel(self.b, a, half),
+            self.a,
+        )
+    }
+
+    #[inline]
+    pub const fn r(self) -> u8 {
+        self.r
+    }
+
+    #[inline]
+    pub const fn g(self) -> u8 {
+        self.g
+    }
+
+    #[inline]
+    pub const fn b(self) -> u8 {
+        self.b
+    }
+
+    #[inline]
+    pub const fn a(self) -> u8 {
+        self.a
+    }
+
+    /// Composites a premultiplied source pixel over an opaque `bg` color.
+    ///
+    /// Computes `src + bg * (1 - src.a)` with integer rounding and saturates to `255`.
+    #[inline]
+    pub const fn blend_over(bg: Color, src: Self) -> Color {
+        if src.a == 0 {
+            return Color::rgba(bg.r, bg.g, bg.b, 255);
+        }
+        if src.a == 255 {
+            return Color::rgba(src.r, src.g, src.b, 255);
+        }
+        let inv = (255 - src.a) as u32;
+        Color::rgba(
+            blend_premul_channel(bg.r, src.r, inv),
+            blend_premul_channel(bg.g, src.g, inv),
+            blend_premul_channel(bg.b, src.b, inv),
+            255,
+        )
+    }
+}
+
+#[inline]
+const fn unpremul_channel(c: u8, a: u32, half: u32) -> u8 {
+    let v = (c as u32 * 255 + half) / a;
+    if v > 255 { 255 } else { v as u8 }
+}
+
+#[inline]
+const fn blend_premul_channel(bg_c: u8, src_c: u8, inv: u32) -> u8 {
+    let v = src_c as u32 + (bg_c as u32 * inv + 127) / 255;
+    if v > 255 { 255 } else { v as u8 }
+}
+
 /// 1-bit monochrome pixel for u8g2-class OLED/LCD panels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -525,6 +653,53 @@ mod tests {
             for y in -4..8 {
                 for x in -4..8 {
                     assert_eq!(color.to_rgb565_dithered(x, y), expected);
+    }
+
+    #[test]
+    fn premultiplied_contract_rejects_invalid_channels() {
+        assert_eq!(PremultipliedColor::new(0, 0, 0, 0), Some(PremultipliedColor::TRANSPARENT));
+        assert_eq!(PremultipliedColor::new(1, 0, 0, 0), None);
+        assert_eq!(PremultipliedColor::new(0, 129, 0, 128), None);
+        assert_eq!(PremultipliedColor::new(0, 0, 200, 199), None);
+        let p = PremultipliedColor::new(128, 64, 0, 128).unwrap();
+        assert_eq!((p.r(), p.g(), p.b(), p.a()), (128, 64, 0, 128));
+    }
+
+    #[test]
+    fn premultiplied_blend_matches_f64_reference() {
+        let bgs = [
+            Color::rgb(0, 0, 0),
+            Color::rgb(255, 255, 255),
+            Color::rgb(40, 120, 200),
+        ];
+        let alphas = [0u8, 1, 2, 3, 16, 64, 127, 128, 254, 255];
+        let fgs = [
+            (255u8, 0u8, 0u8),
+            (255, 255, 255),
+            (17, 240, 83),
+            (0, 0, 0),
+        ];
+
+        for &bg in &bgs {
+            for &(r, g, b) in &fgs {
+                for &a in &alphas {
+                    let src = PremultipliedColor::from_straight(Color::rgba(r, g, b, a));
+                    let got = PremultipliedColor::blend_over(bg, src);
+                    assert_eq!(got.a, 255);
+
+                    let af = a as f64 / 255.0;
+                    let ref_ch = |bc: u8, fc: u8| -> u8 {
+                        ((fc as f64 * af + bc as f64 * (1.0 - af)).round()).clamp(0.0, 255.0) as u8
+                    };
+                    let exp_r = ref_ch(bg.r, r);
+                    let exp_g = ref_ch(bg.g, g);
+                    let exp_b = ref_ch(bg.b, b);
+                    assert!(
+                        got.r.abs_diff(exp_r) <= 1
+                            && got.g.abs_diff(exp_g) <= 1
+                            && got.b.abs_diff(exp_b) <= 1,
+                        "mismatch for bg={bg:?} fg=({r},{g},{b},{a}): got={got:?} exp=({exp_r},{exp_g},{exp_b})"
+                    );
                 }
             }
         }
@@ -591,5 +766,34 @@ mod tests {
         let c = Color::rgb(19, 23, 29);
         assert_eq!(c.to_rgb565_dithered(-1, -1), c.to_rgb565_dithered(3, 3));
         assert_eq!(c.to_rgb565_with_dither(1, 2, false), c.to_rgb565());
+    }
+
+    fn premultiplied_detects_double_premul_dark_fringe_and_rgb565_error() {
+        let straight = Color::rgba(255, 255, 255, 128);
+        let once = PremultipliedColor::from_straight(straight);
+        let wrong_twice = PremultipliedColor::from_straight(Color::rgba(
+            once.r(),
+            once.g(),
+            once.b(),
+            once.a(),
+        ));
+        let bg = Color::BLACK;
+        let correct = PremultipliedColor::blend_over(bg, once);
+        let darkened = PremultipliedColor::blend_over(bg, wrong_twice);
+        // Double premultiplication cuts brightness roughly in half (128 -> ~64).
+        assert!(correct.r.saturating_sub(darkened.r) >= 60);
+
+        // Verify roundtrip unpremultiply for opaque and transparent.
+        assert_eq!(PremultipliedColor::TRANSPARENT.to_straight(), Color::TRANSPARENT);
+        assert_eq!(
+            PremultipliedColor::from_straight(Color::rgb(12, 34, 56)).to_straight(),
+            Color::rgb(12, 34, 56)
+        );
+
+        // Check RGB565 quantization error bound (<= 7 for R/B, <= 3 for G).
+        let q565 = correct.to_rgb565().to_color();
+        assert!(correct.r.abs_diff(q565.r) <= 7);
+        assert!(correct.g.abs_diff(q565.g) <= 3);
+        assert!(correct.b.abs_diff(q565.b) <= 7);
     }
 }
