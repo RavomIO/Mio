@@ -1740,6 +1740,9 @@ kind = divider
                 Axis::Row
             );
         }
+    }
+
+    #[test]
     fn replace_nodes_atomic_preserves_old_spec_on_second_failure() {
         let mut spec = UiSpec::parse_dsl(SAMPLE_DSL).unwrap();
         let snapshot = spec;
