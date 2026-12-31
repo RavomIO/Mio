@@ -589,6 +589,7 @@ fn convert_font(
     } else {
         let _ = writeln!(code, "    data: &{name}_DATA,");
     }
+    let _ = writeln!(code, "    kern_pairs: &[],");
     let _ = writeln!(code, "}};\n");
 
     let _ = writeln!(
