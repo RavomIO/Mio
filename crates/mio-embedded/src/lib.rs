@@ -369,3 +369,6 @@ pub mod rich_text;
 pub use rich_text::{
     RichParagraphLayout, RichRun, RichSegment, RichStyle, is_combining_mark, layout_rich_paragraph,
 };
+
+pub mod draw_queue;
+pub use draw_queue::{AccessRange, DrawFootprint, DrawQueue, DrawState};
