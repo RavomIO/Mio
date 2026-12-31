@@ -73,6 +73,99 @@ pub enum StatusState {
     Offline,
 }
 
+/// Child checkbox entry used for tri-state parent aggregation and bulk toggling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct CheckItem {
+    pub checked: bool,
+    pub disabled: bool,
+}
+
+impl CheckItem {
+    /// Creates a new child checkbox entry.
+    pub const fn new(checked: bool, disabled: bool) -> Self {
+        Self { checked, disabled }
+    }
+}
+
+/// Semantic tri-state value for [`Ui::checkbox_tristate`] (WAI-ARIA APG `checked` / `mixed` / `unchecked`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum CheckState {
+    #[default]
+    Unchecked,
+    Checked,
+    Mixed,
+}
+
+impl CheckState {
+    /// Returns `true` when the checkbox is fully checked.
+    #[inline]
+    pub const fn is_checked(self) -> bool {
+        matches!(self, Self::Checked)
+    }
+
+    /// Returns `true` when the checkbox is in the mixed (indeterminate) state.
+    #[inline]
+    pub const fn is_mixed(self) -> bool {
+        matches!(self, Self::Mixed)
+    }
+
+    /// Target boolean state when the user confirms the parent checkbox once.
+    ///
+    /// - `Unchecked` -> `true` (select all)
+    /// - `Mixed` -> `true` (promote partial selection to select all)
+    /// - `Checked` -> `false` (clear all)
+    #[inline]
+    pub const fn next_on_confirm(self) -> bool {
+        !matches!(self, Self::Checked)
+    }
+
+    /// Aggregates child items into a parent tri-state value, ignoring disabled items.
+    ///
+    /// Returns [`CheckState::Unchecked`] when the group is empty or all items are disabled.
+    pub fn from_items(items: &[CheckItem]) -> Self {
+        Self::from_items_with_disabled(items, false)
+    }
+
+    /// Aggregates child items into a parent tri-state value with an explicit disabled-item policy.
+    ///
+    /// When `include_disabled` is `false`, disabled items are excluded from the summary.
+    /// Returns [`CheckState::Unchecked`] if no participating items exist.
+    pub fn from_items_with_disabled(items: &[CheckItem], include_disabled: bool) -> Self {
+        let mut total = 0usize;
+        let mut checked = 0usize;
+        for item in items {
+            if !include_disabled && item.disabled {
+                continue;
+            }
+            total += 1;
+            if item.checked {
+                checked += 1;
+            }
+        }
+        if total == 0 || checked == 0 {
+            Self::Unchecked
+        } else if checked == total {
+            Self::Checked
+        } else {
+            Self::Mixed
+        }
+    }
+
+    /// Applies a single bulk toggle to all enabled items, returning the number of items changed.
+    pub fn apply_bulk(items: &mut [CheckItem], checked: bool) -> usize {
+        let mut changed = 0usize;
+        for item in items {
+            if !item.disabled && item.checked != checked {
+                item.checked = checked;
+                changed += 1;
+            }
+        }
+        changed
+    }
+}
+
 /// Result returned by [`Ui::dialog`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -1778,6 +1871,87 @@ impl<'a, C: Canvas + ?Sized> Ui<'a, C> {
             focused,
             hovered,
         }
+    }
+
+    /// Interactive tri-state checkbox (`[x]` / `[-]` / `[ ]`).
+    ///
+    /// Renders distinct monochrome graphics for each semantic state:
+    /// - `CheckState::Unchecked`: hollow box outline
+    /// - `CheckState::Mixed`: hollow box outline with a centered horizontal bar
+    /// - `CheckState::Checked`: hollow box outline with a filled inner square
+    ///
+    /// Confirming once emits at most one bulk intent (`Option<bool>`):
+    /// `Unchecked` and `Mixed` promote to `Some(true)`; `Checked` clears to `Some(false)`.
+    pub fn checkbox_tristate(
+        &mut self,
+        label: &str,
+        state: &mut CheckState,
+    ) -> (Response, Option<bool>) {
+        let (tw, th) = self.font.measure_line(label);
+        let box_size = 9;
+        let gap = if label.is_empty() { 0 } else { 4 };
+        let w = box_size + gap + tw + 4;
+        let h = box_size.max(th) + 2;
+        let rect = self.alloc_rect(w, h);
+
+        let (focused, hovered, clicked) = self.next_focus_hit(rect);
+        let intent = if clicked {
+            let target = state.next_on_confirm();
+            *state = if target {
+                CheckState::Checked
+            } else {
+                CheckState::Unchecked
+            };
+            Some(target)
+        } else {
+            None
+        };
+
+        let (bg, fg) = if focused || hovered {
+            (self.theme.accent, self.theme.accent_text)
+        } else {
+            (self.theme.bg, self.theme.text)
+        };
+        self.canvas.fill_rect(rect, bg);
+
+        let box_y = rect.y0 + (rect.height() - box_size) / 2;
+        let box_rect = IRect::new(rect.x0 + 2, box_y, box_size, box_size);
+        self.canvas.stroke_rect(box_rect, 1, fg);
+        match *state {
+            CheckState::Unchecked => {}
+            CheckState::Mixed => {
+                let bar_w = box_size - 4;
+                let bar_h = 2;
+                let bar_x = box_rect.x0 + (box_size - bar_w) / 2;
+                let bar_y = box_rect.y0 + (box_size - bar_h) / 2;
+                self.canvas
+                    .fill_rect(IRect::new(bar_x, bar_y, bar_w, bar_h), fg);
+            }
+            CheckState::Checked => {
+                let fill_sz = box_size - 4;
+                let offset = (box_size - fill_sz) / 2;
+                self.canvas.fill_rect(
+                    IRect::new(box_rect.x0 + offset, box_rect.y0 + offset, fill_sz, fill_sz),
+                    fg,
+                );
+            }
+        }
+
+        if !label.is_empty() {
+            let ty = rect.y0 + (rect.height() - th) / 2;
+            draw_text_line(self.font, self.canvas, box_rect.x1 + gap, ty, label, fg, None);
+        }
+
+        (
+            Response {
+                rect,
+                clicked,
+                changed: clicked,
+                focused,
+                hovered,
+            },
+            intent,
+        )
     }
 
     /// Exclusive radio option (`(*) Label` / `( ) Label`) with animated center dot (matches `cpui::Radio`).
@@ -4654,5 +4828,112 @@ mod tabs_layout_tests {
         // Empty or zero-width viewport is safe
         assert_eq!(compute_tab_layout(0, 0, 10, 40, 128), (0, 0, false));
         assert_eq!(compute_tab_layout(3, 1, 10, 40, 0), (0, 0, false));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pixel::Mono1;
+    use crate::surface::StripBuffer;
+
+    #[test]
+    fn tristate_aggregation_covers_all_cases() {
+        // Empty group
+        assert_eq!(CheckState::from_items(&[]), CheckState::Unchecked);
+        assert_eq!(
+            CheckState::from_items_with_disabled(&[], true),
+            CheckState::Unchecked
+        );
+
+        // All unchecked / all checked / partial
+        let none = [CheckItem::new(false, false), CheckItem::new(false, false)];
+        assert_eq!(CheckState::from_items(&none), CheckState::Unchecked);
+
+        let all = [CheckItem::new(true, false), CheckItem::new(true, false)];
+        assert_eq!(CheckState::from_items(&all), CheckState::Checked);
+
+        let partial = [CheckItem::new(true, false), CheckItem::new(false, false)];
+        assert_eq!(CheckState::from_items(&partial), CheckState::Mixed);
+
+        // Dynamic disabling: ignored by default, included when requested
+        let mut items = [
+            CheckItem::new(true, false),
+            CheckItem::new(false, true),
+        ];
+        assert_eq!(CheckState::from_items(&items), CheckState::Checked);
+        assert_eq!(
+            CheckState::from_items_with_disabled(&items, true),
+            CheckState::Mixed
+        );
+
+        // Re-enabling the unchecked item dynamically flips parent back to Mixed
+        items[1].disabled = false;
+        assert_eq!(CheckState::from_items(&items), CheckState::Mixed);
+
+        // Disabling all items yields Unchecked when disabled items are ignored
+        items[0].disabled = true;
+        items[1].disabled = true;
+        assert_eq!(CheckState::from_items(&items), CheckState::Unchecked);
+        assert_eq!(
+            CheckState::from_items_with_disabled(&items, true),
+            CheckState::Mixed
+        );
+    }
+
+    #[test]
+    fn tristate_confirm_and_bulk_intent() {
+        assert!(CheckState::Unchecked.next_on_confirm());
+        assert!(CheckState::Mixed.next_on_confirm());
+        assert!(!CheckState::Checked.next_on_confirm());
+
+        let mut items = [
+            CheckItem::new(true, false),
+            CheckItem::new(false, false),
+            CheckItem::new(false, true),
+        ];
+        let mut parent = CheckState::from_items(&items);
+        assert_eq!(parent, CheckState::Mixed);
+
+        let screen = IRect::new(0, 0, 64, 16);
+        let mut buf = [Mono1(false); 64 * 16];
+        let mut strip = StripBuffer::new(screen, &mut buf).unwrap();
+        let input = Input {
+            confirm: true,
+            ..Input::default()
+        };
+        let mut ui = Ui::new(&mut strip, screen, Theme::MONO, input);
+        let (resp, intent) = ui.checkbox_tristate("All", &mut parent);
+
+        assert!(resp.clicked && resp.changed);
+        assert_eq!(intent, Some(true));
+        assert_eq!(parent, CheckState::Checked);
+
+        let changed = CheckState::apply_bulk(&mut items, intent.unwrap());
+        assert_eq!(changed, 1);
+        assert!(items[0].checked && items[1].checked);
+        assert!(!items[2].checked); // disabled item untouched
+        assert_eq!(CheckState::from_items(&items), CheckState::Checked);
+    }
+
+    #[test]
+    fn tristate_mono_renders_distinct_glyphs() {
+        let render = |mut state: CheckState| -> u32 {
+            let screen = IRect::new(0, 0, 32, 16);
+            let mut buf = [Mono1(false); 32 * 16];
+            let mut strip = StripBuffer::new(screen, &mut buf).unwrap();
+            let mut ui = Ui::new(&mut strip, screen, Theme::MONO, Input::default());
+            let _ = ui.checkbox_tristate("", &mut state);
+            // First focusable widget is focused under Theme::MONO (white bg, black ink).
+            buf.iter().filter(|px| !px.0).count() as u32
+        };
+
+        let unchecked_px = render(CheckState::Unchecked);
+        let mixed_px = render(CheckState::Mixed);
+        let checked_px = render(CheckState::Checked);
+
+        assert!(unchecked_px > 0);
+        assert!(mixed_px > unchecked_px);
+        assert!(checked_px > mixed_px);
     }
 }
