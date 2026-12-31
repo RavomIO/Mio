@@ -522,4 +522,97 @@ fn virtual_list_fetches_only_visible_rows_and_clamps_on_shrink() {
         });
     }
     assert!(shrink_fetched <= 3, "expected at most 3 fetches after shrink, got {shrink_fetched}");
+fn tabs_manual_activation_builds_once_after_focus_sweep_cancel_and_fallback() {
+    use mio_embedded::{TabActivation, TabsState};
+
+    let titles = ["T0", "T1", "T2", "T3", "T4"];
+    let mut state = TabsState::new(0, TabActivation::Manual);
+    let mut content_builds = 0u32;
+
+    // Sweep focus across all 5 tabs in manual mode: active stays 0, no rebuilds.
+    for focus_idx in 0..titles.len() {
+        let changed = state.focus(focus_idx, titles.len());
+        assert!(!changed);
+        assert_eq!(state.focused, focus_idx);
+        assert_eq!(state.active, 0);
+    }
+    assert_eq!(content_builds, 0);
+
+    // Confirm once on T4: builds new content exactly once.
+    if state.confirm(titles.len()) {
+        content_builds += 1;
+    }
+    assert_eq!(state.active, 4);
+    assert_eq!(content_builds, 1);
+
+    // Move focus to T1 then cancel: active stays T4, focused reverts to T4.
+    assert!(!state.focus(1, titles.len()));
+    assert_eq!(state.focused, 1);
+    state.cancel();
+    assert_eq!(state.focused, 4);
+    assert_eq!(state.active, 4);
+
+    // Active tab removed (5 -> 3): deterministic fallback to last remaining index (2).
+    let fell_back = state.reconcile(3);
+    assert!(fell_back);
+    assert_eq!(state.active, 2);
+    assert_eq!(state.focused, 2);
+
+    // Automatic mode activates immediately on focus change (compatible with original behavior).
+    let mut auto = TabsState::new(0, TabActivation::Automatic);
+    assert!(auto.focus(2, 5));
+    assert_eq!(auto.active, 2);
+    assert_eq!(auto.focused, 2);
+}
+
+#[test]
+fn ui_tabs_with_state_manual_vs_automatic_focus_and_confirm() {
+    use mio_embedded::{TabActivation, TabsState};
+
+    let titles = ["T0", "T1", "T2", "T3", "T4"];
+    let screen = IRect::new(0, 0, 200, 24);
+    let mut fb = [Rgb565::BLACK; 200 * 24];
+
+    // Manual mode: moving focus across 5 tabs does not change active until confirm.
+    let mut manual = TabsState::new(0, TabActivation::Manual);
+    let mut manual_builds = 0u32;
+    for focus_idx in 0..titles.len() {
+        let mut canvas = StripBuffer::new(screen, &mut fb).unwrap();
+        let mut ui = Ui::new(&mut canvas, screen, Theme::DARK, Input::default())
+            .with_focus(focus_idx);
+        let resp = ui.tabs_with_state(&titles, &mut manual, 200, 18);
+        assert!(resp.focused);
+        assert!(!resp.changed);
+        if resp.changed {
+            manual_builds += 1;
+        }
+        assert_eq!(manual.active, 0);
+        assert_eq!(manual.focused, focus_idx);
+    }
+    assert_eq!(manual_builds, 0);
+
+    // Confirm on tab 4 triggers a single change/build.
+    let mut canvas = StripBuffer::new(screen, &mut fb).unwrap();
+    let input = Input {
+        confirm: true,
+        ..Input::default()
+    };
+    let mut ui = Ui::new(&mut canvas, screen, Theme::DARK, input).with_focus(4);
+    let resp = ui.tabs_with_state(&titles, &mut manual, 200, 18);
+    assert!(resp.changed);
+    assert!(resp.clicked);
+    if resp.changed {
+        manual_builds += 1;
+    }
+    assert_eq!(manual.active, 4);
+    assert_eq!(manual_builds, 1);
+
+    // Automatic mode: moving focus to tab 2 immediately activates tab 2.
+    let mut auto = TabsState::new(0, TabActivation::Automatic);
+    let mut canvas = StripBuffer::new(screen, &mut fb).unwrap();
+    let mut ui = Ui::new(&mut canvas, screen, Theme::DARK, Input::default()).with_focus(2);
+    let resp = ui.tabs_with_state(&titles, &mut auto, 200, 18);
+    assert!(resp.changed);
+    assert_eq!(auto.active, 2);
+    assert_eq!(auto.focused, 2);
 }

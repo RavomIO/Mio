@@ -137,7 +137,7 @@ pub use tricolor::{
     planes_are_mutually_exclusive, render_tricolor_strips, row_stride_bytes,
 };
 pub use ui::{
-    App, Axis, ButtonVariant, DescriptionItem, DescriptionListLayout, DescriptionListOptions, DescriptionOrientation, SelectMenuOp, SelectMenuOutcome, SelectMenuState, CheckItem, CheckState, DialogAction, Input, Response, ScrollbarMetrics, ScrollbarMode,
+    App, Axis, ButtonVariant, TabActivation, TabsState, DescriptionItem, DescriptionListLayout, DescriptionListOptions, DescriptionOrientation, SelectMenuOp, SelectMenuOutcome, SelectMenuState, CheckItem, CheckState, DialogAction, Input, Response, ScrollbarMetrics, ScrollbarMode,
     ScrollbarSpec, ScrollbarState, SortDirection, StatusState, Style, TableColumn, TableDataSource,
     TableOutput, TableSort, TableState, Theme, Tone, Ui,
 };
