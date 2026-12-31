@@ -419,3 +419,6 @@ pub use render::{
     DisplaySink, FrameStats, LineBufferProvider, MonoPageSink, render_lines, render_mono_pages,
     render_strips,
 };
+
+pub mod lazy_page;
+pub use lazy_page::{LazyPageHost, LifecycleEvent, PageDef, PageError, PageStats};
