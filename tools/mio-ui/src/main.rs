@@ -1,4 +1,5 @@
 mod check;
+mod format_glyphs;
 mod project;
 mod terminal;
 
