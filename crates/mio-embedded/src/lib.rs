@@ -14,6 +14,7 @@ mod geometry;
 pub mod gesture_arena;
 #[cfg(feature = "embedded")]
 pub mod hal;
+pub mod i18n;
 pub mod icon;
 #[cfg(all(feature = "linux-fb", target_os = "linux"))]
 pub mod linux_fb;
