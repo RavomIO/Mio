@@ -177,6 +177,33 @@ where
 {
 }
 
+/// How the currently focused widget most recently obtained focus (inspired by egui `focused_via`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum FocusOrigin {
+    /// Initial/unspecified focus (e.g. startup default before any user interaction).
+    #[default]
+    None,
+    /// Focus moved or confirmed via keypad/encoder/keyboard navigation.
+    Keyboard,
+    /// Focus interaction via touch/pointer press or click.
+    Pointer,
+    /// Focus restored or directed programmatically (e.g. agent/app code).
+    Programmatic,
+}
+
+impl FocusOrigin {
+    /// Whether a visible focus ring / navigation hint should be rendered.
+    ///
+    /// Shows the ring for `Keyboard` focus, or always when `force_visible` is true
+    /// (e.g. accessibility mode). `Pointer`, `None`, and `Programmatic` do not display
+    /// a persistent keyboard focus ring by default.
+    #[inline]
+    pub const fn shows_focus_ring(self, force_visible: bool) -> bool {
+        force_visible || matches!(self, Self::Keyboard)
+    }
+}
+
 /// Per-frame aggregated input snapshot produced by [`InputTracker::poll_frame`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -185,6 +212,8 @@ pub struct FrameInput {
     pub ui: Input,
     /// Currently focused widget index.
     pub focus_index: usize,
+    /// Most recent effective source of focus (used to decide focus ring visibility).
+    pub focus_origin: FocusOrigin,
     /// Accumulated `PalEvent::Adjust` / `VoiceIntent::Adjust` delta during this frame.
     pub adjust_delta: i32,
     /// True if any pointer, focus, confirm, adjust, or semantic state changed this frame.
@@ -211,6 +240,7 @@ impl FrameInput {
     #[inline]
     pub const fn persistent_state(&self) -> Self {
         Self {
+            focus_origin: FocusOrigin::None,
             ui: Input {
                 pointer: self.ui.pointer,
                 pointer_down: self.ui.pointer_down,
@@ -296,6 +326,8 @@ pub struct InputTracker {
     pointer_down: bool,
     focus_index: usize,
     focusable_count: usize,
+    focus_origin: FocusOrigin,
+    force_focus_ring: bool,
     agent_state: AgentState,
 }
 
@@ -307,6 +339,8 @@ impl InputTracker {
             pointer_down: false,
             focus_index: 0,
             focusable_count: 0,
+            focus_origin: FocusOrigin::None,
+            force_focus_ring: false,
             agent_state: AgentState::Idle,
         }
     }
@@ -315,6 +349,39 @@ impl InputTracker {
     #[inline]
     pub const fn focus_index(&self) -> usize {
         self.focus_index
+    }
+
+    /// Most recent effective source of focus.
+    #[inline]
+    pub const fn focus_origin(&self) -> FocusOrigin {
+        self.focus_origin
+    }
+
+    /// Whether a visible focus ring / navigation hint should be shown for the current focus state.
+    #[inline]
+    pub const fn shows_focus_ring(&self) -> bool {
+        self.focus_origin.shows_focus_ring(self.force_focus_ring)
+    }
+
+    /// Enables or disables forced focus ring display (e.g. accessibility mode).
+    ///
+    /// This only affects the visual decoration query [`Self::shows_focus_ring`];
+    /// it never changes [`Self::focus_index`], widget values, or click state.
+    #[inline]
+    pub fn set_force_focus_ring(&mut self, force: bool) {
+        self.force_focus_ring = force;
+    }
+
+    /// Programmatically sets/restores focus to `index` (wrapped when `focusable_count > 0`)
+    /// and records [`FocusOrigin::Programmatic`].
+    #[inline]
+    pub fn set_focus_programmatic(&mut self, index: usize) {
+        self.focus_index = if self.focusable_count > 0 {
+            index % self.focusable_count
+        } else {
+            index
+        };
+        self.focus_origin = FocusOrigin::Programmatic;
     }
 
     /// Current persistent on-device agent lifecycle state.
@@ -362,6 +429,7 @@ impl InputTracker {
                 confirm: false,
             },
             focus_index: self.focus_index,
+            focus_origin: self.focus_origin,
             adjust_delta: 0,
             interacted: false,
             redraw_requested: false,
@@ -380,6 +448,7 @@ impl InputTracker {
         out.ui.pointer = self.pointer;
         out.ui.pointer_down = self.pointer_down;
         out.focus_index = self.focus_index;
+        out.focus_origin = self.focus_origin;
         out.agent_state = self.agent_state;
         Ok(out)
     }
@@ -397,6 +466,7 @@ impl InputTracker {
                 self.pointer = Some((x, y));
                 if !self.pointer_down {
                     self.pointer_down = true;
+                    self.focus_origin = FocusOrigin::Pointer;
                     out.interacted = true;
                 }
             }
@@ -404,26 +474,31 @@ impl InputTracker {
                 self.pointer = Some((x, y));
                 if self.pointer_down {
                     self.pointer_down = false;
+                    self.focus_origin = FocusOrigin::Pointer;
                     out.ui.pointer_clicked = true;
                 }
                 out.interacted = true;
             }
             PalEvent::FocusNext => {
                 self.step_focus_next();
+                self.focus_origin = FocusOrigin::Keyboard;
                 out.interacted = true;
             }
             PalEvent::FocusPrev => {
                 self.step_focus_prev();
+                self.focus_origin = FocusOrigin::Keyboard;
                 out.interacted = true;
             }
             PalEvent::Adjust(delta) => {
                 if delta != 0 {
                     out.adjust_delta = out.adjust_delta.saturating_add(delta);
+                    self.focus_origin = FocusOrigin::Keyboard;
                     out.interacted = true;
                 }
             }
             PalEvent::Confirm => {
                 out.ui.confirm = true;
+                self.focus_origin = FocusOrigin::Keyboard;
                 out.interacted = true;
             }
             PalEvent::RedrawRequested => {
@@ -438,8 +513,14 @@ impl InputTracker {
                 out.interacted = true;
                 match intent {
                     VoiceIntent::Confirm => out.ui.confirm = true,
-                    VoiceIntent::NavigateNext => self.step_focus_next(),
-                    VoiceIntent::NavigatePrev => self.step_focus_prev(),
+                    VoiceIntent::NavigateNext => {
+                        self.step_focus_next();
+                        self.focus_origin = FocusOrigin::Keyboard;
+                    }
+                    VoiceIntent::NavigatePrev => {
+                        self.step_focus_prev();
+                        self.focus_origin = FocusOrigin::Keyboard;
+                    }
                     VoiceIntent::Adjust(delta) => {
                         if delta != 0 {
                             out.adjust_delta = out.adjust_delta.saturating_add(delta);
@@ -460,11 +541,7 @@ impl InputTracker {
                         self.agent_state = state;
                     }
                     AgentContext::FocusTarget(idx) => {
-                        self.focus_index = if self.focusable_count > 0 {
-                            idx % self.focusable_count
-                        } else {
-                            idx
-                        };
+                        self.set_focus_programmatic(idx);
                     }
                     AgentContext::SuggestAction(_) | AgentContext::ContextTag(_) => {}
                 }
@@ -473,6 +550,7 @@ impl InputTracker {
         out.ui.pointer = self.pointer;
         out.ui.pointer_down = self.pointer_down;
         out.focus_index = self.focus_index;
+        out.focus_origin = self.focus_origin;
         out.agent_state = self.agent_state;
     }
 }
@@ -751,6 +829,7 @@ mod tests {
     #[test]
     fn take_events_preserves_persistent_state_across_measure_and_strips() {
         let mut frame = FrameInput {
+            focus_origin: FocusOrigin::None,
             ui: Input {
                 pointer: Some((24, 16)),
                 pointer_down: true,
@@ -815,6 +894,7 @@ mod tests {
     #[test]
     fn merge_batches_preserves_event_order_and_accumulates_deltas() {
         let mut first = FrameInput {
+            focus_origin: FocusOrigin::None,
             ui: Input {
                 pointer: Some((10, 20)),
                 pointer_down: true,
@@ -834,6 +914,7 @@ mod tests {
         };
 
         let second = FrameInput {
+            focus_origin: FocusOrigin::None,
             ui: Input {
                 pointer: None,
                 pointer_down: false,
@@ -1467,5 +1548,82 @@ mod tests_extra {
         assert_eq!(r.update(5010), 0);
         // Normal interval after reset fires once.
         assert_eq!(r.update(5050), 1);
+    }
+}
+
+#[cfg(test)]
+mod tests_focus_origin {
+    use super::*;
+
+    #[test]
+    fn focus_origin_touch_then_encoder() {
+        let mut tracker = InputTracker::new();
+        tracker.sync_focusable_count(3);
+        let mut out = FrameInput::default();
+
+        assert_eq!(tracker.focus_origin(), FocusOrigin::None);
+        assert!(!tracker.shows_focus_ring());
+
+        // Touch press switches origin to Pointer (no persistent keyboard focus ring).
+        tracker.apply_event(PalEvent::PointerDown { x: 10, y: 12 }, &mut out);
+        assert_eq!(tracker.focus_origin(), FocusOrigin::Pointer);
+        assert_eq!(out.focus_origin, FocusOrigin::Pointer);
+        assert!(!tracker.shows_focus_ring());
+
+        // Encoder / keyboard navigation enables visible focus ring.
+        tracker.apply_event(PalEvent::FocusNext, &mut out);
+        assert_eq!(tracker.focus_index(), 1);
+        assert_eq!(tracker.focus_origin(), FocusOrigin::Keyboard);
+        assert_eq!(out.focus_origin, FocusOrigin::Keyboard);
+        assert!(tracker.shows_focus_ring());
+    }
+
+    #[test]
+    fn focus_origin_keyboard_then_pointer() {
+        let mut tracker = InputTracker::new();
+        tracker.sync_focusable_count(4);
+        let mut out = FrameInput::default();
+
+        tracker.apply_event(PalEvent::FocusNext, &mut out);
+        assert_eq!(tracker.focus_index(), 1);
+        assert_eq!(tracker.focus_origin(), FocusOrigin::Keyboard);
+        assert!(tracker.shows_focus_ring());
+
+        // Pointer down clears visible keyboard focus ring without resetting semantic focus index.
+        tracker.apply_event(PalEvent::PointerDown { x: 20, y: 20 }, &mut out);
+        assert_eq!(tracker.focus_index(), 1);
+        assert_eq!(tracker.focus_origin(), FocusOrigin::Pointer);
+        assert!(!tracker.shows_focus_ring());
+    }
+
+    #[test]
+    fn focus_origin_programmatic_and_a11y_override() {
+        let mut tracker = InputTracker::new();
+        tracker.sync_focusable_count(3);
+        let mut out = FrameInput::default();
+
+        tracker.set_focus_programmatic(2);
+        assert_eq!(tracker.focus_index(), 2);
+        assert_eq!(tracker.focus_origin(), FocusOrigin::Programmatic);
+        assert!(!tracker.shows_focus_ring());
+
+        // Toggling accessibility mode only affects visual focus ring decoration.
+        tracker.set_force_focus_ring(true);
+        assert!(tracker.shows_focus_ring());
+        assert_eq!(tracker.focus_index(), 2);
+        assert_eq!(tracker.focus_origin(), FocusOrigin::Programmatic);
+        assert!(!out.ui.pointer_clicked);
+        assert!(!out.ui.confirm);
+        assert_eq!(out.adjust_delta, 0);
+
+        // Agent focus target also records Programmatic origin.
+        tracker.apply_event(PalEvent::AgentContext(AgentContext::FocusTarget(4)), &mut out);
+        assert_eq!(tracker.focus_index(), 1);
+        assert_eq!(tracker.focus_origin(), FocusOrigin::Programmatic);
+        assert!(tracker.shows_focus_ring());
+
+        tracker.set_force_focus_ring(false);
+        assert!(!tracker.shows_focus_ring());
+        assert_eq!(tracker.focus_index(), 1);
     }
 }
