@@ -441,3 +441,6 @@ pub use subview_cache::{DepKey, SubviewCache};
 
 pub mod flow;
 pub use flow::{FlowWrap, OversizePolicy, PlacedItem, WrapAlign, WrapConfig, WrapDirection, WrapItem};
+
+pub mod list_exit_anim;
+pub use list_exit_anim::{ExitSlot, ExitSnapshot, ListChange, ListExitAnimator};
