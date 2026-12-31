@@ -4128,6 +4128,9 @@ impl SpinnerClock {
             self.last_phase = Some(phase);
         }
         (phase, changed, self.next_wake_ms(now_ms))
+    }
+}
+
 /// A projected slider reference tick mark mapped to a pixel column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SliderTickMark {
