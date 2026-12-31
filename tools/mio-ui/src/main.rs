@@ -1,3 +1,4 @@
+mod dsl_diag;
 mod components;
 mod deps;
 mod codegen;
