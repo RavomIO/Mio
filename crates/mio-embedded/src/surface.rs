@@ -227,6 +227,239 @@ pub trait Canvas {
 /// Row-major CPU pixel strip buffer backed by a caller-owned slice `&mut [P]`.
 ///
 /// Works for `Mono1`, `Rgb565` (e.g. 284x4 = 1136 pixels = 2272 bytes), and `Xrgb8888`.
+/// Reason why a viewport scroll could not safely reuse previously rendered RAM pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum ScrollBlitFallback {
+    /// Only a temporary strip/page buffer is backed, not a persistent full framebuffer.
+    NotFullFramebuffer,
+    /// The viewport is empty or not completely contained in the backing buffer.
+    ViewportOutOfBounds,
+    /// The scroll offset is not an integer number of physical pixels.
+    FractionalShift,
+    /// `|dx| >= viewport.width()` or `|dy| >= viewport.height()`, so nothing can be reused.
+    ShiftExceedsViewport,
+    /// At least one region occluded in the previous frame overlaps the source pixels.
+    OccludedSource,
+}
+
+/// Pixel and byte accounting for a scroll blit, separating CPU reuse from bus transfer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct ScrollBlitStats {
+    /// Pixels copied from the previous frame in RAM instead of being re-rasterized.
+    pub reused_pixels: usize,
+    /// Pixels in the exposed edge strip(s) (or full viewport on fallback) that must be redrawn.
+    pub redrawn_pixels: usize,
+    /// Bytes to submit over a display bus (`redrawn_pixels * bytes_per_pixel` when only exposed
+    /// edges are flushed, or `viewport_pixels * bytes_per_pixel` on fallback).
+    pub submitted_bytes: usize,
+}
+
+/// Plan for an overlap-safe integer-pixel viewport scroll inside a readable RAM framebuffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScrollBlitPlan {
+    /// Source rectangle inside the previous frame (empty on fallback or no-op).
+    pub src: IRect,
+    /// Destination rectangle inside the current frame (empty on fallback or no-op).
+    pub dst: IRect,
+    exposed: [IRect; 2],
+    exposed_len: usize,
+    /// Set when pixel reuse is unsafe or unprofitable and the caller must redraw the viewport.
+    pub fallback: Option<ScrollBlitFallback>,
+    viewport: IRect,
+}
+
+impl ScrollBlitPlan {
+    /// Builds a scroll blit plan for shifting content inside `viewport` by integer `(dx, dy)`.
+    ///
+    /// Positive `dx` moves content right; positive `dy` moves content down.
+    /// `prev_occluded` lists regions that were covered in the previous frame (for example by a
+    /// dialog that just closed); if any intersects the source region, the plan falls back to a
+    /// full viewport redraw so stale overlay pixels are never copied.
+    pub fn plan(
+        viewport: IRect,
+        fb_rect: IRect,
+        full_framebuffer: bool,
+        prev_occluded: &[IRect],
+        dx: i32,
+        dy: i32,
+    ) -> Self {
+        let fallback = |reason: ScrollBlitFallback| Self {
+            src: IRect::EMPTY,
+            dst: IRect::EMPTY,
+            exposed: [viewport, IRect::EMPTY],
+            exposed_len: usize::from(!viewport.is_empty()),
+            fallback: Some(reason),
+            viewport,
+        };
+
+        if !full_framebuffer {
+            return fallback(ScrollBlitFallback::NotFullFramebuffer);
+        }
+        if viewport.is_empty() || viewport.intersect(fb_rect) != viewport {
+            return fallback(ScrollBlitFallback::ViewportOutOfBounds);
+        }
+        if dx == 0 && dy == 0 {
+            return Self {
+                src: viewport,
+                dst: viewport,
+                exposed: [IRect::EMPTY; 2],
+                exposed_len: 0,
+                fallback: None,
+                viewport,
+            };
+        }
+
+        let vp_w = viewport.width();
+        let vp_h = viewport.height();
+        if dx.unsigned_abs() >= vp_w as u32 || dy.unsigned_abs() >= vp_h as u32 {
+            return fallback(ScrollBlitFallback::ShiftExceedsViewport);
+        }
+
+        let shifted = IRect {
+            x0: viewport.x0.saturating_add(dx),
+            y0: viewport.y0.saturating_add(dy),
+            x1: viewport.x1.saturating_add(dx),
+            y1: viewport.y1.saturating_add(dy),
+        };
+        let dst = shifted.intersect(viewport);
+        if dst.is_empty() {
+            return fallback(ScrollBlitFallback::ShiftExceedsViewport);
+        }
+        let src = IRect {
+            x0: dst.x0 - dx,
+            y0: dst.y0 - dy,
+            x1: dst.x1 - dx,
+            y1: dst.y1 - dy,
+        };
+
+        if prev_occluded.iter().any(|occ| !occ.intersect(src).is_empty()) {
+            return fallback(ScrollBlitFallback::OccludedSource);
+        }
+
+        let mut exposed = [IRect::EMPTY; 2];
+        let mut exposed_len = 0;
+
+        // Vertical exposed edge spans the full viewport width.
+        if dy > 0 {
+            let r = IRect {
+                x0: viewport.x0,
+                y0: viewport.y0,
+                x1: viewport.x1,
+                y1: dst.y0,
+            };
+            if !r.is_empty() {
+                exposed[exposed_len] = r;
+                exposed_len += 1;
+            }
+        } else if dy < 0 {
+            let r = IRect {
+                x0: viewport.x0,
+                y0: dst.y1,
+                x1: viewport.x1,
+                y1: viewport.y1,
+            };
+            if !r.is_empty() {
+                exposed[exposed_len] = r;
+                exposed_len += 1;
+            }
+        }
+
+        // Horizontal exposed edge is restricted to dst.y0..dst.y1 so it is disjoint.
+        if dx > 0 {
+            let r = IRect {
+                x0: viewport.x0,
+                y0: dst.y0,
+                x1: dst.x0,
+                y1: dst.y1,
+            };
+            if !r.is_empty() {
+                exposed[exposed_len] = r;
+                exposed_len += 1;
+            }
+        } else if dx < 0 {
+            let r = IRect {
+                x0: dst.x1,
+                y0: dst.y0,
+                x1: viewport.x1,
+                y1: dst.y1,
+            };
+            if !r.is_empty() {
+                exposed[exposed_len] = r;
+                exposed_len += 1;
+            }
+        }
+
+        Self {
+            src,
+            dst,
+            exposed,
+            exposed_len,
+            fallback: None,
+            viewport,
+        }
+    }
+
+    /// Same as [`Self::plan`], but takes Q16.16 fixed-point offsets and falls back with
+    /// [`ScrollBlitFallback::FractionalShift`] when either offset has a non-zero fractional part.
+    pub fn plan_q16(
+        viewport: IRect,
+        fb_rect: IRect,
+        full_framebuffer: bool,
+        prev_occluded: &[IRect],
+        dx_q16: i32,
+        dy_q16: i32,
+    ) -> Self {
+        if (dx_q16 & 0xffff) != 0 || (dy_q16 & 0xffff) != 0 {
+            return Self {
+                src: IRect::EMPTY,
+                dst: IRect::EMPTY,
+                exposed: [viewport, IRect::EMPTY],
+                exposed_len: usize::from(!viewport.is_empty()),
+                fallback: Some(ScrollBlitFallback::FractionalShift),
+                viewport,
+            };
+        }
+        Self::plan(
+            viewport,
+            fb_rect,
+            full_framebuffer,
+            prev_occluded,
+            dx_q16 >> 16,
+            dy_q16 >> 16,
+        )
+    }
+
+    /// Disjoint exposed edge rectangles (or `[viewport]` on fallback) that must be redrawn.
+    #[inline]
+    pub fn exposed_rects(&self) -> &[IRect] {
+        &self.exposed[..self.exposed_len]
+    }
+
+    /// Computes reused pixels, redrawn pixels, and submitted bytes for a pixel width.
+    pub fn stats(&self, bytes_per_pixel: usize) -> ScrollBlitStats {
+        let area = |r: IRect| (r.width() as usize).saturating_mul(r.height() as usize);
+        let reused_pixels = if self.fallback.is_none() {
+            area(self.dst)
+        } else {
+            0
+        };
+        let redrawn_pixels = if self.fallback.is_some() {
+            area(self.viewport)
+        } else {
+            self.exposed_rects().iter().copied().map(area).sum()
+        };
+        let submitted_bytes = redrawn_pixels.saturating_mul(bytes_per_pixel);
+        ScrollBlitStats {
+            reused_pixels,
+            redrawn_pixels,
+            submitted_bytes,
+        }
+    }
+}
+
+/// Pure-CPU pixel strip surface backed by a caller-owned slice of [`Pixel`]s.
 pub struct StripBuffer<'a, P: Pixel> {
     rect: IRect,
     pixels: &'a mut [P],
@@ -266,6 +499,51 @@ impl<'a, P: Pixel> StripBuffer<'a, P> {
     #[inline]
     pub fn pixels_mut(&mut self) -> &mut [P] {
         self.pixels
+    }
+
+    /// Performs an overlap-safe integer-pixel scroll of `viewport` inside this readable RAM
+    /// buffer and returns the resulting [`ScrollBlitPlan`].
+    ///
+    /// When `plan.fallback.is_none()`, the overlapping region has already been shifted via
+    /// safe `copy_within` row moves; the caller only needs to redraw `plan.exposed_rects()`
+    /// (plus any other content dirty rectangles inside the viewport). On fallback, no pixels
+    /// are moved and the caller should redraw `viewport`.
+    pub fn scroll_viewport(
+        &mut self,
+        viewport: IRect,
+        full_framebuffer: bool,
+        prev_occluded: &[IRect],
+        dx: i32,
+        dy: i32,
+    ) -> ScrollBlitPlan {
+        let plan = ScrollBlitPlan::plan(viewport, self.rect, full_framebuffer, prev_occluded, dx, dy);
+        if plan.fallback.is_some() || plan.dst.is_empty() || (dx == 0 && dy == 0) {
+            return plan;
+        }
+
+        let stride = self.rect.width() as usize;
+        let copy_w = plan.dst.width() as usize;
+        let copy_h = plan.dst.height() as usize;
+        let src_x = (plan.src.x0 - self.rect.x0) as usize;
+        let dst_x = (plan.dst.x0 - self.rect.x0) as usize;
+        let src_y0 = (plan.src.y0 - self.rect.y0) as usize;
+        let dst_y0 = (plan.dst.y0 - self.rect.y0) as usize;
+
+        if dy > 0 {
+            for row in (0..copy_h).rev() {
+                let s0 = (src_y0 + row) * stride + src_x;
+                let d0 = (dst_y0 + row) * stride + dst_x;
+                self.pixels.copy_within(s0..s0 + copy_w, d0);
+            }
+        } else {
+            for row in 0..copy_h {
+                let s0 = (src_y0 + row) * stride + src_x;
+                let d0 = (dst_y0 + row) * stride + dst_x;
+                self.pixels.copy_within(s0..s0 + copy_w, d0);
+            }
+        }
+
+        plan
     }
 
     /// Blits a row-major `src_w × src_h` pixel image scaled `2×` (integer nearest-neighbor) with
@@ -1279,5 +1557,121 @@ mod mask_tests {
                 );
             }
         }
+    }
+
+    fn render_pattern(buf: &mut [crate::Rgb565], fb: IRect, vp: IRect, scroll_x: i32, scroll_y: i32, dirty_badge: Option<IRect>) {
+        let stride = fb.width() as usize;
+        for y in vp.y0..vp.y1 {
+            for x in vp.x0..vp.x1 {
+                let cx = x - scroll_x;
+                let cy = y - scroll_y;
+                let mut val = (((cx.rem_euclid(255)) as u16) << 8) | ((cy.rem_euclid(255)) as u16);
+                if let Some(badge) = dirty_badge
+                    && badge.contains(x, y)
+                {
+                    val = 0xF800;
+                }
+                buf[(y - fb.y0) as usize * stride + (x - fb.x0) as usize] = crate::Rgb565(val);
+            }
+        }
+    }
+
+    #[test]
+    fn scroll_viewport_bidirectional_matches_full_redraw() {
+        let fb = IRect::new(0, 0, 20, 16);
+        let vp = IRect::new(2, 2, 12, 10);
+        let n = (fb.width() * fb.height()) as usize;
+
+        for &(dx, dy) in &[
+            (0, 0),
+            (0, 3),
+            (0, -3),
+            (4, 0),
+            (-4, 0),
+            (3, 2),
+            (-3, -2),
+            (3, -2),
+            (-3, 2),
+        ] {
+            let mut inc = [crate::Rgb565(0); 320];
+            let mut full = [crate::Rgb565(0); 320];
+            render_pattern(&mut inc[..n], fb, vp, 0, 0, None);
+            render_pattern(&mut full[..n], fb, vp, dx, dy, None);
+
+            let plan = {
+                let mut strip = StripBuffer::new(fb, &mut inc[..n]).unwrap();
+                strip.scroll_viewport(vp, true, &[], dx, dy)
+            };
+            assert_eq!(plan.fallback, None, "dx={dx} dy={dy}");
+            for &r in plan.exposed_rects() {
+                render_pattern(&mut inc[..n], fb, r, dx, dy, None);
+            }
+            assert_eq!(&inc[..n], &full[..n], "mismatch for dx={dx} dy={dy}");
+
+            let stats = plan.stats(core::mem::size_of::<crate::Rgb565>());
+            let vp_pixels = (vp.width() * vp.height()) as usize;
+            assert_eq!(stats.reused_pixels + stats.redrawn_pixels, vp_pixels);
+            assert_eq!(stats.submitted_bytes, stats.redrawn_pixels * 2);
+        }
+    }
+
+    #[test]
+    fn scroll_viewport_fallbacks_and_content_mutation() {
+        let fb = IRect::new(0, 0, 16, 16);
+        let vp = IRect::new(2, 2, 10, 8);
+        let n = (fb.width() * fb.height()) as usize;
+        let mut buf = [crate::Rgb565(0); 256];
+        render_pattern(&mut buf[..n], fb, vp, 0, 0, None);
+
+        // Temporary strip buffer -> fallback.
+        {
+            let mut strip = StripBuffer::new(fb, &mut buf[..n]).unwrap();
+            let p = strip.scroll_viewport(vp, false, &[], 0, 2);
+            assert_eq!(p.fallback, Some(ScrollBlitFallback::NotFullFramebuffer));
+            assert_eq!(p.stats(2).reused_pixels, 0);
+            assert_eq!(p.stats(2).redrawn_pixels, 80);
+            assert_eq!(p.stats(2).submitted_bytes, 160);
+        }
+
+        // Shift exceeds viewport -> fallback.
+        {
+            let mut strip = StripBuffer::new(fb, &mut buf[..n]).unwrap();
+            let p = strip.scroll_viewport(vp, true, &[], 0, 8);
+            assert_eq!(p.fallback, Some(ScrollBlitFallback::ShiftExceedsViewport));
+        }
+
+        // Previous dialog occluded part of src -> fallback.
+        let modal = IRect::new(4, 3, 4, 3);
+        {
+            let mut strip = StripBuffer::new(fb, &mut buf[..n]).unwrap();
+            let p = strip.scroll_viewport(vp, true, &[modal], 0, 2);
+            assert_eq!(p.fallback, Some(ScrollBlitFallback::OccludedSource));
+        }
+
+        // Fractional Q16 shift -> fallback.
+        let q16 = ScrollBlitPlan::plan_q16(vp, fb, true, &[], 0, (1 << 16) + 1);
+        assert_eq!(q16.fallback, Some(ScrollBlitFallback::FractionalShift));
+
+        // Partial offscreen viewport -> fallback.
+        let offscreen = IRect::new(-1, 2, 6, 6);
+        let off = ScrollBlitPlan::plan(offscreen, fb, true, &[], 0, 1);
+        assert_eq!(off.fallback, Some(ScrollBlitFallback::ViewportOutOfBounds));
+
+        // Scroll while also modifying content inside the viewport matches full redraw.
+        let badge = IRect::new(5, 5, 3, 2);
+        let mut inc = [crate::Rgb565(0); 256];
+        let mut full = [crate::Rgb565(0); 256];
+        render_pattern(&mut inc[..n], fb, vp, 0, 0, None);
+        render_pattern(&mut full[..n], fb, vp, 1, 2, Some(badge));
+        let plan = {
+            let mut strip = StripBuffer::new(fb, &mut inc[..n]).unwrap();
+            strip.scroll_viewport(vp, true, &[], 1, 2)
+        };
+        assert_eq!(plan.fallback, None);
+        for &r in plan.exposed_rects() {
+            render_pattern(&mut inc[..n], fb, r, 1, 2, Some(badge));
+        }
+        render_pattern(&mut inc[..n], fb, badge, 1, 2, Some(badge));
+        assert_eq!(&inc[..n], &full[..n]);
     }
 }
