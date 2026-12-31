@@ -796,3 +796,6 @@ pub mod waveform;
 pub use waveform::{
     ColumnMinMax, WaveformMode, WaveformRing, WaveformStats, draw_waveform_columns,
 };
+
+pub mod touch;
+pub use touch::{TouchCandidate, TouchTargetConfig, expand_hit_rect, resolve_touch_hit};
