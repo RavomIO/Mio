@@ -1143,6 +1143,10 @@ mod tests {
                         list.as_slice()
                     );
                 }
+            }
+        }
+    }
+
     fn rect_area(r: IRect) -> i64 {
         i64::from(r.width()) * i64::from(r.height())
     }
@@ -1254,6 +1258,9 @@ mod tests {
         assert!(!exact);
         assert_eq!(list.len(), 1);
         verify_no_miss(&list, &inputs);
+    }
+
+    #[test]
     fn stroke_damage_move_resize_tiny_and_clip() {
         // 1px move
         let old_r = IRect::new(10, 20, 200, 100);
