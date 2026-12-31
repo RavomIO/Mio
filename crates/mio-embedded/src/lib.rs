@@ -506,3 +506,9 @@ pub use alignment::{
     AlignmentAxis, AlignmentLine, AlignmentLineKey, AlignmentLines, DEFAULT_ALIGNMENT_LINE_CAP,
     MergePolicy, align_children_to_line, align_offset,
 };
+
+pub mod modifier;
+pub use modifier::{
+    Modifier, ModifierConstraints, ModifierError, ModifierLayout, expand_modifiers,
+    resolve_modifiers,
+};
