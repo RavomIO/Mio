@@ -782,3 +782,6 @@ pub mod layer;
 pub use layer::{LayerError, LayerSurface, composite_layer};
 
 pub use surface::{Canvas, ClippedCanvas, MonoDitherMode, MonoPageBuffer, StripBuffer, bayer4x4_threshold};
+
+pub mod rle_image;
+pub use rle_image::{RleDecodeStats, RleError, RleFormat, RleImage, encode_rgb565};
