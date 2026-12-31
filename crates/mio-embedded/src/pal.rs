@@ -205,6 +205,18 @@ pub struct FrameInput {
     pub agent_state: AgentState,
 }
 
+/// Result of polling a bounded number of events for one frame via [`InputTracker::poll_frame_budgeted`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct FrameInputPoll {
+    /// Aggregated input snapshot for the events polled in this call.
+    pub input: FrameInput,
+    /// Number of [`PalEvent`]s consumed from the source in this call.
+    pub processed: usize,
+    /// True if polling stopped because `max_events` was reached rather than the source returning `None`.
+    pub exhausted: bool,
+}
+
 /// Zero-allocation stateful tracker converting discrete [`PalEvent`]s into per-frame [`FrameInput`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct InputTracker {
@@ -268,9 +280,9 @@ impl InputTracker {
         }
     }
 
-    /// Drains all pending [`PalEvent`]s from `pal` and returns the aggregated [`FrameInput`].
-    pub fn poll_frame<P: Pal>(&mut self, pal: &mut P) -> Result<FrameInput, P::InputError> {
-        let mut out = FrameInput {
+    #[inline]
+    fn begin_frame(&self) -> FrameInput {
+        FrameInput {
             ui: Input {
                 pointer: self.pointer,
                 pointer_down: self.pointer_down,
@@ -287,17 +299,63 @@ impl InputTracker {
             gesture: None,
             agent_context: None,
             agent_state: self.agent_state,
-        };
+        }
+    }
+
+    #[inline]
+    fn finish_frame(&self, out: &mut FrameInput) {
+        out.ui.pointer = self.pointer;
+        out.ui.pointer_down = self.pointer_down;
+        out.focus_index = self.focus_index;
+        out.agent_state = self.agent_state;
+    }
+
+    /// Drains all pending [`PalEvent`]s from `pal` and returns the aggregated [`FrameInput`].
+    pub fn poll_frame<P: Pal>(&mut self, pal: &mut P) -> Result<FrameInput, P::InputError> {
+        let mut out = self.begin_frame();
 
         while let Some(ev) = pal.poll_event()? {
             self.apply_event(ev, &mut out);
         }
 
-        out.ui.pointer = self.pointer;
-        out.ui.pointer_down = self.pointer_down;
-        out.focus_index = self.focus_index;
-        out.agent_state = self.agent_state;
+        self.finish_frame(&mut out);
         Ok(out)
+    }
+
+    /// Drains up to `max_events` pending [`PalEvent`]s from `pal` and returns the
+    /// aggregated [`FrameInput`] along with the consumed count and budget exhaustion flag.
+    ///
+    /// When `max_events == 0`, `pal.poll_event()` is not called and this returns
+    /// `processed: 0, exhausted: true`.
+    pub fn poll_frame_budgeted<P: Pal>(
+        &mut self,
+        pal: &mut P,
+        max_events: usize,
+    ) -> Result<FrameInputPoll, P::InputError> {
+        let mut out = self.begin_frame();
+        let mut processed = 0usize;
+        let mut exhausted = false;
+
+        loop {
+            if processed >= max_events {
+                exhausted = true;
+                break;
+            }
+            match pal.poll_event()? {
+                Some(ev) => {
+                    self.apply_event(ev, &mut out);
+                    processed += 1;
+                }
+                None => break,
+            }
+        }
+
+        self.finish_frame(&mut out);
+        Ok(FrameInputPoll {
+            input: out,
+            processed,
+            exhausted,
+        })
     }
 
     /// Applies a single [`PalEvent`] into `out` (useful when feeding events manually in tests or ISRs).

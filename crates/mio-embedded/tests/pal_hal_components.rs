@@ -616,6 +616,150 @@ fn merged_input_and_deterministic_mixed_replay() {
     assert_eq!(m2.poll_event().unwrap(), None);
 }
 
+#[test]
+fn poll_frame_budgeted_infinite_zero_exact_continue_error_and_order() {
+    use core::cell::Cell;
+    use mio_embedded::{Clock, EmbeddedPal, FrameInputPoll};
+
+    struct FixedClock;
+    impl Clock for FixedClock {
+        fn now_ms(&self) -> u32 {
+            0
+        }
+    }
+
+    struct InfiniteMoveSource<'a> {
+        next_x: i32,
+        polls: &'a Cell<usize>,
+    }
+
+    impl InputSource for InfiniteMoveSource<'_> {
+        type Error = &'static str;
+
+        fn poll_event(&mut self) -> Result<Option<PalEvent>, Self::Error> {
+            self.polls.set(self.polls.get() + 1);
+            let x = self.next_x;
+            self.next_x += 1;
+            Ok(Some(PalEvent::PointerMove { x, y: 10 }))
+        }
+    }
+
+    let screen = IRect::new(0, 0, 128, 64);
+
+    // 1. N = 0 does not poll the source at all and reports exhausted.
+    let inf_polls = Cell::new(0);
+    let mut inf = EmbeddedPal::new(
+        screen,
+        (),
+        InfiniteMoveSource {
+            next_x: 0,
+            polls: &inf_polls,
+        },
+        FixedClock,
+    );
+    let mut tracker = InputTracker::new();
+    let r0: FrameInputPoll = tracker.poll_frame_budgeted(&mut inf, 0).unwrap();
+    assert_eq!(r0.processed, 0);
+    assert!(r0.exhausted);
+    assert_eq!(inf_polls.get(), 0);
+    assert_eq!(r0.input.ui.pointer, None);
+
+    // 2. Infinite move source stops after exactly N events.
+    let r1 = tracker.poll_frame_budgeted(&mut inf, 5).unwrap();
+    assert_eq!(r1.processed, 5);
+    assert!(r1.exhausted);
+    assert_eq!(inf_polls.get(), 5);
+    assert_eq!(r1.input.ui.pointer, Some((4, 10)));
+    assert!(r1.input.interacted);
+
+    // 3. Subsequent frame continues from the next event.
+    let r2 = tracker.poll_frame_budgeted(&mut inf, 3).unwrap();
+    assert_eq!(r2.processed, 3);
+    assert!(r2.exhausted);
+    assert_eq!(inf_polls.get(), 8);
+    assert_eq!(r2.input.ui.pointer, Some((7, 10)));
+
+    struct ScriptedSource<'a> {
+        events: Vec<Result<Option<PalEvent>, &'static str>>,
+        idx: &'a Cell<usize>,
+    }
+
+    impl InputSource for ScriptedSource<'_> {
+        type Error = &'static str;
+
+        fn poll_event(&mut self) -> Result<Option<PalEvent>, Self::Error> {
+            let i = self.idx.get();
+            if i >= self.events.len() {
+                return Ok(None);
+            }
+            let item = self.events[i];
+            self.idx.set(i + 1);
+            item
+        }
+    }
+
+    // 4. Exact exhaustion & key ordering (FIFO).
+    let exact_idx = Cell::new(0);
+    let mut exact = EmbeddedPal::new(
+        screen,
+        (),
+        ScriptedSource {
+            events: vec![
+                Ok(Some(PalEvent::FocusNext)),
+                Ok(Some(PalEvent::PointerDown { x: 10, y: 20 })),
+                Ok(Some(PalEvent::PointerUp { x: 10, y: 20 })),
+                Ok(Some(PalEvent::Confirm)),
+            ],
+            idx: &exact_idx,
+        },
+        FixedClock,
+    );
+    let mut t_exact = InputTracker::new();
+    t_exact.sync_focusable_count(4);
+    let rex = t_exact.poll_frame_budgeted(&mut exact, 4).unwrap();
+    assert_eq!(rex.processed, 4);
+    assert!(rex.exhausted);
+    assert_eq!(exact_idx.get(), 4);
+    assert_eq!(rex.input.focus_index, 1);
+    assert!(rex.input.ui.pointer_clicked);
+    assert!(rex.input.ui.confirm);
+
+    // 5. Fewer events than budget returns exhausted = false.
+    let under_idx = Cell::new(0);
+    let mut under = EmbeddedPal::new(
+        screen,
+        (),
+        ScriptedSource {
+            events: vec![Ok(Some(PalEvent::FocusNext))],
+            idx: &under_idx,
+        },
+        FixedClock,
+    );
+    let ru = t_exact.poll_frame_budgeted(&mut under, 4).unwrap();
+    assert_eq!(ru.processed, 1);
+    assert!(!ru.exhausted);
+    assert_eq!(ru.input.focus_index, 2);
+
+    // 6. Error propagation stops immediately and returns Err.
+    let fail_idx = Cell::new(0);
+    let mut failing = EmbeddedPal::new(
+        screen,
+        (),
+        ScriptedSource {
+            events: vec![
+                Ok(Some(PalEvent::FocusNext)),
+                Err("i2c bus error"),
+                Ok(Some(PalEvent::Confirm)),
+            ],
+            idx: &fail_idx,
+        },
+        FixedClock,
+    );
+    let err = t_exact.poll_frame_budgeted(&mut failing, 5).unwrap_err();
+    assert_eq!(err, "i2c bus error");
+    assert_eq!(fail_idx.get(), 2);
+}
+
 #[cfg(feature = "os")]
 #[test]
 fn os_pal_virtual_clock_drives_deterministic_multimodal_replay() {
