@@ -596,6 +596,8 @@ impl TextFont for PackedFont {
     #[inline]
     fn kern_pair(&self, left: char, right: char) -> i32 {
         PackedFont::kern_pair(self, left, right)
+    }
+
     fn char_ink_bounds(&self, x: i32, y: i32, ch: char) -> IRect {
         if let Some(g) = self.lookup(ch) {
             if g.width == 0 || g.height == 0 {
@@ -1271,6 +1273,9 @@ mod tests {
                 assert_eq!(drawn, IRect::new(1, 1, 10, 8));
             }
         }
+    }
+
+    #[test]
     fn line_ink_bounds_tracks_overhang_space_and_descender_without_changing_advance() {
         // 1-bpp solid glyph bitmaps (sorted by Unicode scalar value for binary search).
         // ' ' : empty 0x0 with advance 4
@@ -1322,6 +1327,7 @@ mod tests {
             bpp: 1,
             glyphs: &GLYPHS,
             data: &DATA,
+            kern_pairs: &[],
         };
 
         // Space has no ink bounds, but still advances layout width.
