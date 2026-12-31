@@ -1987,13 +1987,64 @@ impl<'a, C: Canvas + ?Sized> Ui<'a, C> {
         width: i32,
         height: i32,
     ) -> Response {
+        self.tabs_inner(titles, selected, None, width, height)
+    }
+
+    /// Top navigation tab bar with an optional horizontal viewport and minimum tab width.
+    ///
+    /// When all tabs fit within `width` at least `min_tab_width` pixels wide, the layout is
+    /// identical to [`Ui::tabs`] and `*scroll_x` is reset to `0`. When tabs overflow, each tab
+    /// keeps at least `min_tab_width` pixels, `*scroll_x` is clamped to keep the active tab
+    /// visible, and scrolling alone never switches the active tab.
+    pub fn tabs_scrollable(
+        &mut self,
+        titles: &[&str],
+        selected: &mut usize,
+        scroll_x: &mut i32,
+        min_tab_width: i32,
+        width: i32,
+        height: i32,
+    ) -> Response {
+        self.tabs_inner(titles, selected, Some((scroll_x, min_tab_width)), width, height)
+    }
+
+    fn tabs_inner(
+        &mut self,
+        titles: &[&str],
+        selected: &mut usize,
+        scroll: Option<(&mut i32, i32)>,
+        width: i32,
+        height: i32,
+    ) -> Response {
         let key = self.next_widget_key(b"tabs");
-        let count = titles.len().max(1) as i32;
         let outer = self.alloc_rect(width, height);
         self.canvas
             .draw_hline(outer.x0, outer.y1 - 1, outer.width(), self.theme.border);
 
-        let tab_w = width / count;
+        if titles.is_empty() {
+            if let Some((scroll_x, _)) = scroll {
+                *scroll_x = 0;
+            }
+            return Response {
+                rect: outer,
+                clicked: false,
+                changed: false,
+                focused: false,
+                hovered: false,
+            };
+        }
+
+        let sel_in = (*selected).min(titles.len() - 1);
+        let (tab_w, scroll_offset, overflowing) = match scroll {
+            Some((scroll_x, min_tab_width)) => {
+                let (tw, sx, ov) =
+                    compute_tab_layout(titles.len(), sel_in, *scroll_x, min_tab_width, width);
+                *scroll_x = sx;
+                (tw, sx, ov)
+            }
+            None => (width / (titles.len() as i32), 0, false),
+        };
+
         let mut any_clicked = false;
         let mut changed = false;
         let mut any_focused = false;
@@ -2001,8 +2052,8 @@ impl<'a, C: Canvas + ?Sized> Ui<'a, C> {
 
         let vis_tabs = !outer.intersect(self.canvas.clip_rect()).is_empty();
         for (idx, &title) in titles.iter().enumerate() {
-            let x0 = outer.x0 + (idx as i32) * tab_w;
-            let x1 = if idx + 1 == titles.len() {
+            let x0 = outer.x0 + (idx as i32) * tab_w - scroll_offset;
+            let x1 = if !overflowing && idx + 1 == titles.len() {
                 outer.x1
             } else {
                 x0 + tab_w
@@ -2013,7 +2064,11 @@ impl<'a, C: Canvas + ?Sized> Ui<'a, C> {
                 x1,
                 y1: outer.y1 - 1,
             };
-            let (focused, hovered, clicked) = self.next_focus_hit(cell);
+            let vis_cell = cell.intersect(outer);
+            if vis_cell.is_empty() {
+                continue;
+            }
+            let (focused, hovered, clicked) = self.next_focus_hit(vis_cell);
             any_focused |= focused;
             any_hovered |= hovered;
             if clicked {
@@ -2033,18 +2088,18 @@ impl<'a, C: Canvas + ?Sized> Ui<'a, C> {
                 } else {
                     (self.theme.bg, self.theme.muted_text)
                 };
-                self.canvas.fill_rect(cell, bg);
+                self.canvas.fill_rect(vis_cell, bg);
                 let (tw, th) = self.font.measure_line(title);
-                let tx = cell.x0 + (cell.width() - tw) / 2;
-                let ty = cell.y0 + (cell.height() - th) / 2;
+                let tx = vis_cell.x0 + (vis_cell.width() - tw) / 2;
+                let ty = vis_cell.y0 + (vis_cell.height() - th) / 2;
                 draw_text_line(self.font, self.canvas, tx, ty, title, fg, None);
             }
         }
 
         // Gliding 2px bottom indicator bar (matches upstream `tabs::slide`!)
-        let sel = (*selected).min(titles.len().saturating_sub(1));
-        let sel_x0 = outer.x0 + (sel as i32) * tab_w;
-        let sel_x1 = if sel + 1 == titles.len() {
+        let sel = (*selected).min(titles.len() - 1);
+        let sel_x0 = outer.x0 + (sel as i32) * tab_w - scroll_offset;
+        let sel_x1 = if !overflowing && sel + 1 == titles.len() {
             outer.x1
         } else {
             sel_x0 + tab_w
@@ -2063,8 +2118,10 @@ impl<'a, C: Canvas + ?Sized> Ui<'a, C> {
             }
             None => (sel_x0, sel_x1 - sel_x0),
         };
-        self.canvas
-            .fill_rect(IRect::new(ind_x, outer.y1 - 2, ind_w, 2), self.theme.accent);
+        let ind_rect = IRect::new(ind_x, outer.y1 - 2, ind_w, 2).intersect(outer);
+        if !ind_rect.is_empty() {
+            self.canvas.fill_rect(ind_rect, self.theme.accent);
+        }
 
         Response {
             rect: outer,
@@ -4537,5 +4594,62 @@ mod scrollbar_tests {
         assert!(!state.needs_wake);
         let w_hidden = ScrollbarState::content_width(128, reserved);
         assert_eq!(w_visible, w_hidden);
+/// Computes `(tab_width, clamped_scroll_x, overflowing)` for a tab bar viewport.
+///
+/// When `min_tab_width <= 0` or all tabs fit at least `min_tab_width` pixels wide inside `width`,
+/// returns the equal-share width with `scroll_x = 0` and `overflowing = false`.
+pub(crate) fn compute_tab_layout(
+    count: usize,
+    selected: usize,
+    scroll_x: i32,
+    min_tab_width: i32,
+    width: i32,
+) -> (i32, i32, bool) {
+    if count == 0 || width <= 0 {
+        return (0, 0, false);
+    }
+    let equal_w = width / (count as i32);
+    if min_tab_width <= 0 || equal_w >= min_tab_width {
+        return (equal_w, 0, false);
+    }
+    let tab_w = min_tab_width;
+    let total_w = tab_w.saturating_mul(count as i32);
+    let max_scroll = (total_w - width).max(0);
+    let sel = selected.min(count - 1);
+    let mut sx = scroll_x.clamp(0, max_scroll);
+    let sel_x0 = (sel as i32).saturating_mul(tab_w);
+    let sel_x1 = sel_x0.saturating_add(tab_w);
+    if sel_x0 < sx {
+        sx = sel_x0;
+    } else if sel_x1 > sx.saturating_add(width) {
+        sx = sel_x1 - width;
+    }
+    (tab_w, sx.clamp(0, max_scroll), true)
+}
+
+#[cfg(test)]
+mod tabs_layout_tests {
+    use super::compute_tab_layout;
+
+    #[test]
+    fn keeps_legacy_layout_when_tabs_fit() {
+        assert_eq!(compute_tab_layout(3, 1, 20, 40, 120), (40, 0, false));
+        assert_eq!(compute_tab_layout(2, 0, 50, 40, 120), (60, 0, false));
+        assert_eq!(compute_tab_layout(5, 2, 10, 0, 120), (24, 0, false));
+    }
+
+    #[test]
+    fn enforces_min_width_and_keeps_active_tab_visible() {
+        // 5 tabs * 40px = 200px in a 128px viewport -> max_scroll = 72
+        assert_eq!(compute_tab_layout(5, 0, 0, 40, 128), (40, 0, true));
+        // Selecting last tab scrolls to reveal [160, 200] -> scroll_x = 72
+        assert_eq!(compute_tab_layout(5, 4, 0, 40, 128), (40, 72, true));
+        // Scrolling right while tab 0 is active pulls scroll_x back to keep tab 0 visible
+        assert_eq!(compute_tab_layout(5, 0, 72, 40, 128), (40, 0, true));
+        // Dynamic tab deletion: selected=4 with count=3 clamps to idx 2 ([80, 120])
+        assert_eq!(compute_tab_layout(3, 4, 0, 48, 100), (48, 44, true));
+        // Empty or zero-width viewport is safe
+        assert_eq!(compute_tab_layout(0, 0, 10, 40, 128), (0, 0, false));
+        assert_eq!(compute_tab_layout(3, 1, 10, 40, 0), (0, 0, false));
     }
 }
