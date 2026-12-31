@@ -497,3 +497,6 @@ pub mod scroll_prefetch;
 pub use scroll_prefetch::{
     PrefetchConfig, PrefetchPlanner, PrefetchStats, PrefetchWindow, ScrollDirection,
 };
+
+pub mod pager;
+pub use pager::{PagerEvent, PagerSnapshot, PagerState};
