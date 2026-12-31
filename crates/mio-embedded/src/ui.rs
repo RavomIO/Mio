@@ -2463,6 +2463,23 @@ impl<'a, C: Canvas + ?Sized> Ui<'a, C> {
         rect
     }
 
+    /// Custom immediate-mode drawing area that also passes the visible clip rectangle
+    /// inverse-transformed into local `(0..width, 0..height)` coordinates so callers can
+    /// skip irrelevant tiles or image blocks before decoding.
+    pub fn canvas_area_damaged(
+        &mut self,
+        width: i32,
+        height: i32,
+        paint: impl FnOnce(&mut C, IRect, IRect, Theme),
+    ) -> IRect {
+        let rect = self.alloc_rect(width, height);
+        let local_clip = crate::canvas_local_clip(rect, self.canvas.clip_rect());
+        if !local_clip.is_empty() {
+            paint(self.canvas, rect, local_clip, self.theme);
+        }
+        rect
+    }
+
     /// Virtualized scrollable list with automatic smooth pixel-gliding scroll & selection bar
     /// when [`crate::Animator`] is attached, plus automatic right-edge scrollbar thumb!
     pub fn list(
