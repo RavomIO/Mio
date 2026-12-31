@@ -20,6 +20,7 @@ pub mod pixel;
 pub mod render;
 pub mod surface;
 pub mod text;
+pub mod theme_variant;
 pub mod tier;
 pub mod ui;
 
@@ -58,6 +59,10 @@ pub use pixel::{Color, Mono1, Pixel, Rgb565, Xrgb8888};
 pub use render::{DisplaySink, FrameStats, MonoPageSink, render_mono_pages, render_strips};
 pub use surface::{Canvas, ClippedCanvas, MonoPageBuffer, StripBuffer};
 pub use text::FixedText;
+pub use theme_variant::{
+    MAX_INHERIT_DEPTH, ResolvedStyle, ResolvedVariant, StyleOverride, StyleSources, ThemeError,
+    ValueSource, VariantDef, VariantId, flash_delta_bytes, resolve_all_into, resolve_variant,
+};
 pub use tier::{
     AccelDmaBackend, BudgetError, LowRamMonoPageBackend, LowRamStripBackend, RenderBackend,
     RenderProfile, RenderTier, TierFrameStats,
