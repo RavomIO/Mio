@@ -6127,6 +6127,9 @@ mod select_menu_tests {
         assert_eq!(outcome, SelectMenuOutcome::Confirmed(102));
         assert_eq!(menu.selected(), Some(102));
         assert!(!menu.is_open());
+    }
+}
+
 /// Row descriptor borrowed by [`TreeNav`] without copying the full tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -6674,6 +6677,10 @@ mod number_input_tests {
         assert_eq!(draft.as_str(), "");
         assert_eq!(draft.last_error(), None);
         assert_eq!(value, 10);
+    }
+}
+
+#[cfg(test)]
 mod tree_nav_tests {
     use super::*;
 
