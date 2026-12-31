@@ -500,3 +500,9 @@ pub use scroll_prefetch::{
 
 pub mod pager;
 pub use pager::{PagerEvent, PagerSnapshot, PagerState};
+
+pub mod alignment;
+pub use alignment::{
+    AlignmentAxis, AlignmentLine, AlignmentLineKey, AlignmentLines, DEFAULT_ALIGNMENT_LINE_CAP,
+    MergePolicy, align_children_to_line, align_offset,
+};
