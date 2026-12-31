@@ -569,3 +569,8 @@ pub mod eg_sink;
 pub use eg_sink::{EgDrawTarget, EgPoint, EgRect, EgSink, EgSize};
 
 pub use surface::{Canvas, ClippedCanvas, MonoPageBuffer, StripBuffer, TranslatedCanvas};
+
+pub mod pixel_stream;
+pub use pixel_stream::{
+    StreamClip, StreamReport, StreamStatus, for_each_clipped_row, for_each_clipped_row_drain,
+};
