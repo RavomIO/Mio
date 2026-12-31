@@ -653,53 +653,6 @@ mod tests {
             for y in -4..8 {
                 for x in -4..8 {
                     assert_eq!(color.to_rgb565_dithered(x, y), expected);
-    }
-
-    #[test]
-    fn premultiplied_contract_rejects_invalid_channels() {
-        assert_eq!(PremultipliedColor::new(0, 0, 0, 0), Some(PremultipliedColor::TRANSPARENT));
-        assert_eq!(PremultipliedColor::new(1, 0, 0, 0), None);
-        assert_eq!(PremultipliedColor::new(0, 129, 0, 128), None);
-        assert_eq!(PremultipliedColor::new(0, 0, 200, 199), None);
-        let p = PremultipliedColor::new(128, 64, 0, 128).unwrap();
-        assert_eq!((p.r(), p.g(), p.b(), p.a()), (128, 64, 0, 128));
-    }
-
-    #[test]
-    fn premultiplied_blend_matches_f64_reference() {
-        let bgs = [
-            Color::rgb(0, 0, 0),
-            Color::rgb(255, 255, 255),
-            Color::rgb(40, 120, 200),
-        ];
-        let alphas = [0u8, 1, 2, 3, 16, 64, 127, 128, 254, 255];
-        let fgs = [
-            (255u8, 0u8, 0u8),
-            (255, 255, 255),
-            (17, 240, 83),
-            (0, 0, 0),
-        ];
-
-        for &bg in &bgs {
-            for &(r, g, b) in &fgs {
-                for &a in &alphas {
-                    let src = PremultipliedColor::from_straight(Color::rgba(r, g, b, a));
-                    let got = PremultipliedColor::blend_over(bg, src);
-                    assert_eq!(got.a, 255);
-
-                    let af = a as f64 / 255.0;
-                    let ref_ch = |bc: u8, fc: u8| -> u8 {
-                        ((fc as f64 * af + bc as f64 * (1.0 - af)).round()).clamp(0.0, 255.0) as u8
-                    };
-                    let exp_r = ref_ch(bg.r, r);
-                    let exp_g = ref_ch(bg.g, g);
-                    let exp_b = ref_ch(bg.b, b);
-                    assert!(
-                        got.r.abs_diff(exp_r) <= 1
-                            && got.g.abs_diff(exp_g) <= 1
-                            && got.b.abs_diff(exp_b) <= 1,
-                        "mismatch for bg={bg:?} fg=({r},{g},{b},{a}): got={got:?} exp=({exp_r},{exp_g},{exp_b})"
-                    );
                 }
             }
         }
@@ -768,32 +721,54 @@ mod tests {
         assert_eq!(c.to_rgb565_with_dither(1, 2, false), c.to_rgb565());
     }
 
-    fn premultiplied_detects_double_premul_dark_fringe_and_rgb565_error() {
-        let straight = Color::rgba(255, 255, 255, 128);
-        let once = PremultipliedColor::from_straight(straight);
-        let wrong_twice = PremultipliedColor::from_straight(Color::rgba(
-            once.r(),
-            once.g(),
-            once.b(),
-            once.a(),
-        ));
-        let bg = Color::BLACK;
-        let correct = PremultipliedColor::blend_over(bg, once);
-        let darkened = PremultipliedColor::blend_over(bg, wrong_twice);
-        // Double premultiplication cuts brightness roughly in half (128 -> ~64).
-        assert!(correct.r.saturating_sub(darkened.r) >= 60);
-
-        // Verify roundtrip unpremultiply for opaque and transparent.
-        assert_eq!(PremultipliedColor::TRANSPARENT.to_straight(), Color::TRANSPARENT);
-        assert_eq!(
-            PremultipliedColor::from_straight(Color::rgb(12, 34, 56)).to_straight(),
-            Color::rgb(12, 34, 56)
-        );
-
-        // Check RGB565 quantization error bound (<= 7 for R/B, <= 3 for G).
-        let q565 = correct.to_rgb565().to_color();
-        assert!(correct.r.abs_diff(q565.r) <= 7);
-        assert!(correct.g.abs_diff(q565.g) <= 3);
-        assert!(correct.b.abs_diff(q565.b) <= 7);
+    #[test]
+    fn premultiplied_contract_rejects_invalid_channels() {
+        assert_eq!(PremultipliedColor::new(0, 0, 0, 0), Some(PremultipliedColor::TRANSPARENT));
+        assert_eq!(PremultipliedColor::new(1, 0, 0, 0), None);
+        assert_eq!(PremultipliedColor::new(0, 129, 0, 128), None);
+        assert_eq!(PremultipliedColor::new(0, 0, 200, 199), None);
+        let p = PremultipliedColor::new(128, 64, 0, 128).unwrap();
+        assert_eq!((p.r(), p.g(), p.b(), p.a()), (128, 64, 0, 128));
     }
+
+    #[test]
+    fn premultiplied_blend_matches_f64_reference() {
+        let bgs = [
+            Color::rgb(0, 0, 0),
+            Color::rgb(255, 255, 255),
+            Color::rgb(40, 120, 200),
+        ];
+        let alphas = [0u8, 1, 2, 3, 16, 64, 127, 128, 254, 255];
+        let fgs = [
+            (255u8, 0u8, 0u8),
+            (255, 255, 255),
+            (17, 240, 83),
+            (0, 0, 0),
+        ];
+
+        for &bg in &bgs {
+            for &(r, g, b) in &fgs {
+                for &a in &alphas {
+                    let src = PremultipliedColor::from_straight(Color::rgba(r, g, b, a));
+                    let got = PremultipliedColor::blend_over(bg, src);
+                    assert_eq!(got.a, 255);
+
+                    let af = a as f64 / 255.0;
+                    let ref_ch = |bc: u8, fc: u8| -> u8 {
+                        ((fc as f64 * af + bc as f64 * (1.0 - af)).round()).clamp(0.0, 255.0) as u8
+                    };
+                    let exp_r = ref_ch(bg.r, r);
+                    let exp_g = ref_ch(bg.g, g);
+                    let exp_b = ref_ch(bg.b, b);
+                    assert!(
+                        got.r.abs_diff(exp_r) <= 1
+                            && got.g.abs_diff(exp_g) <= 1
+                            && got.b.abs_diff(exp_b) <= 1,
+                        "mismatch for bg={bg:?} fg=({r},{g},{b},{a}): got={got:?} exp=({exp_r},{exp_g},{exp_b})"
+                    );
+                }
+            }
+        }
+    }
+
 }
