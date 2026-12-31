@@ -818,3 +818,6 @@ pub use grid::{
 
 pub mod stack;
 pub use stack::{LayerRole, StackItem, StackLayout};
+
+pub mod scroll;
+pub use scroll::{ScrollViewport, scroll_into_view_offset};
