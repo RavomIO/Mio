@@ -361,3 +361,8 @@ pub use touch_select::{
     ActiveHandle, EditAction, EditMenuCaps, HandleGeometry, MAX_EDIT_ACTIONS, SelectionRange,
     TouchSelectConfig, TouchSelectEvent, TouchSelectionState, snap_to_char_boundary,
 };
+
+pub mod rich_text;
+pub use rich_text::{
+    RichParagraphLayout, RichRun, RichSegment, RichStyle, is_combining_mark, layout_rich_paragraph,
+};
