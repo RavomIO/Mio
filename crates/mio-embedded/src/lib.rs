@@ -532,3 +532,9 @@ pub use carousel::{CarouselController, CarouselPauseReason};
 
 pub mod grid_edit;
 pub use grid_edit::{GridEditor, GridEvent, GridMode, GridOutcome};
+
+pub mod typeahead;
+pub use typeahead::{
+    AsciiPrefixMatcher, DEFAULT_TYPEAHEAD_CAPACITY, DEFAULT_TYPEAHEAD_TIMEOUT_MS, Typeahead,
+    TypeaheadMatcher,
+};
