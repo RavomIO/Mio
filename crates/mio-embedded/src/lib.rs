@@ -515,3 +515,9 @@ pub use modifier::{
 
 pub mod tile_brush;
 pub use tile_brush::{TileBrush, TileMode};
+
+pub mod interaction;
+pub use interaction::{
+    CompositeButtonFeedback, InteractionEvent, InteractionId, InteractionSource, InteractionState,
+    MAX_ACTIVE_INTERACTIONS, StripEventGuard,
+};
