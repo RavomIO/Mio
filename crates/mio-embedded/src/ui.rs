@@ -83,6 +83,195 @@ pub enum DialogAction {
     Cancelled,
 }
 
+/// Maximum nesting depth for modal [`FocusScopeStack`] (zero-heap).
+pub const MAX_FOCUS_SCOPES: usize = 8;
+
+/// Snapshot of a single modal focus scope layer (dialog, popup, or overlay).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct FocusScope {
+    /// Caller-supplied identifier for this scope layer.
+    pub id: u32,
+    /// Active focus index inside this scope (`0..count`).
+    pub focus_index: usize,
+    /// Number of focusable controls inside this scope (`0` for an empty dialog).
+    pub count: usize,
+    /// Focus index of the control that opened this scope (restored on close if still valid).
+    pub return_focus: usize,
+}
+
+/// Fixed-capacity nested focus scope stack for modal dialogs and overlays.
+///
+/// Traps keyboard and rotary-encoder navigation within the topmost active scope,
+/// and restores focus to the triggering control (or falls back to `0` if that
+/// control disappeared) when the scope closes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FocusScopeStack {
+    scopes: [FocusScope; MAX_FOCUS_SCOPES],
+    depth: usize,
+}
+
+impl Default for FocusScopeStack {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FocusScopeStack {
+    const EMPTY_SCOPE: FocusScope = FocusScope {
+        id: 0,
+        focus_index: 0,
+        count: 0,
+        return_focus: 0,
+    };
+
+    /// Creates an empty focus scope stack.
+    pub const fn new() -> Self {
+        Self {
+            scopes: [Self::EMPTY_SCOPE; MAX_FOCUS_SCOPES],
+            depth: 0,
+        }
+    }
+
+    /// Current nesting depth (`0` when only the background is active).
+    #[inline]
+    pub const fn depth(&self) -> usize {
+        self.depth
+    }
+
+    /// Returns `true` when at least one modal focus scope is active.
+    #[inline]
+    pub const fn is_active(&self) -> bool {
+        self.depth > 0
+    }
+
+    /// Returns the topmost active scope, if any.
+    #[inline]
+    pub const fn top(&self) -> Option<&FocusScope> {
+        if self.depth == 0 {
+            None
+        } else {
+            Some(&self.scopes[self.depth - 1])
+        }
+    }
+
+    /// Returns a mutable reference to the topmost active scope, if any.
+    #[inline]
+    pub fn top_mut(&mut self) -> Option<&mut FocusScope> {
+        if self.depth == 0 {
+            None
+        } else {
+            Some(&mut self.scopes[self.depth - 1])
+        }
+    }
+
+    /// Pushes a new modal focus scope onto the stack.
+    ///
+    /// Returns `false` if [`MAX_FOCUS_SCOPES`] is already reached.
+    pub fn push(&mut self, id: u32, return_focus: usize, initial_focus: usize, count: usize) -> bool {
+        if self.depth >= MAX_FOCUS_SCOPES {
+            return false;
+        }
+        let clamped_focus = if count == 0 {
+            0
+        } else {
+            initial_focus.min(count - 1)
+        };
+        self.scopes[self.depth] = FocusScope {
+            id,
+            focus_index: clamped_focus,
+            count,
+            return_focus,
+        };
+        self.depth += 1;
+        true
+    }
+
+    /// Updates the focusable control count of the top scope, clamping its focus index.
+    pub fn set_top_count(&mut self, count: usize) {
+        if let Some(top) = self.top_mut() {
+            top.count = count;
+            top.focus_index = if count == 0 {
+                0
+            } else {
+                top.focus_index.min(count - 1)
+            };
+        }
+    }
+
+    /// Pops the topmost scope and returns the restored focus index.
+    ///
+    /// If a parent scope remains active, focus is clamped to that parent's count
+    /// (falling back to `0` if the saved control index is out of bounds).
+    /// Otherwise, focus is clamped to `background_count` (falling back to `0`).
+    pub fn pop(&mut self, background_count: usize) -> usize {
+        if self.depth == 0 {
+            return 0;
+        }
+        self.depth -= 1;
+        let return_focus = self.scopes[self.depth].return_focus;
+        if self.depth > 0 {
+            let parent = &mut self.scopes[self.depth - 1];
+            let resolved = if parent.count == 0 || return_focus >= parent.count {
+                0
+            } else {
+                return_focus
+            };
+            parent.focus_index = resolved;
+            resolved
+        } else if background_count == 0 || return_focus >= background_count {
+            0
+        } else {
+            return_focus
+        }
+    }
+
+    /// Returns the effective focus index for the currently active layer.
+    pub fn active_focus(&self, background_focus: usize, background_count: usize) -> usize {
+        if let Some(top) = self.top() {
+            if top.count == 0 {
+                0
+            } else {
+                top.focus_index.min(top.count - 1)
+            }
+        } else if background_count == 0 {
+            0
+        } else {
+            background_focus.min(background_count - 1)
+        }
+    }
+
+    /// Steps focus by `delta` (keyboard Tab/Shift+Tab or rotary encoder).
+    ///
+    /// When a modal scope is active, navigation wraps strictly inside `0..top.count`
+    /// and never leaks to the background. Empty scopes (`count == 0`) hold focus at `0`.
+    pub fn step(
+        &mut self,
+        delta: isize,
+        background_focus: &mut usize,
+        background_count: usize,
+    ) -> usize {
+        if let Some(top) = self.top_mut() {
+            top.focus_index = wrap_focus_index(top.focus_index, delta, top.count);
+            top.focus_index
+        } else {
+            *background_focus = wrap_focus_index(*background_focus, delta, background_count);
+            *background_focus
+        }
+    }
+}
+
+/// Wraps a focus index by `delta` within `0..count`, returning `0` if `count == 0`.
+#[inline]
+pub fn wrap_focus_index(current: usize, delta: isize, count: usize) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    let len = count as isize;
+    let cur = (current % count) as isize;
+    ((cur + delta).rem_euclid(len)) as usize
+}
+
 /// Color theme shared across monochrome and color targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Theme {
@@ -2750,6 +2939,56 @@ impl<'a, C: Canvas + ?Sized> Ui<'a, C> {
             } else if o_clk {
                 *open = false;
                 action = DialogAction::Confirmed;
+            }
+        }
+        action
+    }
+
+    /// Modal confirmation dialog with a nested [`FocusScopeStack`] trap.
+    ///
+    /// Focus for the dialog's `NO` (`0`) and `OK` (`1`) buttons is isolated from
+    /// background widgets while `*open` is `true`, and restored (or clamped to `0`
+    /// if the triggering widget disappeared) when the dialog closes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dialog_scoped(
+        &mut self,
+        open: &mut bool,
+        title: &str,
+        message: &str,
+        screen: IRect,
+        scopes: &mut FocusScopeStack,
+        scope_id: u32,
+        background_focus: &mut usize,
+        background_count: usize,
+    ) -> DialogAction {
+        if !*open {
+            if scopes.top().is_some_and(|s| s.id == scope_id) {
+                *background_focus = scopes.pop(background_count);
+            }
+            return self.dialog(open, title, message, screen);
+        }
+
+        if scopes.top().is_none_or(|s| s.id != scope_id) {
+            let return_focus = scopes.active_focus(*background_focus, background_count);
+            let _ = scopes.push(scope_id, return_focus, 0, 2);
+        } else {
+            scopes.set_top_count(2);
+        }
+
+        let prev_focus = self.focus_index;
+        let prev_cursor = self.focus_cursor;
+        self.focus_index = scopes.active_focus(*background_focus, background_count);
+        self.focus_cursor = 0;
+
+        let action = self.dialog(open, title, message, screen);
+
+        self.focus_index = prev_focus;
+        self.focus_cursor = prev_cursor;
+
+        if !*open && scopes.top().is_some_and(|s| s.id == scope_id) {
+            let restored = scopes.pop(background_count);
+            if !scopes.is_active() {
+                *background_focus = restored;
             }
         }
         action
