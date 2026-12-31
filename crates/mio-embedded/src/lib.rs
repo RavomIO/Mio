@@ -7,6 +7,7 @@ pub mod declarative;
 pub mod font;
 pub mod frame;
 mod geometry;
+pub mod gesture_arena;
 #[cfg(feature = "embedded")]
 pub mod hal;
 pub mod icon;
