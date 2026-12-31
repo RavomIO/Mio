@@ -2855,3 +2855,142 @@ fn clip_text_px<'a>(font: &dyn TextFont, s: &'a str, max_px: i32) -> &'a str {
     }
     s
 }
+
+/// Integer-clock phase scheduler for discrete [`Ui::spinner`] indicators.
+///
+/// Computes the next visible phase transition timestamp from the phase count
+/// and cycle period so a main loop can coalesce wakeups instead of redrawing
+/// identical frames at the display refresh rate.
+///
+/// Uses an integer monotonic millisecond clock, never catches up missed steps
+/// when resuming from occlusion or a late wakeup, and allows immediate
+/// completion without waiting for the next scheduled phase transition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpinnerClock {
+    phases: u32,
+    period_ms: u32,
+    epoch_ms: u64,
+    last_phase: Option<u32>,
+    visible: bool,
+    active: bool,
+}
+
+impl SpinnerClock {
+    /// Default phase count matching [`Ui::spinner`] (8 dots).
+    pub const DEFAULT_PHASES: u32 = 8;
+
+    /// Creates a new scheduler with `phases` discrete steps per `period_ms`
+    /// millisecond cycle. `phases` and `period_ms` are clamped to at least 1.
+    #[inline]
+    pub const fn new(phases: u32, period_ms: u32) -> Self {
+        Self {
+            phases: if phases == 0 { 1 } else { phases },
+            period_ms: if period_ms == 0 { 1 } else { period_ms },
+            epoch_ms: 0,
+            last_phase: None,
+            visible: true,
+            active: true,
+        }
+    }
+
+    /// Creates a scheduler configured for `steps_per_sec` discrete transitions
+    /// per second across `phases` steps (e.g. `8` phases, `8` steps/s => 1000 ms period).
+    #[inline]
+    pub const fn from_steps_per_sec(phases: u32, steps_per_sec: u32) -> Self {
+        let p = if phases == 0 { 1 } else { phases };
+        let sps = if steps_per_sec == 0 { 1 } else { steps_per_sec };
+        let period_ms = ((p as u64).saturating_mul(1000) / (sps as u64)) as u32;
+        Self::new(p, if period_ms == 0 { 1 } else { period_ms })
+    }
+
+    /// Resets the clock epoch to `now_ms`, clears the last rendered phase, and
+    /// marks the spinner active.
+    #[inline]
+    pub fn reset(&mut self, now_ms: u64) {
+        self.epoch_ms = now_ms;
+        self.last_phase = None;
+        self.active = true;
+    }
+
+    /// Updates visibility. When hidden, no wakeups are scheduled. When
+    /// becoming visible again, the epoch re-anchors to `now_ms` so missed
+    /// phases are never replayed.
+    #[inline]
+    pub fn set_visible(&mut self, visible: bool, now_ms: u64) {
+        if visible && !self.visible {
+            self.epoch_ms = now_ms;
+            self.last_phase = None;
+        }
+        self.visible = visible;
+    }
+
+    /// Marks the spinner as completed/stopped so the caller can redraw
+    /// immediately without waiting for the next phase wakeup.
+    #[inline]
+    pub fn complete(&mut self) {
+        self.active = false;
+    }
+
+    /// Returns whether the spinner is still active (not completed).
+    #[inline]
+    pub const fn is_active(&self) -> bool {
+        self.active
+    }
+
+    /// Returns the number of discrete phases per cycle.
+    #[inline]
+    pub const fn phases(&self) -> u32 {
+        self.phases
+    }
+
+    /// Returns the full cycle period in milliseconds.
+    #[inline]
+    pub const fn period_ms(&self) -> u32 {
+        self.period_ms
+    }
+
+    /// Returns the monotonic step index at `now_ms`.
+    #[inline]
+    pub fn step_at(&self, now_ms: u64) -> u64 {
+        let elapsed = now_ms.saturating_sub(self.epoch_ms);
+        elapsed.saturating_mul(self.phases as u64) / (self.period_ms as u64)
+    }
+
+    /// Returns the discrete phase (`0..phases`) at `now_ms`.
+    #[inline]
+    pub fn phase_at(&self, now_ms: u64) -> u32 {
+        (self.step_at(now_ms) % (self.phases as u64)) as u32
+    }
+
+    /// Returns the next monotonic timestamp (ms) when the phase will change,
+    /// or `None` when hidden or completed.
+    #[inline]
+    pub fn next_wake_ms(&self, now_ms: u64) -> Option<u64> {
+        if !self.active || !self.visible {
+            return None;
+        }
+        let next_step = self.step_at(now_ms).saturating_add(1);
+        let num = next_step.saturating_mul(self.period_ms as u64);
+        let den = self.phases as u64;
+        // Ceiling division so we never wake strictly before the phase changes.
+        let offset = num.saturating_add(den - 1) / den;
+        Some(self.epoch_ms.saturating_add(offset))
+    }
+
+    /// Polls at `now_ms`. Returns `(phase, changed, next_wake_ms)`.
+    ///
+    /// `changed` is `true` only on the first visible poll or when the discrete
+    /// phase actually changes, avoiding redundant screen writes.
+    #[inline]
+    pub fn poll(&mut self, now_ms: u64) -> (u32, bool, Option<u64>) {
+        let phase = self.phase_at(now_ms);
+        if !self.active || !self.visible {
+            return (phase, false, None);
+        }
+        let changed = self.last_phase != Some(phase);
+        if changed {
+            self.last_phase = Some(phase);
+        }
+        (phase, changed, self.next_wake_ms(now_ms))
+    }
+}
