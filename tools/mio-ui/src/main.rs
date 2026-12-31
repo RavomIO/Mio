@@ -1,5 +1,6 @@
 mod check;
 mod project;
+mod svg_import;
 mod terminal;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -27,6 +28,7 @@ const AFTER_HELP: &str = "\
 
   资源烘焙
     mio-ui bake-icons --out <dir> <Icon:Size>...  使用 SSAA 预烘焙 8-bpp 图标掩码
+    mio-ui import-svg <input.svg> [--size 24] [--out <file.json>]  离线导入静态 SVG 图标为规范 JSON
 
   桌面交互
     mio-ui preview               打开桌面模拟器窗口（需要图形会话，无需连接开发板）
@@ -91,6 +93,17 @@ enum Action {
         /// 图标规格列表，格式 `<IconName>:<Size>`（例如 `Bluetooth:18 ChevronUp:16`）
         #[arg(required = true)]
         specs: Vec<String>,
+    },
+    /// 离线导入静态 SVG 图标为规范 JSON（拒绝外链、脚本、滤镜与非纯色填充）
+    ImportSvg {
+        /// 输入 SVG 文件路径
+        input: PathBuf,
+        /// 目标规范视口边长（默认 24.0）
+        #[arg(long, default_value_t = 24.0)]
+        size: f32,
+        /// 输出 JSON 文件路径（省略时打印到标准输出）
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
 }
 
@@ -828,7 +841,23 @@ fn run_cli() -> Result<()> {
             gamma,
             specs,
         } => run_bake_icons(out, ss, gamma, specs),
+        Action::ImportSvg { input, size, out } => run_import_svg(input, size, out),
     }
+}
+
+fn run_import_svg(input: PathBuf, size: f32, out: Option<PathBuf>) -> Result<()> {
+    let raw = fs::read_to_string(&input)
+        .with_context(|| format!("读取 SVG 文件失败：{}", input.display()))?;
+    let icon = svg_import::import_svg(&raw, size)?;
+    let json = serde_json::to_string_pretty(&icon)
+        .context("序列化导入图标 JSON 失败")?;
+    if let Some(path) = out {
+        fs::write(&path, format!("{json}\n"))
+            .with_context(|| format!("写入 JSON 文件失败：{}", path.display()))?;
+    } else {
+        println!("{json}");
+    }
+    Ok(())
 }
 
 fn main() -> ExitCode {
