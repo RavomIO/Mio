@@ -1,5 +1,5 @@
 //! Optional bounded display list for laying out a scene once per frame.
-use crate::{Canvas, Color, IRect};
+use crate::{Canvas, Color, DamageList, IRect};
 
 #[derive(Clone, Copy)]
 enum Op {
@@ -62,6 +62,59 @@ impl<const N: usize, const B: usize> Frame<N, B> {
     /// Commands and mask bytes populated by this scene.
     pub fn usage(&self) -> (usize, usize) {
         (self.count, self.used)
+    }
+
+    /// Derives dirty regions between `self` (previous frame) and `next` (current frame)
+    /// by comparing commands, mask contents, and painter order.
+    ///
+    /// Repainting only the rectangles pushed into `damage` with `next` onto a framebuffer
+    /// holding `self` produces the same pixels as a full redraw of `next`.
+    /// When frames have different bounds, both bounds are pushed.
+    pub fn diff<const D: usize>(&self, next: &Self, damage: &mut DamageList<D>) {
+        if self.bounds != next.bounds {
+            damage.push(self.bounds);
+            damage.push(next.bounds);
+            return;
+        }
+        let min_len = self.count.min(next.count);
+        for i in 0..min_len {
+            let a = &self.commands[i];
+            let b = &next.commands[i];
+            if !self.commands_equal(a, next, b) {
+                damage.push(a.rect);
+                damage.push(b.rect);
+            }
+        }
+        for cmd in &self.commands[min_len..self.count] {
+            damage.push(cmd.rect);
+        }
+        for cmd in &next.commands[min_len..next.count] {
+            damage.push(cmd.rect);
+        }
+    }
+
+    #[inline]
+    fn commands_equal(&self, a: &Command, other: &Self, b: &Command) -> bool {
+        if a.rect != b.rect || a.color != b.color {
+            return false;
+        }
+        match (a.op, b.op) {
+            (Op::Fill, Op::Fill) => true,
+            (Op::Blend(x), Op::Blend(y)) => x == y,
+            (
+                Op::Mask {
+                    bpp: b1,
+                    start: s1,
+                    end: e1,
+                },
+                Op::Mask {
+                    bpp: b2,
+                    start: s2,
+                    end: e2,
+                },
+            ) => b1 == b2 && self.masks[s1..e1] == other.masks[s2..e2],
+            _ => false,
+        }
     }
 
     /// Replay in painter order onto a strip or page inside the recorded bounds.
@@ -193,5 +246,122 @@ mod tests {
             )),
             Err(CapacityError::MaskBytes)
         ));
+    }
+
+    fn assert_diff_matches_full<const N: usize, const B: usize>(
+        bounds: IRect,
+        prev: &Frame<N, B>,
+        next: &Frame<N, B>,
+    ) -> DamageList<8> {
+        let w = bounds.width() as usize;
+        let h = bounds.height() as usize;
+        let mut full = vec![Rgb565::BLACK; w * h];
+        let mut inc = vec![Rgb565::BLACK; w * h];
+
+        next.replay(&mut StripBuffer::new(bounds, &mut full).unwrap());
+        prev.replay(&mut StripBuffer::new(bounds, &mut inc).unwrap());
+
+        let mut damage = DamageList::<8>::with_bounds(bounds);
+        prev.diff(next, &mut damage);
+
+        for rect in damage.as_slice() {
+            let rw = rect.width() as usize;
+            let rh = rect.height() as usize;
+            let mut patch = vec![Rgb565::BLACK; rw * rh];
+            for y in 0..rh {
+                let src = ((rect.y0 - bounds.y0) as usize + y) * w + (rect.x0 - bounds.x0) as usize;
+                patch[y * rw..(y + 1) * rw].copy_from_slice(&inc[src..src + rw]);
+            }
+            next.replay(&mut StripBuffer::new(*rect, &mut patch).unwrap());
+            for y in 0..rh {
+                let dst = ((rect.y0 - bounds.y0) as usize + y) * w + (rect.x0 - bounds.x0) as usize;
+                inc[dst..dst + rw].copy_from_slice(&patch[y * rw..(y + 1) * rw]);
+            }
+        }
+
+        assert_eq!(inc, full);
+        damage
+    }
+
+    #[test]
+    fn diff_identical_frames_is_empty() {
+        let bounds = IRect::new(0, 0, 32, 32);
+        let draw = |c: &mut dyn Canvas| {
+            c.clear(Color::BLACK);
+            c.fill_rect(IRect::new(2, 2, 10, 10), Color::rgb(255, 0, 0));
+            c.blend_alpha_mask((16, 4), 2, 2, 8, &[0, 128, 255, 64], Color::WHITE);
+        };
+        let a = Frame::<16, 64>::record(bounds, draw).unwrap();
+        let b = Frame::<16, 64>::record(bounds, draw).unwrap();
+        let damage = assert_diff_matches_full(bounds, &a, &b);
+        assert!(damage.is_empty());
+    }
+
+    #[test]
+    fn diff_deletion_matches_full_redraw() {
+        let bounds = IRect::new(0, 0, 32, 32);
+        let prev = Frame::<16, 64>::record(bounds, |c| {
+            c.clear(Color::BLACK);
+            c.fill_rect(IRect::new(2, 2, 8, 8), Color::rgb(255, 0, 0));
+            c.fill_rect(IRect::new(18, 18, 10, 10), Color::rgb(0, 255, 0));
+        })
+        .unwrap();
+        let next = Frame::<16, 64>::record(bounds, |c| {
+            c.clear(Color::BLACK);
+            c.fill_rect(IRect::new(18, 18, 10, 10), Color::rgb(0, 255, 0));
+        })
+        .unwrap();
+        let damage = assert_diff_matches_full(bounds, &prev, &next);
+        assert!(!damage.is_empty());
+    }
+
+    #[test]
+    fn diff_swapped_occlusion_order_matches_full_redraw() {
+        let bounds = IRect::new(0, 0, 32, 32);
+        let r1 = IRect::new(4, 4, 16, 16);
+        let r2 = IRect::new(10, 10, 16, 16);
+        let prev = Frame::<16, 64>::record(bounds, |c| {
+            c.clear(Color::BLACK);
+            c.fill_rect(r1, Color::rgb(255, 0, 0));
+            c.fill_rect(r2, Color::rgb(0, 0, 255));
+        })
+        .unwrap();
+        let next = Frame::<16, 64>::record(bounds, |c| {
+            c.clear(Color::BLACK);
+            c.fill_rect(r2, Color::rgb(0, 0, 255));
+            c.fill_rect(r1, Color::rgb(255, 0, 0));
+        })
+        .unwrap();
+        let damage = assert_diff_matches_full(bounds, &prev, &next);
+        assert!(!damage.is_empty());
+        assert_eq!(damage.as_slice(), &[r1.union(r2)]);
+    }
+
+    #[test]
+    fn diff_same_length_mask_change_matches_full_redraw() {
+        let bounds = IRect::new(0, 0, 32, 32);
+        let prev = Frame::<16, 64>::record(bounds, |c| {
+            c.clear(Color::BLACK);
+            c.blend_alpha_mask((6, 6), 2, 2, 8, &[255, 0, 0, 255], Color::WHITE);
+        })
+        .unwrap();
+        let next = Frame::<16, 64>::record(bounds, |c| {
+            c.clear(Color::BLACK);
+            c.blend_alpha_mask((6, 6), 2, 2, 8, &[0, 255, 255, 0], Color::WHITE);
+        })
+        .unwrap();
+        let damage = assert_diff_matches_full(bounds, &prev, &next);
+        assert_eq!(damage.as_slice(), &[IRect::new(6, 6, 2, 2)]);
+    }
+
+    #[test]
+    fn diff_mismatched_bounds_reports_both() {
+        let b1 = IRect::new(0, 0, 16, 16);
+        let b2 = IRect::new(0, 0, 24, 24);
+        let prev = Frame::<4, 0>::record(b1, |c| c.clear(Color::BLACK)).unwrap();
+        let next = Frame::<4, 0>::record(b2, |c| c.clear(Color::BLACK)).unwrap();
+        let mut damage = DamageList::<4>::new();
+        prev.diff(&next, &mut damage);
+        assert_eq!(damage.as_slice(), &[b2]);
     }
 }
