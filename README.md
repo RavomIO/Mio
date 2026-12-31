@@ -14,6 +14,14 @@
 
 > **开源协议**：本项目基于 Apache-2.0 协议开源（见 `LICENSE`、`NOTICE`）。
 
+## 近期合入的能力亮点
+
+- **文本与排版**（`font.rs`、`text.rs`）：支持软连字符（`U+00AD`）与零宽空格（`U+200B`）断行、CJK 避头尾（`with_kinsoku`）、稀疏字距表（`KernPair`）、`EllipsisMode` 省略号裁剪（`draw_text_ellipsis`）、连续制表符/框线符号绘制、字体回退链（`FontFallbackChain`）以及 `WrappedTextCache`。
+- **渲染与零过绘**（`ui.rs`、`pixel.rs`、`surface.rs`、`damage.rs`）：`Ui::paint_box` 直角/圆角零过绘、`BorderSide` / `BorderSides` 与 `paint_box_with_sides` 单边边框（防重叠双写）、预乘线性光梯度混合、多表面/条带裁剪与不相交脏矩形分解。
+- **交互、无障碍与安全确认**（`ui.rs`、`a11y.rs`、`overlay.rs`）：`InitialFocus` / `ConfirmGuard` / `Ui::dialog_guarded`（不可逆操作安全默认焦点与松手后再确认）、`FocusScopeStack` 模态焦点陷阱、可滚动标签栏 `tabs_scrollable`、`SelectMenuState`、树形导航、分组吸顶标题、滑块刻度与提示气泡、无障碍快照与语义合并。
+- **动效与低算力调度**（`motion.rs`）：`Animator::PauseToken` 嵌套暂停/恢复、定点数 `FixedTransition` / `FixedEasing` / `FixedLowPassFilter`、滚动吸附与多条带/多页安全推进。
+- **工具链扩展**（`tools/mio-ui`）：新增 `codegen`、`contrast`、`deps`、`dsl_diag`、`prune`、`replay_diff`、`svg_import` 与图集工具模块。
+
 ## Workspace 目录结构
 
 | 路径 | 说明 |
