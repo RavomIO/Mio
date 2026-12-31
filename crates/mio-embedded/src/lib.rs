@@ -55,7 +55,10 @@ pub use pal::{
     InputSource, InputTracker, MergedInput, NullInput, Pal, PalError, PalEvent, VoiceIntent,
 };
 pub use pixel::{Color, Mono1, Pixel, Rgb565, Xrgb8888};
-pub use render::{DisplaySink, FrameStats, MonoPageSink, render_mono_pages, render_strips};
+pub use render::{
+    DisplaySink, FrameStats, LineBufferProvider, MonoPageSink, render_lines, render_mono_pages,
+    render_strips,
+};
 pub use surface::{Canvas, ClippedCanvas, MonoPageBuffer, StripBuffer};
 pub use text::FixedText;
 pub use tier::{
