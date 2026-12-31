@@ -7,6 +7,104 @@
 
 use crate::IRect;
 
+/// Cost model for choosing between disjoint splitting and bounding-box merging.
+///
+/// The total cost of a damage list is `len * window_overhead_pixels + total_pixels`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DamageCost {
+    /// Equivalent pixel cost of flushing one additional window (command/addressing overhead).
+    pub window_overhead_pixels: u64,
+}
+
+impl DamageCost {
+    /// Always prefer exact disjoint decomposition whenever capacity permits.
+    pub const EXACT: Self = Self {
+        window_overhead_pixels: 0,
+    };
+
+    /// Creates a cost model with the given per-window overhead in equivalent pixels.
+    #[inline]
+    pub const fn new(window_overhead_pixels: u64) -> Self {
+        Self {
+            window_overhead_pixels,
+        }
+    }
+}
+
+/// Fixed-capacity scratch buffer size for disjoint fragment decomposition (`32 * 16 = 512` bytes).
+const DISJOINT_SCRATCH_CAP: usize = 32;
+
+#[inline]
+fn rect_area(r: IRect) -> u64 {
+    if r.is_empty() {
+        0
+    } else {
+        (r.width() as u64) * (r.height() as u64)
+    }
+}
+
+#[inline]
+fn rect_contains(outer: IRect, inner: IRect) -> bool {
+    !inner.is_empty()
+        && outer.x0 <= inner.x0
+        && outer.y0 <= inner.y0
+        && outer.x1 >= inner.x1
+        && outer.y1 >= inner.y1
+}
+
+/// Subtracts `b` from `a`, returning up to 4 mutually disjoint non-empty remnants.
+fn subtract_rect(a: IRect, b: IRect) -> ([IRect; 4], usize) {
+    let inter = a.intersect(b);
+    if inter.is_empty() {
+        return ([a, IRect::EMPTY, IRect::EMPTY, IRect::EMPTY], 1);
+    }
+    let mut out = [IRect::EMPTY; 4];
+    let mut len = 0;
+
+    // Top strip
+    if a.y0 < inter.y0 {
+        out[len] = IRect {
+            x0: a.x0,
+            y0: a.y0,
+            x1: a.x1,
+            y1: inter.y0,
+        };
+        len += 1;
+    }
+    // Bottom strip
+    if inter.y1 < a.y1 {
+        out[len] = IRect {
+            x0: a.x0,
+            y0: inter.y1,
+            x1: a.x1,
+            y1: a.y1,
+        };
+        len += 1;
+    }
+    // Left strip
+    if a.x0 < inter.x0 {
+        out[len] = IRect {
+            x0: a.x0,
+            y0: inter.y0,
+            x1: inter.x0,
+            y1: inter.y1,
+        };
+        len += 1;
+    }
+    // Right strip
+    if inter.x1 < a.x1 {
+        out[len] = IRect {
+            x0: inter.x1,
+            y0: inter.y0,
+            x1: a.x1,
+            y1: inter.y1,
+        };
+        len += 1;
+    }
+
+    (out, len)
+}
+
 /// Fixed-capacity list of physical-pixel dirty rectangles, with zero heap allocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DamageList<const N: usize> {
@@ -113,6 +211,186 @@ impl<const N: usize> DamageList<N> {
             }
             self.rects[0] = merged;
             self.len = 1;
+        }
+    }
+
+    /// Records a dirty rectangle using fixed-capacity disjoint decomposition.
+    ///
+    /// Returns `true` if `rect` was covered exactly (already contained, kept disjoint, or split
+    /// into non-overlapping remnants with no extra pixels). Returns `false` if a bounding-box
+    /// merge fallback occurred due to capacity limits or [`DamageCost`] overhead.
+    ///
+    /// In all cases, no damaged pixel is ever lost.
+    pub fn push_disjoint(&mut self, rect: IRect, cost: DamageCost) -> bool {
+        if N == 0 {
+            return false;
+        }
+        let r = match self.bounds {
+            Some(b) => rect.intersect(b),
+            None => rect,
+        };
+        if r.is_empty() {
+            return true;
+        }
+
+        // Fast path: already completely contained by an existing rectangle.
+        if self.rects[..self.len]
+            .iter()
+            .any(|existing| rect_contains(*existing, r))
+        {
+            return true;
+        }
+
+        // Decompose `r` into non-overlapping remnants by subtracting all existing rectangles.
+        let mut pending = [IRect::EMPTY; DISJOINT_SCRATCH_CAP];
+        pending[0] = r;
+        let mut plen = 1usize;
+        let mut scratch_overflow = false;
+
+        'outer: for existing in &self.rects[..self.len] {
+            if !existing.intersect(r).is_empty() {
+                let mut next = [IRect::EMPTY; DISJOINT_SCRATCH_CAP];
+                let mut nlen = 0usize;
+                for piece in &pending[..plen] {
+                    let (parts, count) = subtract_rect(*piece, *existing);
+                    if nlen + count > DISJOINT_SCRATCH_CAP {
+                        scratch_overflow = true;
+                        break 'outer;
+                    }
+                    next[nlen..nlen + count].copy_from_slice(&parts[..count]);
+                    nlen += count;
+                }
+                pending = next;
+                plen = nlen;
+                if plen == 0 {
+                    return true;
+                }
+            }
+        }
+
+        if !scratch_overflow && self.len + plen <= N {
+            // Compare exact split cost vs merging `r` into the single best existing rectangle.
+            let pending_pixels: u64 = pending[..plen].iter().copied().map(rect_area).sum();
+            let exact_cost = (plen as u64)
+                .saturating_mul(cost.window_overhead_pixels)
+                .saturating_add(pending_pixels);
+
+            let mut best_merge: Option<(usize, u64)> = None;
+            if cost.window_overhead_pixels > 0 {
+                for (i, existing) in self.rects[..self.len].iter().copied().enumerate() {
+                    let u = existing.union(r);
+                    let added_pixels = rect_area(u).saturating_sub(rect_area(existing));
+                    // Only consider merging when the added window cost exceeds the wasted area.
+                    if added_pixels < exact_cost {
+                        match best_merge {
+                            None => best_merge = Some((i, added_pixels)),
+                            Some((_, best_px)) if added_pixels < best_px => {
+                                best_merge = Some((i, added_pixels));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+
+            if let Some((idx, _)) = best_merge {
+                self.rects[idx] = self.rects[idx].union(r);
+                self.absorb_contained_and_overlaps(idx);
+                return false;
+            }
+
+            self.rects[self.len..self.len + plen].copy_from_slice(&pending[..plen]);
+            self.len += plen;
+            return true;
+        }
+
+        // Capacity or scratch exhausted: merge using minimum union cost, accounting for any
+        // third rectangle swallowed by the merged bounding box.
+        self.push_capacity_merge(r);
+        false
+    }
+
+    /// Inserts `r` by merging the pair with minimum added pixel cost (including any third
+    /// rectangle swallowed by the candidate union).
+    fn push_capacity_merge(&mut self, r: IRect) {
+        if self.len == 0 {
+            self.rects[0] = r;
+            self.len = 1;
+            return;
+        }
+
+        // Option 1: merge `r` directly into some existing `rects[i]`.
+        let mut best_idx = 0usize;
+        let mut best_cost = u64::MAX;
+        for i in 0..self.len {
+            let u = self.rects[i].union(r);
+            let mut cost = rect_area(u).saturating_sub(rect_area(self.rects[i]));
+            for (k, other) in self.rects[..self.len].iter().enumerate() {
+                if k != i && rect_contains(u, *other) {
+                    cost = cost.saturating_add(rect_area(*other));
+                }
+            }
+            if cost < best_cost {
+                best_cost = cost;
+                best_idx = i;
+            }
+        }
+
+        // Option 2: merge two existing rects `(a, b)` to free a slot for `r`, if cheaper.
+        if self.len >= 2 && self.len == N {
+            let mut best_pair: Option<(usize, usize, u64)> = None;
+            for a in 0..self.len {
+                for b in (a + 1)..self.len {
+                    let u = self.rects[a].union(self.rects[b]);
+                    let mut cost = rect_area(u)
+                        .saturating_sub(rect_area(self.rects[a]))
+                        .saturating_sub(rect_area(self.rects[b]));
+                    for (k, other) in self.rects[..self.len].iter().enumerate() {
+                        if k != a && k != b && rect_contains(u, *other) {
+                            cost = cost.saturating_add(rect_area(*other));
+                        }
+                    }
+                    cost = cost.saturating_add(rect_area(r));
+                    match best_pair {
+                        None => best_pair = Some((a, b, cost)),
+                        Some((_, _, prev)) if cost < prev => best_pair = Some((a, b, cost)),
+                        _ => {}
+                    }
+                }
+            }
+
+            if let Some((a, b, pair_cost)) = best_pair
+                && pair_cost < best_cost
+            {
+                self.rects[a] = self.rects[a].union(self.rects[b]);
+                self.len -= 1;
+                self.rects[b] = self.rects[self.len];
+                self.absorb_contained_and_overlaps(a);
+                if self.len < N {
+                    self.rects[self.len] = r;
+                    self.len += 1;
+                    return;
+                }
+            }
+        }
+
+        self.rects[best_idx] = self.rects[best_idx].union(r);
+        self.absorb_contained_and_overlaps(best_idx);
+    }
+
+    /// Removes any rectangles that are fully contained inside `self.rects[idx]`.
+    fn absorb_contained_and_overlaps(&mut self, mut idx: usize) {
+        let mut i = 0;
+        while i < self.len {
+            if i != idx && rect_contains(self.rects[idx], self.rects[i]) {
+                self.len -= 1;
+                self.rects[i] = self.rects[self.len];
+                if idx == self.len {
+                    idx = i;
+                }
+            } else {
+                i += 1;
+            }
         }
     }
 }
@@ -734,5 +1012,150 @@ mod tests {
         assert_eq!(strict.validate(moved_rect, v1), InvalidationReason::Moved);
         assert_eq!(strict.hits(), 0);
         assert_eq!(strict.invalidations(), 2);
+    const W: usize = 40;
+    const H: usize = 40;
+
+    fn mark_rect(grid: &mut [[u32; W]; H], r: IRect) {
+        for y in r.y0..r.y1 {
+            for x in r.x0..r.x1 {
+                grid[y as usize][x as usize] += 1;
+            }
+        }
+    }
+
+    fn verify_exact<const N: usize>(list: &DamageList<N>, inputs: &[IRect]) {
+        let mut target = [[0u32; W]; H];
+        for r in inputs {
+            mark_rect(&mut target, *r);
+        }
+        let mut actual = [[0u32; W]; H];
+        for r in list.as_slice() {
+            mark_rect(&mut actual, *r);
+        }
+        for y in 0..H {
+            for x in 0..W {
+                let want = if target[y][x] > 0 { 1 } else { 0 };
+                assert_eq!(
+                    actual[y][x], want,
+                    "pixel ({x}, {y}) expected coverage {want}, got {} (rects={:?})",
+                    actual[y][x],
+                    list.as_slice()
+                );
+            }
+        }
+    }
+
+    fn verify_no_miss<const N: usize>(list: &DamageList<N>, inputs: &[IRect]) {
+        let mut target = [[0u32; W]; H];
+        for r in inputs {
+            mark_rect(&mut target, *r);
+        }
+        let mut actual = [[0u32; W]; H];
+        for r in list.as_slice() {
+            mark_rect(&mut actual, *r);
+        }
+        for y in 0..H {
+            for x in 0..W {
+                if target[y][x] > 0 {
+                    assert!(
+                        actual[y][x] >= 1,
+                        "missed dirty pixel ({x}, {y}) (rects={:?})",
+                        list.as_slice()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn disjoint_cross_exact() {
+        let inputs = [IRect::new(10, 4, 4, 24), IRect::new(2, 12, 24, 4)];
+        let mut list = DamageList::<8>::new();
+        for r in inputs {
+            assert!(list.push_disjoint(r, DamageCost::EXACT));
+        }
+        assert_eq!(list.len(), 3);
+        verify_exact(&list, &inputs);
+    }
+
+    #[test]
+    fn disjoint_l_shape_exact() {
+        let inputs = [IRect::new(4, 4, 6, 16), IRect::new(4, 14, 16, 6)];
+        let mut list = DamageList::<8>::new();
+        for r in inputs {
+            assert!(list.push_disjoint(r, DamageCost::EXACT));
+        }
+        verify_exact(&list, &inputs);
+    }
+
+    #[test]
+    fn disjoint_containment_exact() {
+        let inputs = [IRect::new(2, 2, 20, 20), IRect::new(6, 6, 6, 6)];
+        let mut list = DamageList::<4>::new();
+        for r in inputs {
+            assert!(list.push_disjoint(r, DamageCost::EXACT));
+        }
+        assert_eq!(list.len(), 1);
+        verify_exact(&list, &inputs);
+    }
+
+    #[test]
+    fn disjoint_touching_edge_exact() {
+        let inputs = [IRect::new(2, 2, 8, 8), IRect::new(10, 2, 8, 8)];
+        let mut list = DamageList::<4>::new();
+        for r in inputs {
+            assert!(list.push_disjoint(r, DamageCost::EXACT));
+        }
+        assert_eq!(list.len(), 2);
+        verify_exact(&list, &inputs);
+    }
+
+    #[test]
+    fn disjoint_two_squares_and_thin_strip() {
+        // Two small squares flanking a thin vertical strip in between.
+        let inputs = [
+            IRect::new(2, 10, 4, 4),
+            IRect::new(20, 10, 4, 4),
+            IRect::new(10, 2, 2, 24),
+        ];
+        let mut list = DamageList::<8>::new();
+        for r in inputs {
+            assert!(list.push_disjoint(r, DamageCost::EXACT));
+        }
+        assert_eq!(list.len(), 3);
+        verify_exact(&list, &inputs);
+    }
+
+    #[test]
+    fn disjoint_capacity_overflow_no_miss() {
+        let inputs = [
+            IRect::new(2, 2, 4, 4),
+            IRect::new(18, 2, 4, 4),
+            IRect::new(10, 2, 2, 20),
+            IRect::new(2, 18, 4, 4),
+        ];
+        let mut list = DamageList::<2>::new();
+        let mut any_fallback = false;
+        for r in inputs {
+            if !list.push_disjoint(r, DamageCost::EXACT) {
+                any_fallback = true;
+            }
+        }
+        assert!(any_fallback);
+        assert!(list.len() <= 2);
+        verify_no_miss(&list, &inputs);
+    }
+
+    #[test]
+    fn disjoint_cost_prefers_merge_when_window_overhead_high() {
+        let inputs = [IRect::new(2, 2, 10, 10), IRect::new(3, 2, 10, 10)];
+        let mut list = DamageList::<8>::new();
+        assert!(list.push_disjoint(inputs[0], DamageCost::new(100)));
+        // Adding the second rect would add a tiny 1x10=10px strip, much cheaper to merge when
+        // window overhead is 100px.
+        let exact = list.push_disjoint(inputs[1], DamageCost::new(100));
+        assert!(!exact);
+        assert_eq!(list.len(), 1);
+        verify_no_miss(&list, &inputs);
     }
 }
