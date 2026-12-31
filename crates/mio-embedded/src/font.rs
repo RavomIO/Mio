@@ -75,14 +75,25 @@ pub trait TextFont: Sync {
     /// Horizontal advance of a single character in physical pixels.
     fn char_advance(&self, ch: char) -> i32;
 
+    /// Horizontal kerning adjustment between `left` and `right` in physical pixels.
+    #[inline]
+    fn kern_pair(&self, _left: char, _right: char) -> i32 {
+        0
+    }
+
     /// Measures a single line of UTF-8 text (`(width, height)` in physical pixels).
     fn measure_line(&self, text: &str) -> (i32, i32) {
         let mut w = 0i32;
+        let mut prev: Option<char> = None;
         for ch in text.chars() {
             if ch == '\n' {
                 break;
             }
+            if let Some(p) = prev {
+                w += self.kern_pair(p, ch);
+            }
             w += self.char_advance(ch);
+            prev = Some(ch);
         }
         (w, self.line_height())
     }
@@ -162,6 +173,7 @@ impl<'a> Iterator for WrappedLineIter<'a> {
         }
 
         let mut width = 0i32;
+        let mut prev: Option<char> = None;
         let mut last_break_end: Option<(usize, usize)> = None;
 
         for (chars_in_line, (byte_idx, ch)) in self.rem.char_indices().enumerate() {
@@ -175,7 +187,8 @@ impl<'a> Iterator for WrappedLineIter<'a> {
                 return Some(line);
             }
 
-            let adv = self.font.char_advance(ch);
+            let kern = prev.map(|p| self.font.kern_pair(p, ch)).unwrap_or(0);
+            let adv = self.font.char_advance(ch) + kern;
             if chars_in_line > 0 && width + adv > self.max_width {
                 if ch == ' ' || ch == '\t' {
                     let line = &self.rem[..byte_idx];
@@ -200,6 +213,7 @@ impl<'a> Iterator for WrappedLineIter<'a> {
             }
 
             width += adv;
+            prev = Some(ch);
 
             if ch == ' ' || ch == '\t' {
                 last_break_end = Some((byte_idx, byte_idx + ch_len));
@@ -286,6 +300,19 @@ pub struct PackedGlyph {
     pub data_offset: u32,
 }
 
+/// Sparse kerning adjustment pair stored inside a [`PackedFont`].
+///
+/// Must be sorted ascending by `(left, right)` for `O(log K)` binary search.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KernPair {
+    /// Preceding character code point.
+    pub left: char,
+    /// Following character code point.
+    pub right: char,
+    /// Horizontal adjustment in physical pixels (typically negative, e.g. `-1` for `AV`).
+    pub dx: i8,
+}
+
 /// `#![no_std]` zero-heap `1 / 2 / 4 / 8 bpp` anti-aliased proportional & CJK subset font.
 ///
 /// Generated offline by `tools/cpui-fontconv` from any `.ttf` / `.otf` font (such as Fusion Pixel
@@ -302,6 +329,8 @@ pub struct PackedFont {
     pub glyphs: &'static [PackedGlyph],
     /// Tightly MSB-first bit-packed glyph alpha bitmaps in `.rodata`.
     pub data: &'static [u8],
+    /// Sorted sparse kerning table (`O(log K)` binary search); empty slice skips lookup.
+    pub kern_pairs: &'static [KernPair],
 }
 
 impl PackedFont {
@@ -312,6 +341,21 @@ impl PackedFont {
             .binary_search_by_key(&(ch as u32), |g| g.ch as u32)
             .ok()
             .map(|idx| &self.glyphs[idx])
+    }
+
+    /// Looks up the kerning offset in pixels between `left` and `right`.
+    /// Returns `0` immediately when `self.kern_pairs` is empty.
+    #[inline]
+    pub fn kern_pair(&self, left: char, right: char) -> i32 {
+        if self.kern_pairs.is_empty() {
+            return 0;
+        }
+        let key = (left as u32, right as u32);
+        self.kern_pairs
+            .binary_search_by_key(&key, |p| (p.left as u32, p.right as u32))
+            .ok()
+            .map(|idx| self.kern_pairs[idx].dx as i32)
+            .unwrap_or(0)
     }
 }
 
@@ -337,6 +381,11 @@ impl TextFont for PackedFont {
         }
     }
 
+    #[inline]
+    fn kern_pair(&self, left: char, right: char) -> i32 {
+        PackedFont::kern_pair(self, left, right)
+    }
+
     fn draw_line_dyn(
         &self,
         canvas: &mut dyn Canvas,
@@ -353,9 +402,13 @@ impl TextFont for PackedFont {
             canvas.fill_rect(IRect::new(x, y, tw, lh), bg_c);
         }
         let mut cursor_x = x;
+        let mut prev: Option<char> = None;
         for ch in text.chars() {
             if ch == '\n' {
                 break;
+            }
+            if let Some(p) = prev {
+                cursor_x += self.kern_pair(p, ch);
             }
             if let Some(g) = self.lookup(ch) {
                 let adv = g.advance_x as i32;
@@ -389,6 +442,7 @@ impl TextFont for PackedFont {
                 canvas.stroke_rect(IRect::new(cursor_x + 1, y + 1, box_sz - 2, box_sz), 1, fg);
                 cursor_x += lh;
             }
+            prev = Some(ch);
         }
         IRect::new(x, y, (cursor_x - x).max(0), lh)
     }
@@ -838,5 +892,65 @@ mod tests {
             }
             assert_eq!(wrapped_fast, wrapped_ref);
         }
+    }
+
+    #[test]
+    fn packed_font_kerning_table_measure_draw_and_wrap_match() {
+        static GLYPHS: [PackedGlyph; 4] = [
+            PackedGlyph { ch: 'A', advance_x: 6, offset_x: 0, offset_y: 0, width: 1, height: 1, data_offset: 0 },
+            PackedGlyph { ch: 'T', advance_x: 6, offset_x: 0, offset_y: 0, width: 1, height: 1, data_offset: 0 },
+            PackedGlyph { ch: 'V', advance_x: 6, offset_x: 0, offset_y: 0, width: 1, height: 1, data_offset: 0 },
+            PackedGlyph { ch: 'o', advance_x: 5, offset_x: 0, offset_y: 0, width: 1, height: 1, data_offset: 0 },
+        ];
+        static DATA: [u8; 1] = [0xFF];
+        static KERN: [KernPair; 2] = [
+            KernPair { left: 'A', right: 'V', dx: -2 },
+            KernPair { left: 'T', right: 'o', dx: -1 },
+        ];
+        static FONT_KERNED: PackedFont = PackedFont {
+            line_height: 8,
+            ascent: 7,
+            bpp: 1,
+            glyphs: &GLYPHS,
+            data: &DATA,
+            kern_pairs: &KERN,
+        };
+        static FONT_PLAIN: PackedFont = PackedFont {
+            line_height: 8,
+            ascent: 7,
+            bpp: 1,
+            glyphs: &GLYPHS,
+            data: &DATA,
+            kern_pairs: &[],
+        };
+
+        // Hit pairs: AV (-2), To (-1)
+        assert_eq!(FONT_KERNED.kern_pair('A', 'V'), -2);
+        assert_eq!(FONT_KERNED.kern_pair('T', 'o'), -1);
+        // Miss pairs and empty-table fast path
+        assert_eq!(FONT_KERNED.kern_pair('V', 'A'), 0);
+        assert_eq!(FONT_PLAIN.kern_pair('A', 'V'), 0);
+
+        // measure_line matches draw_line_dyn returned width
+        let (w_av, _) = FONT_KERNED.measure_line("AV");
+        assert_eq!(w_av, 6 + 6 - 2);
+        let (w_to, _) = FONT_KERNED.measure_line("To");
+        assert_eq!(w_to, 6 + 5 - 1);
+        let (w_va, _) = FONT_KERNED.measure_line("VA");
+        assert_eq!(w_va, 6 + 6);
+        let (w_plain, _) = FONT_PLAIN.measure_line("AV");
+        assert_eq!(w_plain, 12);
+
+        let mut buf = [Rgb565(0); 32 * 16];
+        let mut strip = StripBuffer::new(IRect::new(0, 0, 32, 16), &mut buf).unwrap();
+        let rect_av = FONT_KERNED.draw_line_dyn(&mut strip, 0, 0, "AV", Color::WHITE, None);
+        assert_eq!(rect_av.width(), w_av);
+        let rect_to = FONT_KERNED.draw_line_dyn(&mut strip, 0, 0, "To", Color::WHITE, None);
+        assert_eq!(rect_to.width(), w_to);
+
+        // Newline resets kerning for the first character on the next line
+        let lines: Vec<&str> = WrappedLineIter::new(&FONT_KERNED, "A\nV", 32).collect();
+        assert_eq!(lines, vec!["A", "V"]);
+        assert_eq!(FONT_KERNED.measure_line("A\nV").0, 6);
     }
 }
