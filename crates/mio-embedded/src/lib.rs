@@ -83,17 +83,23 @@ pub use motion::{
 pub use overlay::{BackRequest, MAX_OVERLAYS, OverlayId, OverlayStack};
 pub use pal::{
     AgentContext, AgentState, Clock, EmbeddedPal, FrameInput, GestureDirection, GestureKind,
-    InputSource, InputTracker, MergedInput, MergedInputPolicy, NullInput, Pal, PalError, PalEvent,
-    VoiceIntent,
+    InputSource, InputTracker, MergedInput, NullInput, Pal, PalError, PalEvent,
+    PointerCancelReason, PointerCapture, PointerDispatch, PointerEventKind, VoiceIntent,
 };
 pub use phase::{MeasureConstraints, MeasuredSize, PhaseDamage, PhaseFlags, PhaseNode, PhaseStats};
 pub use pixel::{Color, Mono1, Pixel, Rgb565, Xrgb8888};
 pub use popup::{AnchoredPopup, PopupConfig, PopupPlacement, PopupSide, place_popup};
-pub use render::{DisplaySink, FrameStats, MonoPageSink, render_mono_pages, render_strips};
+pub use render::{
+    DisplaySink, FrameStats, LineBufferProvider, MonoPageSink, render_lines, render_mono_pages,
+    render_strips,
+};
 pub use surface::{
     Canvas, ClippedCanvas, MonoBitOrder, MonoPageBuffer, MonoPolarity, MonoRowBuffer, StripBuffer,
 };
-pub use text::FixedText;
+pub use text::{
+    FixedText, STYLE_SPAN_FORMAT_VERSION, StyleSpan, StyleSpanError, StyleSpanTable,
+    align_style_spans, align_to_cluster_start, collect_cluster_starts, is_cluster_continuation,
+};
 pub use tier::{
     AccelDmaBackend, BudgetError, LowRamMonoPageBackend, LowRamStripBackend, RenderBackend,
     RenderProfile, RenderTier, TierFrameStats,
@@ -102,7 +108,10 @@ pub use tricolor::{
     TricolorInk, TricolorPalette, TricolorSink, encode_tricolor_colors, encode_tricolor_strip,
     planes_are_mutually_exclusive, render_tricolor_strips, row_stride_bytes,
 };
-pub use ui::{App, Axis, ButtonVariant, DialogAction, Input, Response, StatusState, Style, Theme, Tone, Ui};
+pub use ui::{
+    App, Axis, ButtonVariant, DialogAction, Input, Response, SortDirection, StatusState, Style,
+    TableColumn, TableDataSource, TableOutput, TableSort, TableState, Theme, Tone, Ui,
+};
 pub use vlist_draft::{DraftEntry, DraftError, DraftStore, RowKey};
 
 /// Nine anchor points on an [`IRect`]'s exclusive bounds `[x0, x1) × [y0, y1)`.
@@ -475,15 +484,7 @@ mod tests {
     }
 }
 
-pub use motion::{
-    AnimContext, AnimKey, Animator, CircularReveal, CircularTransition, CurtainTransition,
-    DiffCrossfade, DirectionalWipe, Easing, FilterConfig, FilteredReading, FixedEasing,
-    FixedGlide, FixedLowPassFilter, FixedScalarTransition, FixedTransition, Glide, Motion,
-    Q16_ONE, RasterFade, Transition, WipeDirection, WipeStep, apply_soft_leading_edge,
-    lerp_i32_q16, mix_rgb565, q16_mul,
-};
 
-pub use ui::{App, Axis, ButtonVariant, DialogAction, Input, Response, SpinnerClock, StatusState, Style, Theme, Tone, Ui};
 
 pub mod stroke_cache;
 pub use stroke_cache::{CacheOutcome, StrokeCacheStats, StrokeGenCache, StrokeMaskKey};
@@ -520,31 +521,12 @@ pub use timeline::{
 pub mod form;
 pub use form::{FieldSemanticSnapshot, FormError, FormFieldId, FormFieldMeta, FormState};
 
-pub use text::{
-    FixedText, STYLE_SPAN_FORMAT_VERSION, StyleSpan, StyleSpanError, StyleSpanTable,
-    align_style_spans, align_to_cluster_start, collect_cluster_starts, is_cluster_continuation,
-};
 
 pub mod list_anchor;
-pub use list_anchor::{AnchoredListState, HeightCache, RowAnchor, RowKey};
+pub use list_anchor::{AnchoredListState, HeightCache, RowAnchor, RowKey as ListAnchorRowKey};
 
-pub use motion::{
-    AnimContext, AnimKey, Animator, CircularReveal, CircularTransition, CurtainTransition,
-    DiffCrossfade, DirectionalWipe, Easing, FixedEasing, FixedGlide, FixedScalarTransition,
-    FixedTransition, Glide, IndicatorFrame, Motion, Q16_ONE, RasterFade, SelectionIndicator,
-    SelectionIndicatorTable, Transition, WipeDirection, WipeStep, apply_soft_leading_edge,
-    lerp_i32_q16, mix_rgb565, q16_mul,
-};
 
-pub use ui::{
-    App, Axis, ButtonVariant, DialogAction, Input, Response, SortDirection, StatusState, Style,
-    TableColumn, TableDataSource, TableOutput, TableSort, TableState, Theme, Tone, Ui,
-};
 
-pub use ui::{
-    App, Axis, ButtonVariant, DialogAction, Input, LogFollowState, Response, StatusState, Style,
-    Theme, Tone, Ui,
-};
 
 pub mod combobox;
 pub use combobox::{ComboCommit, ComboOption, ComboboxDraft};
@@ -608,10 +590,6 @@ pub use model_diff::{DirtyRows, ModelChange, ModelTracker, VisibleRange};
 pub mod model;
 pub use model::{ModelProjection, ProjectionError};
 
-pub use render::{
-    DisplaySink, FrameStats, LineBufferProvider, MonoPageSink, render_lines, render_mono_pages,
-    render_strips,
-};
 
 pub mod lazy_page;
 pub use lazy_page::{LazyPageHost, LifecycleEvent, PageDef, PageError, PageStats};
@@ -624,7 +602,7 @@ pub use relayout::{
 
 pub mod event;
 pub use event::{
-    EventDispatchResult, EventNode, EventStatus, EventTree, NavDirection, NodeId, UiEvent,
+    EventDispatchResult, EventNode, EventStatus, EventTree, NavDirection as EventNavDirection, NodeId as EventNodeId, UiEvent,
 };
 
 pub mod subview_cache;
@@ -679,7 +657,7 @@ pub mod derived;
 pub use derived::{DerivedSlot, DerivedTable, quantize_f32};
 
 pub mod row_pool;
-pub use row_pool::{RowKey, RowLayout, RowPoolStats, RowSlotPool, RowType};
+pub use row_pool::{RowKey as RowPoolRowKey, RowLayout, RowPoolStats, RowSlotPool, RowType};
 
 pub mod scroll_prefetch;
 pub use scroll_prefetch::{
@@ -750,7 +728,6 @@ pub use draw_target::{CanvasDrawTarget, CanvasTarget, DrawArea, DrawPoint, DrawS
 pub mod eg_sink;
 pub use eg_sink::{EgDrawTarget, EgPoint, EgRect, EgSink, EgSize};
 
-pub use surface::{Canvas, ClippedCanvas, MonoPageBuffer, StripBuffer, TranslatedCanvas};
 
 pub mod pixel_stream;
 pub use pixel_stream::{
@@ -762,27 +739,12 @@ pub use strict_canvas::{
     DrawOpKind, OverdrawPolicy, StrictCanvas, StrictStats, StrictViolation, ViolationKind,
 };
 
-pub use pal::{
-    AgentContext, AgentState, Clock, EmbeddedPal, FrameInput, GestureDirection, GestureKind,
-    InputSource, InputTracker, MergedInput, NullInput, Pal, PalError, PalEvent,
-    PointerCancelReason, PointerCapture, PointerDispatch, PointerEventKind, VoiceIntent,
-};
 
-pub use pal::{
-    AgentContext, AgentState, Clock, EmbeddedPal, FrameInput, GestureDirection, GestureKind,
-    InputSource, InputTracker, KeyRepeater, MergedInput, NullInput, Pal, PalError, PalEvent,
-    RepeatConfig, VoiceIntent,
-};
 
-pub use ui::{
-    App, Axis, ButtonVariant, DialogAction, FocusScope, FocusScopeStack, Input, MAX_FOCUS_SCOPES,
-    Response, StatusState, Style, Theme, Tone, Ui, wrap_focus_index,
-};
 
 pub mod layer;
 pub use layer::{LayerError, LayerSurface, composite_layer};
 
-pub use surface::{Canvas, ClippedCanvas, MonoDitherMode, MonoPageBuffer, StripBuffer, bayer4x4_threshold};
 
 pub mod rle_image;
 pub use rle_image::{RleDecodeStats, RleError, RleFormat, RleImage, encode_rgb565};
@@ -806,7 +768,7 @@ pub use settings::{SettingsDraft, SettingsError, SettingsPhase, WriteCommand};
 
 pub mod invalidation;
 pub use invalidation::{
-    InvalidationPlan, NodeId, PropertyChangeSet, PropertyId, PropertyKind, ValueDigest,
+    InvalidationPlan, NodeId as PropNodeId, PropertyChangeSet, PropertyId, PropertyKind, ValueDigest,
 };
 
 pub mod nav;

@@ -271,6 +271,7 @@ mod tests {
         bpp: 1,
         glyphs: &TEST_GLYPHS,
         data: &TEST_DATA,
+        kern_pairs: &[],
     };
 
     const FONT_VER: u32 = 0x2026_0101;

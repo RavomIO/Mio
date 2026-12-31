@@ -1373,7 +1373,7 @@ impl KeyRepeater {
 }
 
 #[cfg(test)]
-mod tests {
+mod tests_extra {
     use super::*;
 
     fn replay_hold(config: RepeatConfig, start_ms: u32, timestamps: &[u32]) -> i32 {
