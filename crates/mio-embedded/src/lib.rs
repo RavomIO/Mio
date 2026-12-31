@@ -389,3 +389,9 @@ pub mod tileview;
 pub use tileview::{
     TileAllowedDirs, TileDir, TileError, TileId, TileNeighbors, TileTransition, TileView,
 };
+
+pub mod scale;
+pub use scale::{
+    ScaleMapping, ScaleTick, ScaleTickIter, ScaleZone, SparseLabelFilter, TickKind,
+    angle_deg_to_point, find_zone,
+};
