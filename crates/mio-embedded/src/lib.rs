@@ -31,6 +31,7 @@ pub mod phase;
 pub mod pixel;
 pub mod popup;
 pub mod render;
+pub mod render_oled_coalesce;
 pub mod semantics_merge;
 pub mod surface;
 pub mod term_cell;
