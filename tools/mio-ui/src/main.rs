@@ -1,5 +1,6 @@
 mod check;
 mod project;
+mod replay_diff;
 mod terminal;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -76,6 +77,15 @@ enum Action {
         /// 以带版本号的 JSON 文档输出结果
         #[arg(long)]
         json: bool,
+        /// 按确定时间戳清单逐帧对比参考 PPM 图像（无窗口 CI 可用）
+        #[arg(long)]
+        diff_manifest: Option<PathBuf>,
+        /// 发现首个差异帧时写入高亮差异图（PPM）的目录
+        #[arg(long)]
+        diff_out: Option<PathBuf>,
+        /// 逐帧像素对比格式（默认使用清单配置；rgb565 使用高位截断与位复制展开）
+        #[arg(long, value_enum)]
+        pixel_format: Option<replay_diff::PixelFormat>,
     },
     /// 使用超采样抗锯齿（SSAA）预烘焙矢量图标为 8-bpp `<Name><Size>.mask` 文件
     BakeIcons {
@@ -538,6 +548,78 @@ fn execute_project_replay(root: &Path, case: &str) -> std::result::Result<String
     Err("回放执行失败".into())
 }
 
+fn run_replay_diff(
+    manifest: &Path,
+    diff_out: Option<&Path>,
+    pixel_format: Option<replay_diff::PixelFormat>,
+    json: bool,
+) -> Result<()> {
+    let (case, frames_checked, format, failure) =
+        replay_diff::run_manifest_diff(manifest, pixel_format, diff_out)?;
+    if let Some(diff) = failure {
+        if json {
+            let doc = serde_json::json!({
+                "schema_version": 1,
+                "command": "replay",
+                "mode": "frame_diff",
+                "status": "error",
+                "case": case,
+                "pixel_format": format.as_str(),
+                "frames_checked": frames_checked,
+                "stage": "pixel_diff",
+                "first_mismatch": diff,
+            });
+            println!("{}", serde_json::to_string(&doc)?);
+            bail!(SilentExit);
+        }
+        let mut details = vec![
+            format!("量化格式：{}", diff.pixel_format),
+            format!(
+                "首个差异像素：({}, {})，期望 {:?}，实际 {:?}",
+                diff.first_x, diff.first_y, diff.expected_rgb, diff.actual_rgb
+            ),
+            format!(
+                "差异包围盒：({}, {})..=({}, {})",
+                diff.bbox.min_x, diff.bbox.min_y, diff.bbox.max_x, diff.bbox.max_y
+            ),
+            format!(
+                "差异像素数：{} / {}",
+                diff.diff_pixels, diff.total_pixels
+            ),
+        ];
+        if let Some(path) = &diff.diff_image {
+            details.push(format!("差异图：{path}"));
+        }
+        return Err(anyhow!(GuidedError {
+            summary: format!(
+                "逐帧像素差异：用例 `{case}` 第 {} 帧 (t={}ms, {}) 与参考图不一致",
+                diff.frame, diff.timestamp_ms, diff.label
+            ),
+            details,
+            hint: Some("检查动画中间帧渲染逻辑或参考图基准".into()),
+        }));
+    }
+
+    if json {
+        let doc = serde_json::json!({
+            "schema_version": 1,
+            "command": "replay",
+            "mode": "frame_diff",
+            "status": "ok",
+            "case": case,
+            "pixel_format": format.as_str(),
+            "frames_checked": frames_checked,
+        });
+        println!("{}", serde_json::to_string(&doc)?);
+    } else {
+        println!(
+            "replay diff `{case}` ({}): OK ({frames_checked} frames verified, 0 pixel mismatches)",
+            format.as_str()
+        );
+    }
+    Ok(())
+}
+
 fn run_replay(case_arg: Option<String>, json: bool) -> Result<()> {
     let cwd = env::current_dir()?;
     let cfg = match ProjectConfig::load_from(&cwd) {
@@ -821,7 +903,19 @@ fn run_cli() -> Result<()> {
         },
         Action::Preview => run_preview(),
         Action::Check { json } => run_check(json),
-        Action::Replay { case, json } => run_replay(case, json),
+        Action::Replay {
+            case,
+            json,
+            diff_manifest,
+            diff_out,
+            pixel_format,
+        } => {
+            if let Some(manifest) = diff_manifest {
+                run_replay_diff(&manifest, diff_out.as_deref(), pixel_format, json)
+            } else {
+                run_replay(case, json)
+            }
+        }
         Action::BakeIcons {
             out,
             ss,
