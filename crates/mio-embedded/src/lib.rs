@@ -489,3 +489,6 @@ pub use trimmed_sprite::{TrimBounds, TrimStats, TrimmedSprite};
 
 pub mod derived;
 pub use derived::{DerivedSlot, DerivedTable, quantize_f32};
+
+pub mod row_pool;
+pub use row_pool::{RowKey, RowLayout, RowPoolStats, RowSlotPool, RowType};
