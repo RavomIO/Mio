@@ -85,6 +85,7 @@ fn fmt_axis(a: LayoutAxis) -> &'static str {
         LayoutAxis::Col => "LayoutAxis::Col",
         LayoutAxis::Row => "LayoutAxis::Row",
         LayoutAxis::Responsive => "LayoutAxis::Responsive",
+        LayoutAxis::Adaptive => "LayoutAxis::Adaptive",
     }
 }
 
