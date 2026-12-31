@@ -18,6 +18,7 @@ pub mod os;
 pub mod pal;
 pub mod pixel;
 pub mod render;
+pub mod semantics_merge;
 pub mod surface;
 pub mod text;
 pub mod tier;
