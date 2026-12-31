@@ -375,3 +375,6 @@ pub use draw_queue::{AccessRange, DrawFootprint, DrawQueue, DrawState};
 
 pub mod spatial_nav;
 pub use spatial_nav::{EdgePolicy, NavDirection, NavItem, NavResult, navigate};
+
+pub mod button_matrix;
+pub use button_matrix::{ButtonCell, ButtonCtrl, ButtonMatrix};
