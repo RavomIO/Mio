@@ -854,4 +854,4 @@ pub use accel_conformance::{
 };
 
 pub use pal::MergedInputPolicy;
-pub use ui::{FocusScopeStack, LogFollowState, SpinnerClock};
+pub use ui::{ConfirmGuard, FocusScopeStack, InitialFocus, LogFollowState, SpinnerClock};
